@@ -200,11 +200,23 @@ const STATUS_TEXT: Readonly<Record<AttachmentItem["status"], string>> = {
  * The picker: an "Attach images" button that opens the file chooser, a drop zone around the list,
  * each image with its state and a Remove button, and the reason for any refusal in an assertive
  * region. Keyboard users reach the button and every Remove button; dropping and pasting are extras.
+ * Removing an image takes its Remove button away, so focus moves to the next image's Remove button,
+ * else the previous one's, else the "Attach images" control, rather than falling to the page.
  */
 export function AttachmentPicker({ controller, disabled = false }: Readonly<{ controller: AttachmentController; disabled?: boolean }>) {
   const inputId = useId();
   const hintId = useId();
   const [dragging, setDragging] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const removeButtons = useRef(new Map<string, HTMLButtonElement>());
+
+  function removeItem(index: number) {
+    const item = controller.items[index];
+    if (item === undefined) return;
+    const neighbor = controller.items[index + 1] ?? controller.items[index - 1];
+    controller.remove(item.key);
+    (neighbor === undefined ? input.current : removeButtons.current.get(neighbor.key))?.focus();
+  }
 
   function onDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -224,6 +236,7 @@ export function AttachmentPicker({ controller, disabled = false }: Readonly<{ co
     >
       <div className="flex flex-wrap items-center gap-2">
         <input
+          ref={input}
           id={inputId}
           type="file"
           multiple
@@ -248,16 +261,23 @@ export function AttachmentPicker({ controller, disabled = false }: Readonly<{ co
       </div>
       {controller.items.length === 0 ? null : (
         <ul className="flex flex-wrap gap-2" aria-label="Images to send">
-          {controller.items.map((item) => (
+          {controller.items.map((item, index) => (
             <li key={item.key} className="flex items-center gap-2 rounded-md border border-line p-1 pr-2 text-xs">
               {/* A local blob: preview of the picked file, which the image optimizer cannot read. */}
               <Image src={item.previewUrl} unoptimized alt="" width={40} height={40} className="size-10 rounded object-cover" />
               <span className="max-w-40 truncate">{item.name}</span>
               <span className="text-muted">{STATUS_TEXT[item.status]}</span>
               <button
+                ref={(node) => {
+                  if (node === null) return;
+                  removeButtons.current.set(item.key, node);
+                  return () => {
+                    removeButtons.current.delete(item.key);
+                  };
+                }}
                 type="button"
                 className={buttonClass("secondary", "xs")}
-                onClick={() => controller.remove(item.key)}
+                onClick={() => removeItem(index)}
                 aria-label={`Remove ${item.name}`}
               >
                 Remove
