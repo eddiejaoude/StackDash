@@ -170,7 +170,7 @@ Preview deployments run unreviewed branch code. Point the **Preview** environmen
 
 ### Environment variables
 
-Set them in **Settings, Environment Variables**, per environment. `NEXT_PUBLIC_` variables are inlined into the browser bundle at build time, so changing one needs a new deployment. Every other variable is read on the server at runtime, except the inputs of the prerendered home page and legal pages, which are read at build time: the three operator variables, `STACKDASH_COMING_SOON` (which page the home page is, and whether the privacy policy describes the launch list), `VERCEL` (for the privacy policy's list of processors and for Vercel Web Analytics), and for the list of processors also the email variables (`STACKDASH_RESEND_API_KEY`, `STACKDASH_EMAIL_FROM`, `STACKDASH_RESEND_API_URL`). So the policy names Resend only after a deployment that was built with the email variables set, and with the operator variables set, a half-set email configuration (a key without `STACKDASH_EMAIL_FROM`) fails `next build` instead of only showing a notice on the alerts page. A secret must never get a `NEXT_PUBLIC_` name. Vercel applies a changed variable only to the next deployment anyway.
+Set them in **Settings, Environment Variables**, per environment. `NEXT_PUBLIC_` variables are inlined into the browser bundle at build time, so changing one needs a new deployment. Every other variable is read on the server at runtime, except the inputs of the prerendered home page and legal pages, which are read at build time: the three operator variables, `STACKDASH_COMING_SOON` (which page the home page is), `VERCEL` (for the privacy policy's list of processors and for Vercel Web Analytics), and for the list of processors also the email variables (`STACKDASH_RESEND_API_KEY`, `STACKDASH_EMAIL_FROM`, `STACKDASH_RESEND_API_URL`) and the launch list variables (`STACKDASH_LAUNCH_LIST_RESEND_API_KEY`, `STACKDASH_LAUNCH_LIST_SEGMENT_ID`), which also decide whether the policy describes the launch list. So the policy names Resend only after a deployment that was built with the email variables or the launch list variables set, and with the operator variables set, a half-set email or launch list configuration (a key without `STACKDASH_EMAIL_FROM`, or one launch list variable without the other) fails `next build` instead of only showing a notice. A secret must never get a `NEXT_PUBLIC_` name. Vercel applies a changed variable only to the next deployment anyway.
 
 | Variable | Kind | Production | Preview | Where it comes from |
 |---|---|---|---|---|
@@ -191,7 +191,7 @@ Set them in **Settings, Environment Variables**, per environment. `NEXT_PUBLIC_`
 | `STACKDASH_OPERATOR_EMAIL` | Server only | `<privacy contact address>` | Optional, with the name | The address for privacy and data requests, shown on both pages |
 | `STACKDASH_GOVERNING_LAW` | Server only | `<jurisdiction>`, for example `England and Wales` | Optional, with the name | The law the terms of use are governed by, as it reads after "the law of" |
 | `STACKDASH_COMING_SOON` | Server only | `1` on stackda.sh until launch, unset after | Unset | `1` makes the home page the coming soon page and moves the landing page to `/launch-preview`. See [Coming soon mode](#coming-soon-mode) |
-| `STACKDASH_LAUNCH_LIST_RESEND_API_KEY` | Secret | Yes, while `STACKDASH_COMING_SOON` is `1` | Unset | Resend, API Keys, with **Full access**: the launch list creates contacts, which a sending key cannot. Not the alert email key |
+| `STACKDASH_LAUNCH_LIST_RESEND_API_KEY` | Secret | From turning the coming soon page on until the launch list is deleted in Resend | Unset | Resend, API Keys, with **Full access**: the launch list creates contacts, which a sending key cannot. Not the alert email key |
 | `STACKDASH_LAUNCH_LIST_SEGMENT_ID` | Server only | Yes, with the key | Unset | Resend, Audience, Segments, then Copy ID on the launch list segment |
 | `GITHUB_APP_ID` | Server only | Yes | Optional | [OAuth apps, GitHub App](oauth-apps.md#github-app) |
 | `GITHUB_APP_SLUG` | Server only | Yes | Optional | Same |
@@ -316,9 +316,9 @@ Until launch, the hosted instance at stackda.sh shows a coming soon page at `/` 
 
 - **Turn it on**: set `STACKDASH_COMING_SOON=1`, `STACKDASH_LAUNCH_LIST_RESEND_API_KEY`, and `STACKDASH_LAUNCH_LIST_SEGMENT_ID` for Production, then deploy. The home page is prerendered, so the change shows only in a deployment built after it.
 - **The landing page** stays at `https://<production-host>/launch-preview` for review. Nothing links to it, the sitemap leaves it out, and the page asks search engines not to index it. It is unlisted, not secret: the repository is public, and who can sign up is still decided by the invite list.
-- **Rate limit the form**: the signup form posts to `/`. Add a Vercel Firewall rate limit rule for `POST /` so a script cannot flood the launch list.
-- **The privacy policy** describes the launch list and names Resend as the processor that keeps it, while the flag is on.
-- **Launch**: remove the three variables and deploy. `/` is the landing page again and `/launch-preview` answers `404`.
+- **Signups are rate limited by the app**: the form's Server Action allows 5 signups a minute from one network address, counted in the database like the public routes' limit, with only a hash of the address stored. A Vercel Firewall rule cannot do this job: a Server Action can be posted to any page path, so a rule on `POST /` would not cover it. The action also refuses every request while `STACKDASH_COMING_SOON` is not `1`.
+- **The privacy policy** describes the launch list and names Resend as the processor that keeps it while both launch list variables are set, whether or not the coming soon page is on: the addresses stay in Resend after launch.
+- **Launch**: remove `STACKDASH_COMING_SOON` and deploy. `/` is the landing page again and `/launch-preview` answers `404`. Keep the two launch list variables while the list still exists in Resend, so the privacy policy keeps describing it; remove them and deploy again once the list is deleted.
 
 ## Instance overview
 

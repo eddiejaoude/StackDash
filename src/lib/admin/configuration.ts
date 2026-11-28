@@ -168,7 +168,7 @@ function launchListCheck(): ConfigCheck {
     }
     return comingSoon
       ? { ...base, status: "ok", summary: "Set", detail: "Signups on the coming soon page become Resend contacts in the segment." }
-      : { ...base, status: "info", summary: "Set", detail: "Not used while the coming soon page is off." };
+      : { ...base, status: "info", summary: "Set", detail: "No signups while the coming soon page is off. The privacy policy describes the list until both are removed." };
   } catch (error) {
     return { ...base, status: "attention", summary: "Invalid", detail: messageOf(error) };
   }
