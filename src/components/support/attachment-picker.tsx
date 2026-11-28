@@ -26,7 +26,9 @@ import { filesFrom } from "./composer";
  * with the reason at once; then the claim action names the object, and the browser uploads it
  * straight to Storage with the user's own session, where the bucket's insert policy admits only the
  * claimed name. The bytes never pass through the app. Removing an image before sending discards
- * its claim and its bytes.
+ * its claim and its bytes, and so does leaving the composer with images still unsent (another
+ * conversation, another page): no screen lists them afterwards, and each would count against the
+ * uploader's cap on unsent images until the retention job cleared it.
  *
  * For the full messages page and the operators' inbox; the launcher leaves attachments out, so this
  * module stays out of the bundle every app page loads.
@@ -64,6 +66,20 @@ async function fileHead(file: File): Promise<Uint8Array> {
   return new Uint8Array(await file.slice(0, SIGNATURE_BYTES).arrayBuffer());
 }
 
+/** Discards a claim nobody is waiting on; a failure is logged, and the retention job clears the claim later. */
+function release(discard: DiscardAction, attachmentId: string): void {
+  const form = new FormData();
+  form.set("attachmentId", attachmentId);
+  void discard(null, form).then(
+    (result) => {
+      if (!result.ok) console.error(JSON.stringify({ level: "error", event: "support.release_refused", referenceId: result.referenceId ?? null }));
+    },
+    (cause: unknown) => {
+      console.error(JSON.stringify({ level: "error", event: "support.release_request_failed", reason: cause instanceof Error ? cause.message : "unknown" }));
+    },
+  );
+}
+
 /**
  * The upload state of one composer. `claim` and `discard` are the claim and discard actions of the
  * screen's side (src/app/account/messages/actions.ts or src/app/super-admin/inbox/actions.ts);
@@ -80,13 +96,22 @@ export function useAttachmentUploads({
 
   // Previews are blob URLs, released once their image leaves the list or the composer unmounts.
   const previews = useRef(new Set<string>());
+  // Ids claimed and neither sent nor removed, discarded when the composer unmounts. `mounted` turns
+  // false then, so a claim that answers afterwards is discarded at once rather than left behind.
+  const unsent = useRef(new Set<string>());
+  const mounted = useRef(false);
   useEffect(() => {
     const urls = previews.current;
+    const ids = unsent.current;
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       for (const url of urls) URL.revokeObjectURL(url);
       urls.clear();
+      for (const id of ids) release(discard, id);
+      ids.clear();
     };
-  }, []);
+  }, [discard]);
 
   const update = useCallback((key: string, patch: Partial<Pick<AttachmentItem, "status" | "attachmentId">>) => {
     setItems((current) => current.map((item) => (item.key === key ? { ...item, ...patch } : item)));
@@ -117,15 +142,19 @@ export function useAttachmentUploads({
         setError(claimed.message);
         return;
       }
+      if (!mounted.current) {
+        release(discard, claimed.attachmentId);
+        return;
+      }
+      unsent.current.add(claimed.attachmentId);
       const { error: uploadError } = await createClient()
         .storage.from(claimed.bucket)
         .upload(claimed.objectName, file, { contentType: check.mime, upsert: false });
       if (uploadError !== null) {
         update(key, { status: "failed", attachmentId: null });
         setError(attachmentRefusalMessage("upload", file));
-        const release = new FormData();
-        release.set("attachmentId", claimed.attachmentId);
-        void discard(null, release);
+        unsent.current.delete(claimed.attachmentId);
+        release(discard, claimed.attachmentId);
         return;
       }
       update(key, { status: "ready", attachmentId: claimed.attachmentId });
@@ -158,6 +187,7 @@ export function useAttachmentUploads({
       URL.revokeObjectURL(item.previewUrl);
       previews.current.delete(item.previewUrl);
       if (item.attachmentId === null) return;
+      unsent.current.delete(item.attachmentId);
       const form = new FormData();
       form.set("attachmentId", item.attachmentId);
       void discard(null, form).then((result) => {
@@ -172,6 +202,8 @@ export function useAttachmentUploads({
       URL.revokeObjectURL(item.previewUrl);
       previews.current.delete(item.previewUrl);
     }
+    // They went with the message, so none of them is left to discard.
+    unsent.current.clear();
     setItems([]);
     setError(null);
   }, [items]);
