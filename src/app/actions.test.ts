@@ -146,6 +146,43 @@ describe("joinLaunchList", () => {
     expect(logged.join("")).toContain('"event":"launch_list.lookup_failed"');
   });
 
+  describe("when the 10 second budget runs out", () => {
+    // The action's AbortSignal.timeout, already fired, so the test needs no 10 second wait.
+    beforeEach(() => {
+      vi.spyOn(AbortSignal, "timeout").mockImplementation(() => AbortSignal.abort(new DOMException("The operation timed out.", "TimeoutError")));
+    });
+
+    it("during a request: fails with a reference and logs the timeout", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_input: string, init?: RequestInit) => Promise.reject(init?.signal?.reason ?? new Error("no signal"))),
+      );
+
+      await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toMatchObject({ status: "failed", email: EMAIL });
+      const lines = logged.join("");
+      expect(lines).toContain('"event":"launch_list.lookup_failed"');
+      expect(lines).toContain("timed out after 10000 ms");
+    });
+
+    it("while reading an error answer: the SDK still answers an error rather than throwing, so the visitor gets a reference", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_input: string, init?: RequestInit) => ({
+          ok: false,
+          status: 503,
+          headers: new Headers(),
+          text: async () => Promise.reject(init?.signal?.reason ?? new Error("no signal")),
+        })),
+      );
+
+      await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toMatchObject({ status: "failed", email: EMAIL });
+      const lines = logged.join("");
+      expect(lines).toContain('"event":"launch_list.lookup_failed"');
+      expect(lines).toContain("timed out after 10000 ms");
+      expect(lines).not.toContain(EMAIL);
+    });
+  });
+
   it.each([
     ["empty", ""],
     ["without an @", "visitor.example.com"],

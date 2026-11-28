@@ -97,36 +97,33 @@ export async function joinLaunchList(_previous: LaunchListState, formData: FormD
   if (!(await allowedByRateLimit())) return { status: "limited", email };
 
   // baseUrl is always Resend's own, so RESEND_BASE_URL in the environment can never redirect the
-  // list (the SDK reads it otherwise; see src/lib/email/send.ts). The SDK answers { data, error },
-  // except that it rethrows the timeout when it fires while reading an error body, hence the catch.
+  // list (the SDK reads it otherwise; see src/lib/email/send.ts). The SDK never throws, a timeout
+  // included: every call answers { data, error } (fetchRequest in resend@6.39.0 dist/index.mjs,
+  // whose outer catch also takes the timeout it rethrows while reading an error body).
   const resend = new Resend(env.apiKey, { baseUrl: RESEND_API_URL });
   const signal = AbortSignal.timeout(TIMEOUT_MS);
   const timedOut = () => (signal.aborted ? `; timed out after ${TIMEOUT_MS} ms` : "");
 
-  try {
-    // Look the address up first. An address Resend already has only joins the segment: its
-    // contact, and so its unsubscribe status, is never written, so a stranger typing someone's
-    // address cannot sign them back up after they left. The visitor sees the same message either
-    // way, so the form never says whether an address is already on the list.
-    const existing = await resend.contacts.get({ email }, { signal });
-    if (existing.error === null) {
-      const added = await resend.contacts.segments.add({ email, segmentId: env.segmentId }, { signal });
-      // Most likely already in the segment, so the visitor is told it worked. Logged so a real
-      // failure is still visible.
-      if (added.error !== null) log.warn("launch_list.segment_add_failed", { error: added.error.name });
-      return { status: "saved" };
-    }
-    // The SDK passes Resend's error body through, which names the error and carries its status.
-    if (existing.error.statusCode !== 404 && existing.error.name !== "not_found") {
-      return failed("launch_list.lookup_failed", new Error(`lookup: ${existing.error.name}${timedOut()}`));
-    }
-
-    const created = await resend.contacts.create({ email, unsubscribed: false, segments: [{ id: env.segmentId }] }, { signal });
-    if (created.error !== null) {
-      return failed("launch_list.create_failed", new Error(`create: ${created.error.name}${timedOut()}`));
-    }
+  // Look the address up first. An address Resend already has only joins the segment: its contact,
+  // and so its unsubscribe status, is never written, so a stranger typing someone's address cannot
+  // sign them back up after they left. The visitor sees the same message either way, so the form
+  // never says whether an address is already on the list.
+  const existing = await resend.contacts.get({ email }, { signal });
+  if (existing.error === null) {
+    const added = await resend.contacts.segments.add({ email, segmentId: env.segmentId }, { signal });
+    // Most likely already in the segment, so the visitor is told it worked. Logged so a real
+    // failure is still visible.
+    if (added.error !== null) log.warn("launch_list.segment_add_failed", { error: added.error.name });
     return { status: "saved" };
-  } catch (error) {
-    return failed("launch_list.save_failed", error);
   }
+  // The SDK passes Resend's error body through, which names the error and carries its status.
+  if (existing.error.statusCode !== 404 && existing.error.name !== "not_found") {
+    return failed("launch_list.lookup_failed", new Error(`lookup: ${existing.error.name}${timedOut()}`));
+  }
+
+  const created = await resend.contacts.create({ email, unsubscribed: false, segments: [{ id: env.segmentId }] }, { signal });
+  if (created.error !== null) {
+    return failed("launch_list.create_failed", new Error(`create: ${created.error.name}${timedOut()}`));
+  }
+  return { status: "saved" };
 }
