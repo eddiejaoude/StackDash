@@ -83,8 +83,11 @@ insert into public.workspace_members (workspace_id, user_id, role)
 values ('680000a0-0000-4000-8000-000000000000', '68000001-0000-4000-8000-000000000000', 'owner');
 
 -- ---------------------------------------------------------------------------
--- The operator mirror.
+-- The operator mirror. It starts empty here: a row a local app or e2e run synced (the e2e owner's)
+-- would add to what reconcile counts below. The rollback at the end puts it back.
 -- ---------------------------------------------------------------------------
+delete from public.super_admins;
+
 select ok(
   public.sync_super_admin('68000003-0000-4000-8000-000000000000',
     array['support-ops@example.com', 'support-ops-two@example.com', 'support-ops-gone@example.com', 'support-ops-unconfirmed@example.com']),
