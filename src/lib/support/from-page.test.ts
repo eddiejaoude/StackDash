@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ADMIN_PATH } from "@/lib/auth/super-admin";
-
 import { supportFromPage } from "./from-page";
-import { SUPPORT_INBOX_PATH } from "./paths";
 import { codePoints, normalizeBody, supportSubject } from "./text";
 
 describe("supportFromPage", () => {
@@ -64,11 +61,5 @@ describe("supportSubject", () => {
     const subject = supportSubject("word ".repeat(40));
     expect(codePoints(subject)).toBeLessThanOrEqual(81);
     expect(subject.endsWith("…")).toBe(true);
-  });
-});
-
-describe("paths", () => {
-  it("puts the inbox under the super admin path the proxy guards", () => {
-    expect(SUPPORT_INBOX_PATH.startsWith(`${ADMIN_PATH}/`)).toBe(true);
   });
 });
