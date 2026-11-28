@@ -102,8 +102,8 @@ export async function markThreadRead(_previous: MarkThreadReadResult | null, for
   if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
   try {
     const user = await requireUser(SUPPORT_MESSAGES_PATH);
-    const unreadCount = await markMemberThreadRead(user.id, parsed.data.threadId, parsed.data.seenThrough);
-    return { ok: true, unreadCount };
+    const unread = await markMemberThreadRead(user.id, parsed.data.threadId, parsed.data.seenThrough);
+    return { ok: true, unread };
   } catch (error) {
     return unexpectedFailure(error, "support.mark_read_failed", "This conversation could not be marked as read. It stays marked as new.");
   }

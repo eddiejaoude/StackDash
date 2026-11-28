@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { Constants } from "@/lib/supabase/database.types";
 import { ATTACHMENT_MIME_TYPES } from "@/lib/support/attachments";
+import type { UnreadCount } from "@/lib/support/unread";
 import type { MemberThreadSummary, SupportConversation, SupportThreadView, ThreadPage } from "@/lib/support/views";
 
 /*
@@ -28,13 +29,15 @@ const summarySchema: z.ZodType<MemberThreadSummary> = z.object({
   lastMessage: z.object({ sender: z.enum(enums.support_sender), preview: z.string() }).nullable(),
 });
 
+const unreadSchema: z.ZodType<UnreadCount> = z.object({ count: z.number(), countedAt: z.string() });
+
 const pageSchema = z.object({
   threads: z.array(summarySchema),
   nextCursor: z.string().nullable(),
-  unreadCount: z.number().nullable(),
+  unread: unreadSchema.nullable(),
 });
 
-export type MemberThreadPage = ThreadPage<MemberThreadSummary> & Readonly<{ unreadCount: number | null }>;
+export type MemberThreadPage = ThreadPage<MemberThreadSummary> & Readonly<{ unread: UnreadCount | null }>;
 
 const conversationSchema: z.ZodType<SupportConversation<SupportThreadView>> = z.object({
   thread: z.object(threadFields),

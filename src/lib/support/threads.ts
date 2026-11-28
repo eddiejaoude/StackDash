@@ -16,7 +16,7 @@ import { MESSAGE_PAGE_SIZE, THREAD_PAGE_SIZE } from "./limits";
 import { notifyMember, notifyOperators } from "./notify";
 import { checkSupportRateLimit } from "./rate-limit";
 import { supportSubject } from "./text";
-import { instantMicros, isUnread } from "./unread";
+import { instantMicros, isUnread, type UnreadCount } from "./unread";
 import type {
   MemberThreadSummary,
   OperatorListView,
@@ -139,17 +139,30 @@ export async function listMemberThreads(userId: string, rawCursor: string | null
   return pageOf(z.array(memberThreadRow).parse(data), () => ({}));
 }
 
+const unreadRow = z.object({ unread_count: z.number().int().nonnegative(), counted_at: z.string() });
+
 /**
- * Threads with unread replies for the user's badge, up to UNREAD_COUNT_CAP. Null when the count
- * cannot be read, so a badge keeps what it showed rather than claiming zero. Cached per request.
+ * A count function's answer as a badge count, with when the database counted it: badges keep the
+ * newer of two counts, whichever arrives last (laterUnread in ./unread.ts). Null, logged, when the
+ * count cannot be read, so a badge keeps what it showed rather than claiming zero.
  */
-export const memberUnreadCount = cache(async (userId: string): Promise<number | null> => {
-  const { data, error } = await createAdminClient().rpc("support_member_unread_count", { p_user_id: userId });
+function unreadCountOf(side: "member" | "operator", data: unknown, error: unknown): UnreadCount | null {
   if (error) {
-    logError("support.unread_count_failed", error, { side: "member" });
+    logError("support.unread_count_failed", error, { side });
     return null;
   }
-  return data;
+  const row = unreadRow.safeParse(data);
+  if (!row.success) {
+    logError("support.unread_count_failed", row.error, { side });
+    return null;
+  }
+  return { count: row.data.unread_count, countedAt: row.data.counted_at };
+}
+
+/** Threads with unread replies for the user's badge, up to UNREAD_COUNT_CAP; null when unknown. Cached per request. */
+export const memberUnreadCount = cache(async (userId: string): Promise<UnreadCount | null> => {
+  const { data, error } = await createAdminClient().rpc("support_member_unread_count", { p_user_id: userId }).single();
+  return unreadCountOf("member", data, error);
 });
 
 // ── The operators' side ─────────────────────────────────────────────────────────
@@ -195,13 +208,9 @@ export async function listOperatorThreads(
 }
 
 /** Active threads with unread activity for this operator's badge, up to UNREAD_COUNT_CAP; null when unknown. */
-export const operatorUnreadCount = cache(async (operatorId: string): Promise<number | null> => {
-  const { data, error } = await createAdminClient().rpc("support_operator_unread_count", { p_operator_id: operatorId });
-  if (error) {
-    logError("support.unread_count_failed", error, { side: "operator" });
-    return null;
-  }
-  return data;
+export const operatorUnreadCount = cache(async (operatorId: string): Promise<UnreadCount | null> => {
+  const { data, error } = await createAdminClient().rpc("support_operator_unread_count", { p_operator_id: operatorId }).single();
+  return unreadCountOf("operator", data, error);
 });
 
 // ── Conversations ───────────────────────────────────────────────────────────────
@@ -446,9 +455,11 @@ export async function replyAsOperator(
 
 /**
  * Moves the user's read marker to what they saw. Returns their fresh unread count (null when it
- * cannot be read); a thread that is not theirs changes nothing and answers the same way.
+ * cannot be read), counted in a transaction that starts after the mark committed, so it is newer
+ * than any count read before the mark; a thread that is not theirs changes nothing and answers the
+ * same way.
  */
-export async function markMemberThreadRead(userId: string, threadId: string, seenThroughAt: string): Promise<number | null> {
+export async function markMemberThreadRead(userId: string, threadId: string, seenThroughAt: string): Promise<UnreadCount | null> {
   const { error } = await createAdminClient().rpc("support_mark_read_by_member", {
     p_thread_id: threadId,
     p_user_id: userId,
@@ -458,8 +469,8 @@ export async function markMemberThreadRead(userId: string, threadId: string, see
   return memberUnreadCount(userId);
 }
 
-/** Moves this operator's own read marker; other operators' markers are untouched. */
-export async function markOperatorThreadRead(operatorId: string, threadId: string, seenThroughAt: string): Promise<number | null> {
+/** Moves this operator's own read marker; other operators' markers are untouched. Returns their count, as above. */
+export async function markOperatorThreadRead(operatorId: string, threadId: string, seenThroughAt: string): Promise<UnreadCount | null> {
   const { error } = await createAdminClient().rpc("support_mark_read_by_operator", {
     p_thread_id: threadId,
     p_operator_id: operatorId,

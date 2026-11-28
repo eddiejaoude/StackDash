@@ -6,8 +6,9 @@ import { Suspense, useEffect, useId, useRef, useState, type KeyboardEvent } from
 
 import { CloseIcon } from "@/components/icons";
 import { supportUserTopic } from "@/lib/support/live";
+import type { UnreadCount } from "@/lib/support/unread";
 
-import { UnreadBadge, unreadCountFrom, useSetUnreadCount, useSupportShell, useUnreadCount } from "../support-unread";
+import { UnreadBadge, unreadFrom, useSetUnreadCount, useSupportShell, useUnreadCount } from "../support-unread";
 import { useSupportChannel } from "../use-support-channel";
 
 /*
@@ -69,14 +70,14 @@ function Launcher({ userId }: Readonly<{ userId: string }>) {
     countRead.current?.abort();
     const controller = new AbortController();
     countRead.current = controller;
-    let count: number | null = null;
+    let unread: UnreadCount | null = null;
     try {
       const response = await fetch("/api/support/threads", { signal: controller.signal, cache: "no-store" });
-      if (response.ok) count = unreadCountFrom(await response.json());
+      if (response.ok) unread = unreadFrom(await response.json());
     } catch {
       // A failed or cancelled read leaves the badge as it is (null below), as an unknown count does.
     }
-    if (!controller.signal.aborted) setUnread("member", count);
+    if (!controller.signal.aborted) setUnread("member", unread);
   }
 
   useEffect(() => () => countRead.current?.abort(), []);

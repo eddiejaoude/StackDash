@@ -19,6 +19,8 @@ import {
   expectJoined,
   memberContext,
   removeSupportMember,
+  seedOperatorReply,
+  seedThread,
   spendSendLimit,
   supportDeliveries,
   supportStreamReady,
@@ -307,6 +309,71 @@ test.describe("writing to support as a member", () => {
       await expect(panel).toBeHidden();
       await expect(button).toBeFocused();
       await expect(button).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      await context.close();
+      await removeSupportMember(member);
+    }
+  });
+
+  test("a count read before the conversation is marked read never brings the badge back, however late it answers", async ({ browser }) => {
+    // The CI failure of PR #682 (run 46177278298), made certain: opening the launcher reads the list
+    // (with the unread count) and marks the conversation on screen read at the same moment.
+    test.slow();
+    const member = await createSupportMember("late-count");
+    const context = await memberContext(browser, member);
+    try {
+      const threadId = await seedThread(member, "Why did my alert not fire?", "Why did my alert not fire?");
+      const page = await context.newPage();
+      const join = watchSupportJoin(page, supportUserTopic(member.user.id));
+      const timeline = `/w/${member.workspace.slug}/timeline`;
+      await page.goto(timeline);
+      await expectJoined(join, supportUserTopic(member.user.id));
+      // Opened once and closed, the panel reads each reply in the background, so it holds the
+      // reply when it opens again and marks it read straight away.
+      const panel = await openLauncher(page);
+      await page.keyboard.press("Escape");
+      await expect(panel).toBeHidden();
+      const reply = "It fired at 09:00. Check your spam folder.";
+      await seedOperatorReply(threadId, reply);
+      await expect(launcher(page)).toHaveAccessibleName("Message support 1 unread", { timeout: LIVE_TIMEOUT_MS });
+      const closedPanel = page.getByRole("dialog", { name: "Chat with support", includeHidden: true });
+      await expect(closedPanel.getByRole("region", { name: "Conversation with support", includeHidden: true })).toContainText(reply, {
+        timeout: LIVE_TIMEOUT_MS,
+      });
+
+      // The list is counted before the mark (the mark waits for that), then answers only once the
+      // mark has cleared the badge: an older count arriving last.
+      const listCounted = Promise.withResolvers<void>();
+      const answerList = Promise.withResolvers<void>();
+      let held = false;
+      await page.route(
+        (url) => url.pathname === "/api/support/threads",
+        async (route) => {
+          if (held) return route.fallback();
+          held = true;
+          const response = await route.fetch();
+          listCounted.resolve();
+          await answerList.promise;
+          await route.fulfill({ response });
+        },
+      );
+      await page.route(
+        (url) => url.pathname === timeline,
+        async (route) => {
+          const request = route.request();
+          if (request.method() !== "POST" || !(request.postData() ?? "").includes("seenThrough")) return route.fallback();
+          await listCounted.promise;
+          await route.continue();
+        },
+      );
+      await launcher(page).click();
+      await expect(launcher(page)).toHaveAccessibleName("Message support", { timeout: LIVE_TIMEOUT_MS });
+      // The panel reads the conversation only once the list has answered.
+      const conversationRead = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/support/threads/${threadId}`);
+      answerList.resolve();
+      await conversationRead;
+      await expect(memberConversation(panel)).toContainText(reply);
+      await expect(launcher(page)).toHaveAccessibleName("Message support");
     } finally {
       await context.close();
       await removeSupportMember(member);

@@ -56,7 +56,12 @@ export function LauncherPanel({ open, revision }: Readonly<{ open: boolean; revi
     const controller = new AbortController();
     request.current = controller;
     const { signal } = controller;
-    const pageRead = fetchThreadPage(null, signal);
+    // The list's count goes to the badges once, when it arrives. It may arrive after a mark-read
+    // that started with it, which the badges sort out by when each count was taken.
+    const pageRead = fetchThreadPage(null, signal).then((page) => {
+      if (!signal.aborted && page.ok) setUnread("member", page.value.unread);
+      return page;
+    });
     let id = threadId;
     if (id === null) {
       const page = await pageRead;
@@ -65,7 +70,6 @@ export function LauncherPanel({ open, revision }: Readonly<{ open: boolean; revi
         setState({ kind: "failed" });
         return;
       }
-      setUnread("member", page.value.unreadCount);
       const first = page.value.threads[0];
       if (first === undefined) {
         setState({ kind: "empty" });
@@ -73,9 +77,8 @@ export function LauncherPanel({ open, revision }: Readonly<{ open: boolean; revi
       }
       id = first.id;
     }
-    const [page, read] = await Promise.all([pageRead, fetchConversation(id, null, signal)]);
+    const read = await fetchConversation(id, null, signal);
     if (signal.aborted) return;
-    if (page.ok) setUnread("member", page.value.unreadCount);
     if (!read.ok) {
       // Gone since the list was read: show what the list holds now.
       if (read.failure === "not_found" && threadId !== null) {
@@ -110,8 +113,8 @@ export function LauncherPanel({ open, revision }: Readonly<{ open: boolean; revi
   const markFailure = useMarkRead({
     conversation,
     visible: open,
-    onRead: (threadId, unreadCount) => {
-      setUnread("member", unreadCount);
+    onRead: (threadId, unread) => {
+      setUnread("member", unread);
       setState((current) =>
         current.kind === "thread" && current.conversation.thread.id === threadId
           ? { kind: "thread", conversation: asRead(current.conversation) }

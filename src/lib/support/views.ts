@@ -1,6 +1,7 @@
 import type { Database } from "@/lib/supabase/database.types";
 
 import type { AttachmentMime } from "./attachments";
+import type { UnreadCount } from "./unread";
 
 /*
  * The shapes support chat (#680) hands to screens: the data layer (threads.ts) returns them to
@@ -110,8 +111,11 @@ export type SupportFailure = Readonly<{
 
 export type SendMessageResult = Readonly<{ ok: true; threadId: string; messageId: string }> | SupportFailure;
 
-/** `unreadCount` is the reader's fresh badge count, or null when it could not be read (keep the badge). */
-export type MarkThreadReadResult = Readonly<{ ok: true; unreadCount: number | null }> | SupportFailure;
+/**
+ * `unread` is the reader's fresh badge count, counted after the mark committed, or null when it
+ * could not be read (keep the badge).
+ */
+export type MarkThreadReadResult = Readonly<{ ok: true; unread: UnreadCount | null }> | SupportFailure;
 
 export type SetThreadStatusResult = Readonly<{ ok: true; status: SupportThreadStatus }> | SupportFailure;
 

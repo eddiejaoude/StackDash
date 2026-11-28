@@ -1,9 +1,9 @@
 "use client";
 
-import { createContext, use, useState, type ReactNode } from "react";
+import { createContext, use, useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { UNREAD_COUNT_CAP } from "@/lib/support/limits";
-import { unreadBadgeLabel } from "@/lib/support/unread";
+import { laterUnread, unreadBadgeLabel, type UnreadCount } from "@/lib/support/unread";
 
 /*
  * Support chat's unread counts in the app shell (#680): the member's own (the launcher and the
@@ -12,51 +12,48 @@ import { unreadBadgeLabel } from "@/lib/support/unread";
  * unwraps it with `use()` behind its own Suspense boundary, so the header never waits for a count.
  *
  * After that the counts change in the browser: a mark-read result, or a read after a Realtime hint
- * (GET /api/support/threads, GET /api/support/inbox/unread), sets the scope's count here. A set
- * belongs to the promise it was made against, so the next server render of the shell (a refresh, a
- * navigation that renders the layout again) brings a new promise and its numbers win, and a count
- * set earlier can never hide a newer one from the server. A null count is unknown: the badge keeps
- * what it showed.
+ * (GET /api/support/threads, GET /api/support/inbox/unread), hands the scope's count here. Every
+ * count says when the database counted it, and a badge shows the newest count it has, from the
+ * server render or from the browser alike (laterUnread), never simply the last one to arrive. Reads
+ * overlap: the launcher's list read and its mark-read start together, and a refresh of the shell
+ * can start before a mark-read and answer after it. An older count landing last must not bring back
+ * a badge the reader just cleared. A null count is unknown: the badge keeps what it showed.
  */
 
 /** What the shell knows about the signed-in user for support chat, or null when nobody is signed in. */
 export type SupportShell = Readonly<{
   userId: string;
   /** The member's threads with unread replies, or null when unknown. */
-  memberUnread: number | null;
+  memberUnread: UnreadCount | null;
   /** A super admin's active threads with unread activity; null for anyone else, or when unknown. */
-  operatorUnread: number | null;
+  operatorUnread: UnreadCount | null;
 }>;
 
 export type UnreadScope = "member" | "operator";
 
-type Counts = Readonly<Record<UnreadScope, number | null>>;
+type Counts = Readonly<Record<UnreadScope, UnreadCount | null>>;
 
 const NOTHING_SET: Counts = { member: null, operator: null };
 
 type ShellState = Readonly<{
   shell: Promise<SupportShell | null>;
-  /** Counts set in the browser since `setFor` was the shell's promise. */
+  /** The newest count the browser was handed for each scope. */
   set: Counts;
-  setFor: Promise<SupportShell | null>;
-  setCount: (scope: UnreadScope, count: number | null) => void;
+  setCount: (scope: UnreadScope, unread: UnreadCount | null) => void;
 }>;
 
 const ShellContext = createContext<ShellState | null>(null);
 
 export function SupportShellProvider({ shell, children }: { shell: Promise<SupportShell | null>; children: ReactNode }) {
-  const [state, setState] = useState<Readonly<{ setFor: Promise<SupportShell | null>; set: Counts }>>({ setFor: shell, set: NOTHING_SET });
-
-  function setCount(scope: UnreadScope, count: number | null): void {
-    if (count === null) return;
-    setState((current) => {
-      const base = current.setFor === shell ? current.set : NOTHING_SET;
-      if (current.setFor === shell && base[scope] === count) return current;
-      return { setFor: shell, set: { ...base, [scope]: count } };
+  const [set, setSet] = useState<Counts>(NOTHING_SET);
+  const setCount = useCallback((scope: UnreadScope, unread: UnreadCount | null) => {
+    setSet((current) => {
+      const newest = laterUnread(current[scope], unread);
+      return newest === current[scope] ? current : { ...current, [scope]: newest };
     });
-  }
-
-  return <ShellContext value={{ shell, set: state.set, setFor: state.setFor, setCount }}>{children}</ShellContext>;
+  }, []);
+  const value = useMemo<ShellState>(() => ({ shell, set, setCount }), [shell, set, setCount]);
+  return <ShellContext value={value}>{children}</ShellContext>;
 }
 
 const NO_SHELL: Promise<SupportShell | null> = Promise.resolve(null);
@@ -66,30 +63,34 @@ export function useSupportShell(): SupportShell | null {
   return use(use(ShellContext)?.shell ?? NO_SHELL);
 }
 
-/** The scope's current count, null when unknown; suspends until the server read arrives. */
+/** The scope's newest count, null when unknown; suspends until the server read arrives. */
 export function useUnreadCount(scope: UnreadScope): number | null {
   const state = use(ShellContext);
   const shell = use(state?.shell ?? NO_SHELL);
   if (state === null) return null;
-  const set = state.setFor === state.shell ? state.set[scope] : null;
-  return set ?? (scope === "member" ? shell?.memberUnread : shell?.operatorUnread) ?? null;
+  const rendered = (scope === "member" ? shell?.memberUnread : shell?.operatorUnread) ?? null;
+  return laterUnread(rendered, state.set[scope])?.count ?? null;
 }
 
 const ignore = (): void => {};
 
-/** Hands a count the server answered to the badges; null keeps them as they are. A no-op outside the provider. */
-export function useSetUnreadCount(): (scope: UnreadScope, count: number | null) => void {
+/** Hands a count the server answered to the badges; null, or an older count, leaves them as they are. A no-op outside the provider. */
+export function useSetUnreadCount(): (scope: UnreadScope, unread: UnreadCount | null) => void {
   return use(ShellContext)?.setCount ?? ignore;
 }
 
 /**
- * The count read from an unread route's JSON body (`{ unreadCount }`), or null when it is unknown or
- * the body has any other shape. Narrowed by hand, so the shell's bundle carries no schema library.
+ * The count read from an unread route's JSON body (`{ unread: { count, countedAt } }`), or null
+ * when it is unknown or the body has any other shape. Narrowed by hand, so the shell's bundle
+ * carries no schema library.
  */
-export function unreadCountFrom(body: unknown): number | null {
+export function unreadFrom(body: unknown): UnreadCount | null {
   if (typeof body !== "object" || body === null) return null;
-  const count: unknown = Reflect.get(body, "unreadCount");
-  return typeof count === "number" && Number.isFinite(count) ? count : null;
+  const unread: unknown = Reflect.get(body, "unread");
+  if (typeof unread !== "object" || unread === null) return null;
+  const count: unknown = Reflect.get(unread, "count");
+  const countedAt: unknown = Reflect.get(unread, "countedAt");
+  return typeof count === "number" && Number.isFinite(count) && typeof countedAt === "string" ? { count, countedAt } : null;
 }
 
 /**

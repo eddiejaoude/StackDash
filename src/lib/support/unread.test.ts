@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { instantMicros, isAfter, isUnread, unreadBadgeLabel } from "./unread";
+import { instantMicros, isAfter, isUnread, laterUnread, unreadBadgeLabel, type UnreadCount } from "./unread";
 
 describe("instantMicros", () => {
   it.each([
@@ -49,6 +49,47 @@ describe("isUnread", () => {
   it("never raises a badge for a timestamp it cannot read", () => {
     expect(isUnread("not a date", null)).toBe(false);
     expect(isUnread("not a date", LAST)).toBe(false);
+  });
+});
+
+describe("laterUnread", () => {
+  // The CI failure of PR #682: the panel's list read counted 1 before the mark-read committed, the
+  // mark-read counted 0 after it, and the list's answer arrived last.
+  const BEFORE_MARK: UnreadCount = { count: 1, countedAt: "2026-11-28T18:52:03.850000+00:00" };
+  const AFTER_MARK: UnreadCount = { count: 0, countedAt: "2026-11-28T18:52:03.900000+00:00" };
+
+  it("keeps the newer count when an older one arrives after it", () => {
+    expect(laterUnread(AFTER_MARK, BEFORE_MARK)).toBe(AFTER_MARK);
+  });
+
+  it("takes a newer count over the one held", () => {
+    expect(laterUnread(BEFORE_MARK, AFTER_MARK)).toBe(AFTER_MARK);
+  });
+
+  it("tells apart counts one microsecond apart, which Date.parse cannot", () => {
+    const later: UnreadCount = { count: 2, countedAt: "2026-11-28T18:52:03.850001+00:00" };
+    expect(laterUnread(BEFORE_MARK, later)).toBe(later);
+    expect(laterUnread(later, BEFORE_MARK)).toBe(later);
+  });
+
+  it("keeps the count held on a tie, however the other is spelled", () => {
+    const same: UnreadCount = { count: 3, countedAt: "2026-11-28T19:52:03.85+01:00" };
+    expect(laterUnread(BEFORE_MARK, same)).toBe(BEFORE_MARK);
+  });
+
+  it.each([
+    ["nothing held, a count answered", null, AFTER_MARK, AFTER_MARK],
+    ["a count held, nothing answered (unknown)", AFTER_MARK, null, AFTER_MARK],
+    ["nothing either way", null, null, null],
+  ])("%s", (_title, current, next, expected) => {
+    expect(laterUnread(current, next)).toBe(expected);
+  });
+
+  it("never lets a count whose time cannot be read replace one, and replaces one whose time cannot be read", () => {
+    const unreadable: UnreadCount = { count: 5, countedAt: "not a date" };
+    expect(laterUnread(AFTER_MARK, unreadable)).toBe(AFTER_MARK);
+    expect(laterUnread(null, unreadable)).toBeNull();
+    expect(laterUnread(unreadable, AFTER_MARK)).toBe(AFTER_MARK);
   });
 });
 

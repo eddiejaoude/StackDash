@@ -4,8 +4,9 @@ import Link from "next/link";
 import { Suspense, useEffect, useRef } from "react";
 
 import { SUPPORT_OPERATORS_TOPIC } from "@/lib/support/live";
+import type { UnreadCount } from "@/lib/support/unread";
 
-import { UnreadBadge, unreadCountFrom, useSetUnreadCount, useSupportShell, useUnreadCount } from "./support-unread";
+import { UnreadBadge, unreadFrom, useSetUnreadCount, useSupportShell, useUnreadCount } from "./support-unread";
 import { useSupportChannel } from "./use-support-channel";
 
 /*
@@ -42,10 +43,10 @@ function LiveOperatorBadge({ operatorId }: Readonly<{ operatorId: string }>) {
     countRead.current?.abort();
     const controller = new AbortController();
     countRead.current = controller;
-    let fresh: number | null = null;
+    let fresh: UnreadCount | null = null;
     try {
       const response = await fetch("/api/support/inbox/unread", { signal: controller.signal, cache: "no-store" });
-      if (response.ok) fresh = unreadCountFrom(await response.json());
+      if (response.ok) fresh = unreadFrom(await response.json());
     } catch {
       // A failed or cancelled read leaves the badge as it is (null below), as an unknown count does.
     }

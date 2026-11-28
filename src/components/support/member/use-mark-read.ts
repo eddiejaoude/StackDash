@@ -3,6 +3,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { markThreadRead } from "@/app/account/messages/actions";
+import type { UnreadCount } from "@/lib/support/unread";
 import type { MarkThreadReadResult, SupportFailure } from "@/lib/support/views";
 
 import { markReadForm, type MemberConversation } from "./conversation";
@@ -14,8 +15,9 @@ const CONNECTION_FAILED: SupportFailure = {
 
 /**
  * Marks the member's conversation read through its `seenThrough` once it is on screen (`visible`),
- * once per newest read, and hands the fresh unread count to `onRead`. Answers the latest failure,
- * for an assertive region, or null.
+ * once per newest read, and hands the fresh unread count to `onRead` (counted after the mark, so a
+ * list read that started with it never outranks it on the badge). Answers the latest failure, for
+ * an assertive region, or null.
  */
 export function useMarkRead({
   conversation,
@@ -24,7 +26,7 @@ export function useMarkRead({
 }: Readonly<{
   conversation: MemberConversation | null;
   visible: boolean;
-  onRead: (threadId: string, unreadCount: number | null) => void;
+  onRead: (threadId: string, unread: UnreadCount | null) => void;
 }>): SupportFailure | null {
   const [failure, setFailure] = useState<SupportFailure | null>(null);
   const marked = useRef<string | null>(null);
@@ -38,7 +40,7 @@ export function useMarkRead({
       return;
     }
     setFailure(null);
-    onRead(threadId, result.unreadCount);
+    onRead(threadId, result.unread);
   });
 
   const mark = useEffectEvent((shown: MemberConversation) => {

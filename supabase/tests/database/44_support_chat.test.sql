@@ -1,7 +1,8 @@
 -- Support chat (#680): the operator mirror (20261128120000_super_admins.sql), the conversation
 -- tables and their policies (20261128120100_support_chat.sql), attachments
 -- (20261128120200_support_attachments.sql), and the functions every read and write goes through
--- (20261128120300_support_chat_functions.sql).
+-- (20261128120300_support_chat_functions.sql), with the unread counts' counted_at
+-- (20261128120500_support_unread_counted_at.sql).
 --
 -- The owner reads their own thread, another user cannot, a super admin can, and a super admin whose
 -- address left the env list (or whose account email changed) cannot. Operators read independently.
@@ -14,7 +15,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(96);
+select plan(98);
 
 create schema support_test;
 grant usage on schema support_test to anon, authenticated;
@@ -305,7 +306,17 @@ select results_eq(
   $$ values ('replied', true) $$,
   'reply: the thread is replied and its last activity is the reply');
 
-select is(public.support_member_unread_count('68000001-0000-4000-8000-000000000000'), 1, 'unread: the reply is unread for the owner');
+select is(
+  (select c.unread_count from public.support_member_unread_count('68000001-0000-4000-8000-000000000000') as c), 1,
+  'unread: the reply is unread for the owner');
+select results_eq(
+  $$ select c.counted_at = now() from public.support_member_unread_count('68000001-0000-4000-8000-000000000000') as c $$,
+  $$ values (true) $$,
+  'unread: the owner''s count says when the database counted it, the counting transaction''s start');
+select results_eq(
+  $$ select c.counted_at = now() from public.support_operator_unread_count('68000004-0000-4000-8000-000000000000') as c $$,
+  $$ values (true) $$,
+  'unread: an operator''s count says when it was counted too');
 select results_eq(
   $$
     select t.subject, t.last_message_at > coalesce(t.read_at, '-infinity'::timestamptz)
@@ -328,7 +339,9 @@ select results_eq(
 select ok(
   public.support_mark_read_by_member((select id from support_test.ids where name = 'thread_a'), '68000001-0000-4000-8000-000000000000', now()),
   'read: the owner reading through the reply advances their marker');
-select is(public.support_member_unread_count('68000001-0000-4000-8000-000000000000'), 0, 'read: the owner has nothing unread');
+select is(
+  (select c.unread_count from public.support_member_unread_count('68000001-0000-4000-8000-000000000000') as c), 0,
+  'read: the owner has nothing unread');
 select is(
   public.support_mark_read_by_member((select id from support_test.ids where name = 'thread_a'), '68000001-0000-4000-8000-000000000000', now()), false,
   'read: reading again advances nothing');
@@ -376,7 +389,7 @@ select ok(
   public.support_mark_read_by_operator((select id from support_test.ids where name = 'thread_a'), '68000004-0000-4000-8000-000000000000', now() - interval '1 minute'),
   'read: an operator marks what their screen showed, a minute before the new message');
 select ok(
-  public.support_operator_unread_count('68000004-0000-4000-8000-000000000000') >= 1
+  (select c.unread_count from public.support_operator_unread_count('68000004-0000-4000-8000-000000000000') as c) >= 1
     and (select r.read_at < t.last_message_at from public.support_thread_reads r join public.support_threads t on t.id = r.thread_id
          where r.thread_id = (select id from support_test.ids where name = 'thread_a') and r.user_id = '68000004-0000-4000-8000-000000000000'),
   'read: a marker never covers a message newer than what the reader saw');

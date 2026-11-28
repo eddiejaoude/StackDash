@@ -1394,7 +1394,9 @@ isOneToOne: false
             }[]
                            },
 "support_member_unread_count":
-{ Args: { "p_user_id": string }; Returns: number
+{ Args: { "p_user_id": string }; Returns: {
+              "counted_at": string,"unread_count": number
+            }[]
                            },
 "support_operator_reply":
 { Args: { "p_attachment_ids": (string)[],"p_body": string,"p_operator_id": string,"p_thread_id": string }; Returns: {
@@ -1407,7 +1409,9 @@ isOneToOne: false
             }[]
                            },
 "support_operator_unread_count":
-{ Args: { "p_operator_id": string }; Returns: number
+{ Args: { "p_operator_id": string }; Returns: {
+              "counted_at": string,"unread_count": number
+            }[]
                            },
 "support_send_member_message":
 { Args: { "p_attachment_ids": (string)[],"p_body": string,"p_thread_id": string,"p_user_id": string }; Returns: {

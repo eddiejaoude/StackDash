@@ -152,7 +152,7 @@ export function MessagesView({ userId, initialPage, initialConversation, initial
       return;
     }
     setListFailed(false);
-    setUnread("member", read.value.unreadCount);
+    setUnread("member", read.value.unread);
     setThreads((current) => withFreshPage(current, read.value.threads));
     // Rows past the first page stay; their cursor still reaches past them.
     setNextCursor((current) => (threads.length > read.value.threads.length ? current : read.value.nextCursor));
@@ -197,8 +197,8 @@ export function MessagesView({ userId, initialPage, initialConversation, initial
   const markFailure = useMarkRead({
     conversation,
     visible: wide || requestedId !== null,
-    onRead: (threadId, unreadCount) => {
-      setUnread("member", unreadCount);
+    onRead: (threadId, unread) => {
+      setUnread("member", unread);
       setThreads((current) => current.map((thread) => (thread.id === threadId && thread.unread ? { ...thread, unread: false } : thread)));
       setDetail((current) =>
         current.kind === "loaded" && current.conversation.thread.id === threadId ? { kind: "loaded", conversation: asRead(current.conversation) } : current,

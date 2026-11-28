@@ -8,7 +8,7 @@ import { z } from "zod";
 import { ATTACHMENT_BUCKET, SEND_LIMIT_PER_USER, SEND_WINDOW_SECONDS } from "../../src/lib/support/limits";
 import { SUPPORT_OPERATORS_TOPIC } from "../../src/lib/support/live";
 
-import { createSyntheticUser, removeSyntheticUser, type SyntheticUser } from "./auth";
+import { createSyntheticUser, E2E_USERS, findUserId, removeSyntheticUser, type SyntheticUser } from "./auth";
 import { adminClient, newAdminClient, personalWorkspace } from "./db";
 import { FrameSchema, LIVE_TIMEOUT_MS, StreamReadySchema } from "./realtime";
 
@@ -192,6 +192,32 @@ export async function supportDeliveries(threadId: string, recipient: string): Pr
     .eq("recipient", recipient);
   if (error) throw new Error(`Counting support emails failed (code ${error.code}).`);
   return count ?? 0;
+}
+
+/**
+ * A conversation the member started, written through the function the app's start action calls
+ * (support_start_thread), so a test can begin with one already there. Returns its id.
+ */
+export async function seedThread(member: SupportMember, subject: string, body: string): Promise<string> {
+  const { data, error } = await adminClient().rpc("support_start_thread", { p_user_id: member.user.id, p_subject: subject, p_body: body }).single();
+  if (error) throw new Error(`Starting a support conversation failed (code ${error.code}).`);
+  return data.thread_id;
+}
+
+/**
+ * A reply from the e2e owner, a super admin in every e2e run (playwright.config.ts), written through
+ * the function the inbox's reply action calls (support_operator_reply), which sends the member the
+ * same hint a reply from the inbox does. The owner's mirror row is synced first, as the app does on
+ * each admin check, because the function refuses an operator without one.
+ */
+export async function seedOperatorReply(threadId: string, body: string): Promise<void> {
+  const admin = adminClient();
+  const operatorId = await findUserId(admin, E2E_USERS.owner.email);
+  if (operatorId === null) throw new Error("No e2e owner; global setup creates it.");
+  const synced = await admin.rpc("sync_super_admin", { p_user_id: operatorId, p_listed_emails: [E2E_USERS.owner.email] });
+  if (synced.error) throw new Error(`Syncing the e2e owner's super admin row failed (code ${synced.error.code}).`);
+  const { error } = await admin.rpc("support_operator_reply", { p_thread_id: threadId, p_operator_id: operatorId, p_body: body, p_attachment_ids: [] });
+  if (error) throw new Error(`Replying as the e2e owner failed (code ${error.code}).`);
 }
 
 /** A PNG drawn by the browser, so its bytes are a real image the picker and the bucket accept. */
