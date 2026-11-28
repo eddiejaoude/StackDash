@@ -39,18 +39,20 @@ export function SiteNav({ anchorBase = "" }: SiteNavProps) {
           </span>
         </div>
 
-        <ul className="hidden items-center gap-8 lg:flex">
-          {sections.map((link) => (
-            <li key={link.href}>
-              <a
-                href={`${anchorBase}${link.href}`}
-                className="inline-flex min-h-6 items-center text-sm text-muted transition-colors hover:text-foreground"
-              >
-                {link.label}
-              </a>
-            </li>
-          ))}
-        </ul>
+        {sections.length > 0 && (
+          <ul className="hidden items-center gap-8 lg:flex">
+            {sections.map((link) => (
+              <li key={link.href}>
+                <a
+                  href={`${anchorBase}${link.href}`}
+                  className="inline-flex min-h-6 items-center text-sm text-muted transition-colors hover:text-foreground"
+                >
+                  {link.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
 
         <div className="flex items-center gap-4">
           <ul className="flex items-center gap-4">

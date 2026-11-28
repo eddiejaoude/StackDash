@@ -129,6 +129,8 @@ test.describe("keyboard, with motion on", () => {
 
   test("reaches the email field, the button, the repository link, and the animation's Pause control", async ({ page }) => {
     await page.goto("/");
+    // Pause works only once the picture has hydrated; before that Enter would do nothing.
+    await expectHydrated(page);
 
     await tabTo(page, page.getByRole("textbox", { name: FIELD }), 5);
     await page.keyboard.press("Tab");
