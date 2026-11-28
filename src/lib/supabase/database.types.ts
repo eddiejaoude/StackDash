@@ -1379,6 +1379,9 @@ isOneToOne: false
 "support_attachment_claimed":
 { Args: { "p_object_name": string }; Returns: boolean
                            },
+"support_attachment_object_readable":
+{ Args: { "p_object_name": string }; Returns: boolean
+                           },
 "support_broadcast":
 { Args: { "p_kind": string,"p_member_id": string,"p_operator_id": string,"p_thread_id": string,"p_to_member": boolean,"p_to_operators": boolean }; Returns: undefined
                            },

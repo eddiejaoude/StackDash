@@ -2,7 +2,8 @@
 -- tables and their policies (20261128120100_support_chat.sql), attachments
 -- (20261128120200_support_attachments.sql), and the functions every read and write goes through
 -- (20261128120300_support_chat_functions.sql), with the unread counts' counted_at
--- (20261128120500_support_unread_counted_at.sql).
+-- (20261128120500_support_unread_counted_at.sql) and the bucket's read policy
+-- (20261128120600_support_attachment_object_read.sql).
 --
 -- The owner reads their own thread, another user cannot, a super admin can, and a super admin whose
 -- address left the env list (or whose account email changed) cannot. Operators read independently.
@@ -15,7 +16,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(98);
+select plan(103);
 
 create schema support_test;
 grant usage on schema support_test to anon, authenticated;
@@ -645,6 +646,47 @@ select results_eq(
   $$ values ('Here is the screen.', 1, 'image/png') $$,
   'messages: a message carries its attachment, with its type');
 
+-- What the owner reads at the Storage API follows the table's rule (20261128120600): their own
+-- images, and an operator's once it is sent, though every one of them sits in the owner's folder.
+insert into support_test.ids (name, id)
+select 'claim_o_sent', s.attachment_id
+from public.stage_support_attachment('68000003-0000-4000-8000-000000000000', 'chart.png', 'image/png', 100, 20,
+  (select id from support_test.ids where name = 'thread_a')) as s;
+insert into storage.objects (bucket_id, name)
+select 'support-attachments', a.object_name from public.support_attachments a where a.id = (select id from support_test.ids where name = 'claim_o_sent');
+
+set local role authenticated;
+set local request.jwt.claims to '{"sub": "68000001-0000-4000-8000-000000000000", "role": "authenticated"}';
+select isnt_empty(
+  $$ select o.name from storage.objects o
+     where o.name = '68000001-0000-4000-8000-000000000000/' || (select id from support_test.ids where name = 'claim_a') || '.png' $$,
+  'bucket: the owner reads the image they sent');
+select is_empty(
+  $$ select o.name from storage.objects o
+     where o.name = '68000001-0000-4000-8000-000000000000/' || (select id from support_test.ids where name = 'claim_o_sent') || '.png' $$,
+  'bucket: the owner cannot read an image an operator has not sent, though it sits in their folder');
+set local request.jwt.claims to '{"sub": "68000003-0000-4000-8000-000000000000", "role": "authenticated"}';
+select isnt_empty(
+  $$ select o.name from storage.objects o
+     where o.name = '68000001-0000-4000-8000-000000000000/' || (select id from support_test.ids where name = 'claim_o_sent') || '.png' $$,
+  'bucket: the operator reads it');
+reset role;
+reset request.jwt.claims;
+
+insert into support_test.ids (name, id)
+select 'message_with_operator_image', r.message_id
+from public.support_operator_reply((select id from support_test.ids where name = 'thread_a'), '68000003-0000-4000-8000-000000000000',
+  'Here is the chart.', array[(select id from support_test.ids where name = 'claim_o_sent')]) as r;
+
+set local role authenticated;
+set local request.jwt.claims to '{"sub": "68000001-0000-4000-8000-000000000000", "role": "authenticated"}';
+select isnt_empty(
+  $$ select o.name from storage.objects o
+     where o.name = '68000001-0000-4000-8000-000000000000/' || (select id from support_test.ids where name = 'claim_o_sent') || '.png' $$,
+  'bucket: the owner reads the operator''s image once it is sent');
+reset role;
+reset request.jwt.claims;
+
 select ok(
   exists (select 1 from public.list_stale_support_attachments(now() + interval '1 hour', 100) s
           join public.support_attachments a on a.id = s.id where a.uploader_id = '68000003-0000-4000-8000-000000000000'),
@@ -660,10 +702,19 @@ select ok(
   exists (select 1 from public.list_orphaned_support_objects(now() + interval '1 hour', 1000) o
           where o.object_name = '68000001-0000-4000-8000-000000000000/orphan.png'),
   'sweep: an object no row names is listed as an orphan');
+
+set local role authenticated;
+set local request.jwt.claims to '{"sub": "68000001-0000-4000-8000-000000000000", "role": "authenticated"}';
+select is_empty(
+  $$ select o.name from storage.objects o where o.name = '68000001-0000-4000-8000-000000000000/orphan.png' $$,
+  'bucket: an object no row names, as a removed image whose Storage delete failed leaves, is not the owner''s to read');
+reset role;
+reset request.jwt.claims;
+
 select results_eq(
   $$ select o.object_name like '68000001-0000-4000-8000-000000000000/%' from public.list_owner_support_objects('68000001-0000-4000-8000-000000000000', 1000) o $$,
-  $$ values (true), (true) $$,
-  'account deletion: every object in the owner''s folder is listed, theirs and the orphan alike');
+  $$ values (true), (true), (true) $$,
+  'account deletion: every object in the owner''s folder is listed, theirs, an operator''s, and the orphan alike');
 
 -- ---------------------------------------------------------------------------
 -- Deleting the account removes its threads, messages, markers, and attachment rows.
