@@ -94,6 +94,12 @@ describe("attachmentRefusalMessage", () => {
     );
   });
 
+  it("says when attaching works again at the cap on unsent images, which no screen lists", () => {
+    expect(attachmentRefusalMessage("staged_cap", { name: "chart.png", size: 1 })).toBe(
+      "You have 20 images that were attached and never sent, the most you can hold at once, so this one was not attached. Unsent images are cleared within 2 days of being attached, and you can attach images again as they go. To attach this one sooner, remove an image from a message you have not sent yet.",
+    );
+  });
+
   it("never uses a dash, in any refusal", () => {
     const refusals = ["svg", "type", "empty", "too_large", "count", "staged_cap", "thread", "upload", "unreadable"] as const;
     for (const refusal of refusals) expect(attachmentRefusalMessage(refusal, { name: "a.png", size: 1 })).not.toMatch(/[\u2013\u2014]/);

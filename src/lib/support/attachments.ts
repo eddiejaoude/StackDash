@@ -1,4 +1,4 @@
-import { ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, STAGED_ATTACHMENTS_PER_UPLOADER } from "./limits";
+import { ATTACHMENT_SWEEP_AGE_HOURS, ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, STAGED_ATTACHMENTS_PER_UPLOADER } from "./limits";
 
 /*
  * What an image attachment may be (#680), decided by its content, never by its name or by the
@@ -104,6 +104,9 @@ export function formatMegabytes(bytes: number): string {
 }
 
 const FORMATS = "PNG, JPEG, GIF, or WebP";
+// The retention job runs once a UTC day and deletes unsent images older than ATTACHMENT_SWEEP_AGE_HOURS,
+// so an unsent image is gone at most a day after it is old enough.
+const UNSENT_CLEARED_WITHIN_DAYS = Math.ceil(ATTACHMENT_SWEEP_AGE_HOURS / 24) + 1;
 
 /**
  * What a refusal says: what happened and what to do next. `file` names the file where one is
@@ -123,7 +126,7 @@ export function attachmentRefusalMessage(refusal: AttachmentRefusal, file?: Read
     case "count":
       return `A message can carry up to ${ATTACHMENTS_PER_MESSAGE} images. Send this message, then attach the rest to the next one.`;
     case "staged_cap":
-      return `You have ${STAGED_ATTACHMENTS_PER_UPLOADER} images waiting to be sent. Send or remove some of them, then attach this one again.`;
+      return `You have ${STAGED_ATTACHMENTS_PER_UPLOADER} images that were attached and never sent, the most you can hold at once, so this one was not attached. Unsent images are cleared within ${UNSENT_CLEARED_WITHIN_DAYS} days of being attached, and you can attach images again as they go. To attach this one sooner, remove an image from a message you have not sent yet.`;
     case "thread":
       return "This conversation is no longer available, so the image was not attached. Reload the page to see your conversations.";
     case "upload":
