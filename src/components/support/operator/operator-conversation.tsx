@@ -261,66 +261,69 @@ function ConversationPane({ threadId, backHref, signInHref }: Readonly<{ threadI
         Back to conversations
       </Link>
 
-      <LiveRegion tone="status" className="text-sm text-muted">
-        {loaded === null && loadFailure === null ? <p>Loading the conversation</p> : null}
-      </LiveRegion>
-      <LiveRegion tone="error" className="text-sm">
-        {loadFailure === null ? null : (
-          <div className="flex flex-col items-start gap-3 rounded-lg border border-danger/40 px-4 py-3">
-            <p className="text-danger">
-              {loadFailure.kind === "gone"
-                ? "This conversation is no longer available. Choose another conversation from the list."
-                : loadFailure.kind === "signed_out"
-                  ? "Your session has ended, so this conversation could not be loaded. Sign in again to keep reading."
-                  : loaded === null
-                    ? "This conversation could not be loaded. Check your connection, then try again."
-                    : "The newest messages could not be loaded. Check your connection, then try again."}
-              <ReferenceNote referenceId={loadFailure.referenceId} />
-            </p>
-            {loadFailure.kind === "signed_out" ? (
-              <a href={signInHref} className={buttonClass("secondary", "sm")}>
-                Sign in again
-              </a>
-            ) : loadFailure.kind === "failed" ? (
-              <button type="button" onClick={() => setReloads((count) => count + 1)} className={buttonClass("secondary", "sm")}>
-                Try again
-              </button>
-            ) : null}
-          </div>
-        )}
-      </LiveRegion>
-
-      <div className="flex flex-wrap items-start gap-3 border-b border-line pb-4">
-        {thread === null ? null : <MemberAvatar url={thread.member.avatarUrl} size={40} />}
-        <div className="min-w-0 flex-1">
-          <h2 id={headingId} ref={heading} tabIndex={-1} className={thread === null ? "sr-only" : "truncate text-lg font-semibold tracking-tight"}>
-            {name ?? "Conversation"}
-          </h2>
-          {thread === null ? null : (
-            <>
-              {thread.member.name !== null && thread.member.email !== null ? (
-                <p className="break-all text-sm text-muted">{thread.member.email}</p>
-              ) : null}
-              <p className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-muted">
-                <span>{OPERATOR_STATUS_LABELS[thread.status]}</span>
-                <MemberOnline userId={thread.member.userId} />
+      {/* The header with every announcement about the conversation, in one block: a region with
+          nothing to say takes no room and adds no gap to the pane, and stays mounted. */}
+      <div>
+        <LiveRegion tone="status" className="text-sm text-muted">
+          {loaded === null && loadFailure === null ? <p className="mb-4">Loading the conversation</p> : null}
+        </LiveRegion>
+        <LiveRegion tone="error" className="text-sm">
+          {loadFailure === null ? null : (
+            <div className="mb-4 flex flex-col items-start gap-3 rounded-lg border border-danger/40 px-4 py-3">
+              <p className="text-danger">
+                {loadFailure.kind === "gone"
+                  ? "This conversation is no longer available. Choose another conversation from the list."
+                  : loadFailure.kind === "signed_out"
+                    ? "Your session has ended, so this conversation could not be loaded. Sign in again to keep reading."
+                    : loaded === null
+                      ? "This conversation could not be loaded. Check your connection, then try again."
+                      : "The newest messages could not be loaded. Check your connection, then try again."}
+                <ReferenceNote referenceId={loadFailure.referenceId} />
               </p>
-            </>
+              {loadFailure.kind === "signed_out" ? (
+                <a href={signInHref} className={buttonClass("secondary", "sm")}>
+                  Sign in again
+                </a>
+              ) : loadFailure.kind === "failed" ? (
+                <button type="button" onClick={() => setReloads((count) => count + 1)} className={buttonClass("secondary", "sm")}>
+                  Try again
+                </button>
+              ) : null}
+            </div>
+          )}
+        </LiveRegion>
+        <div className="flex flex-wrap items-start gap-3 border-b border-line pb-4">
+          {thread === null ? null : <MemberAvatar url={thread.member.avatarUrl} size={40} />}
+          <div className="min-w-0 flex-1">
+            <h2 id={headingId} ref={heading} tabIndex={-1} className={thread === null ? "sr-only" : "truncate text-lg font-semibold tracking-tight"}>
+              {name ?? "Conversation"}
+            </h2>
+            {thread === null ? null : (
+              <>
+                {thread.member.name !== null && thread.member.email !== null ? (
+                  <p className="break-all text-sm text-muted">{thread.member.email}</p>
+                ) : null}
+                <p className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-muted">
+                  <span>{OPERATOR_STATUS_LABELS[thread.status]}</span>
+                  <MemberOnline userId={thread.member.userId} />
+                </p>
+              </>
+            )}
+          </div>
+          {thread === null ? null : (
+            <GuardedButton
+              type="button"
+              unavailable={statusPending || conversation?.seenThrough === null}
+              onClick={() => changeStatus(closed ? "open" : "closed")}
+              className={buttonClass("secondary", "sm")}
+            >
+              {statusPending ? (requestedStatus === "closed" ? "Closing" : "Reopening") : closed ? "Reopen conversation" : "Close conversation"}
+            </GuardedButton>
           )}
         </div>
-        {thread === null ? null : (
-          <GuardedButton
-            type="button"
-            unavailable={statusPending || conversation?.seenThrough === null}
-            onClick={() => changeStatus(closed ? "open" : "closed")}
-            className={buttonClass("secondary", "sm")}
-          >
-            {statusPending ? (requestedStatus === "closed" ? "Closing" : "Reopening") : closed ? "Reopen conversation" : "Close conversation"}
-          </GuardedButton>
-        )}
+        <OutcomeAnnouncement outcome={statusOutcome} className="text-sm" messageClassName="mt-4" />
+        <FailureAnnouncement failure={readFailure === null ? null : { message: readFailure }} className="text-sm" messageClassName="mt-4" />
       </div>
-      <OutcomeAnnouncement outcome={statusOutcome} className="text-sm" />
-      <FailureAnnouncement failure={readFailure === null ? null : { message: readFailure }} className="text-sm" />
 
       {thread === null || loaded === null || name === null ? null : (
         <>
