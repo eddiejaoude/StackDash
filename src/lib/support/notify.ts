@@ -51,9 +51,9 @@ const threadRow = z.object({
 
 type NotifyThread = z.infer<typeof threadRow>;
 
-/** The thread for an email. The member's name is their own free text, cut as the inbox cuts it (memberName). */
+/** The thread for an email, with no reader's marker. The member's name is their own free text, cut as the inbox cuts it (memberName). */
 async function loadThread(threadId: string): Promise<NotifyThread | null> {
-  const { data, error } = await createAdminClient().rpc("support_thread_detail", { p_thread_id: threadId, p_reader_id: threadId });
+  const { data, error } = await createAdminClient().rpc("support_thread_detail", { p_thread_id: threadId });
   if (error) throw new Error("Loading a support thread for email failed", { cause: error });
   const [row] = z.array(threadRow).parse(data);
   return row === undefined ? null : { ...row, member_name: memberName(row.member_name) };
