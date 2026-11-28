@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, use, useCallback, useMemo, useState, type ReactNode } from "react";
+import { createContext, use, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { UNREAD_COUNT_CAP } from "@/lib/support/limits";
 import { laterUnread, unreadBadgeLabel, type UnreadCount } from "@/lib/support/unread";
@@ -18,6 +18,14 @@ import { laterUnread, unreadBadgeLabel, type UnreadCount } from "@/lib/support/u
  * overlap: the launcher's list read and its mark-read start together, and a refresh of the shell
  * can start before a mark-read and answer after it. An older count landing last must not bring back
  * a badge the reader just cleared. A null count is unknown: the badge keeps what it showed.
+ *
+ * The browser's counts live in a store outside React state, read with useSyncExternalStore, and the
+ * context only hands the store down, so a new count never changes it. The provider wraps the page,
+ * and a context value that changes schedules work on every Suspense boundary below it that has not
+ * hydrated yet: a count read as a channel's stream becomes ready, before the page's streamed
+ * content is revealed, made React render the page on the client beside the server's copy (#211,
+ * explained in src/lib/realtime/arrival-store.ts). A store re-renders only the badges that
+ * subscribed, and a badge subscribes only once it has hydrated.
  */
 
 /** What the shell knows about the signed-in user for support chat, or null when nobody is signed in. */
@@ -35,28 +43,49 @@ type Counts = Readonly<Record<UnreadScope, UnreadCount | null>>;
 
 const NOTHING_SET: Counts = { member: null, operator: null };
 
-type ShellState = Readonly<{
-  shell: Promise<SupportShell | null>;
-  /** The newest count the browser was handed for each scope. */
-  set: Counts;
+/** The newest count the browser was handed for each scope. */
+type CountStore = Readonly<{
+  subscribe: (listener: () => void) => () => void;
+  /** The same object until a count changes, as useSyncExternalStore requires. */
+  counts: () => Counts;
   setCount: (scope: UnreadScope, unread: UnreadCount | null) => void;
 }>;
+
+function createCountStore(): CountStore {
+  let counts = NOTHING_SET;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    counts: () => counts,
+    setCount(scope, unread) {
+      const newest = laterUnread(counts[scope], unread);
+      if (newest === counts[scope]) return;
+      counts = { ...counts, [scope]: newest };
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+type ShellState = Readonly<{ shell: Promise<SupportShell | null>; store: CountStore }>;
 
 const ShellContext = createContext<ShellState | null>(null);
 
 export function SupportShellProvider({ shell, children }: { shell: Promise<SupportShell | null>; children: ReactNode }) {
-  const [set, setSet] = useState<Counts>(NOTHING_SET);
-  const setCount = useCallback((scope: UnreadScope, unread: UnreadCount | null) => {
-    setSet((current) => {
-      const newest = laterUnread(current[scope], unread);
-      return newest === current[scope] ? current : { ...current, [scope]: newest };
-    });
-  }, []);
-  const value = useMemo<ShellState>(() => ({ shell, set, setCount }), [shell, set, setCount]);
+  const [store] = useState(createCountStore);
+  const value = useMemo<ShellState>(() => ({ shell, store }), [shell, store]);
   return <ShellContext value={value}>{children}</ShellContext>;
 }
 
 const NO_SHELL: Promise<SupportShell | null> = Promise.resolve(null);
+// Outside a provider nothing sets a count, so one shared empty store serves every such badge.
+const NO_STORE = createCountStore();
+// The server, and hydration, know only the counts the server read.
+const serverCounts = (): Counts => NOTHING_SET;
 
 /** The signed-in user's shell data; suspends until the server read arrives. Null outside the provider. */
 export function useSupportShell(): SupportShell | null {
@@ -67,16 +96,18 @@ export function useSupportShell(): SupportShell | null {
 export function useUnreadCount(scope: UnreadScope): number | null {
   const state = use(ShellContext);
   const shell = use(state?.shell ?? NO_SHELL);
+  const store = state?.store ?? NO_STORE;
+  const set = useSyncExternalStore(store.subscribe, store.counts, serverCounts);
   if (state === null) return null;
   const rendered = (scope === "member" ? shell?.memberUnread : shell?.operatorUnread) ?? null;
-  return laterUnread(rendered, state.set[scope])?.count ?? null;
+  return laterUnread(rendered, set[scope])?.count ?? null;
 }
 
 const ignore = (): void => {};
 
 /** Hands a count the server answered to the badges; null, or an older count, leaves them as they are. A no-op outside the provider. */
 export function useSetUnreadCount(): (scope: UnreadScope, unread: UnreadCount | null) => void {
-  return use(ShellContext)?.setCount ?? ignore;
+  return use(ShellContext)?.store.setCount ?? ignore;
 }
 
 /**
