@@ -1,38 +1,57 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { RESEND_API_URL } from "@/lib/env";
-
 import { joinLaunchList } from "./actions";
 
 /*
- * The coming soon page's launch list (#683): through the real action, environment, and logger, with
- * only Resend's client replaced. Log lines are read from the process streams, so "the address never
+ * The coming soon page's launch list (#683): through the real action, environment, logger, and
+ * `resend` SDK, with only `fetch`, the request headers, and the database counter replaced. Requests
+ * are read as the SDK sends them, and log lines from the process streams, so "the address never
  * goes in a log" is checked against what is actually written.
  */
 
-const { create, get, add, constructed } = vi.hoisted(() => ({
-  create: vi.fn(),
-  get: vi.fn(),
-  add: vi.fn(),
-  constructed: vi.fn(),
-}));
-vi.mock("resend", () => ({
-  Resend: class {
-    readonly contacts = { create, get, segments: { add } };
-    constructor(apiKey: string, options: unknown) {
-      constructed(apiKey, options);
-    }
-  },
-}));
+const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
+vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => ({ rpc }) }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers({ "x-forwarded-for": "203.0.113.7" }) }));
 
 const EMAIL = "visitor@example.com";
 const KEY = "re_launch_list_test";
 const SEGMENT = "segment-683";
 const IDLE = { status: "idle" } as const;
-const OK = { data: { id: "contact-1" }, error: null };
-const FAILED = (name: string) => ({ data: null, error: { name, message: "failed", statusCode: 422 } });
+const RESEND = "https://api.resend.com";
 
+type Sent = Readonly<{ method: string; url: string; body: unknown; authorization: string | null }>;
+type Reply = Readonly<{ status: number; body: unknown }>;
+
+const NOT_FOUND: Reply = { status: 404, body: { statusCode: 404, name: "not_found", message: "Contact not found" } };
+const CONTACT: Reply = { status: 200, body: { object: "contact", id: "contact-1", email: EMAIL, unsubscribed: true } };
+const CREATED: Reply = { status: 201, body: { object: "contact", id: "contact-2" } };
+const ADDED: Reply = { status: 200, body: { id: SEGMENT } };
+const RATE_LIMITED: Reply = { status: 429, body: { statusCode: 429, name: "rate_limit_exceeded", message: "Too many requests" } };
+
+let sent: Sent[] = [];
 let logged: string[] = [];
+let replies: { lookup: Reply; create: Reply; add: Reply };
+
+function reply({ status, body }: Reply): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+/** Resend's API as the three calls see it, recording each request. */
+async function fakeResend(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const url = String(input);
+  const method = init?.method ?? "GET";
+  const raw = init?.body;
+  sent.push({
+    method,
+    url,
+    body: typeof raw === "string" ? JSON.parse(raw) : null,
+    authorization: new Headers(init?.headers).get("authorization"),
+  });
+  if (method === "GET" && url.startsWith(`${RESEND}/contacts/`)) return reply(replies.lookup);
+  if (method === "POST" && url === `${RESEND}/contacts`) return reply(replies.create);
+  if (method === "POST" && url.includes("/segments/")) return reply(replies.add);
+  return reply({ status: 500, body: { statusCode: 500, name: "application_error", message: "unexpected request" } });
+}
 
 function form(fields: Record<string, string>): FormData {
   const data = new FormData();
@@ -40,104 +59,64 @@ function form(fields: Record<string, string>): FormData {
   return data;
 }
 
-// A person who loaded the page a minute ago and typed `email`.
+// A person whose page had been open a minute when they pressed the button.
 function submission(email: string, extra: Record<string, string> = {}): FormData {
-  return form({ email, website: "", started: String(Date.now() - 60_000), ...extra });
+  return form({ email, website: "", elapsed: "60000", ...extra });
 }
 
 beforeEach(() => {
+  vi.stubEnv("STACKDASH_COMING_SOON", "1");
   vi.stubEnv("STACKDASH_LAUNCH_LIST_RESEND_API_KEY", KEY);
   vi.stubEnv("STACKDASH_LAUNCH_LIST_SEGMENT_ID", SEGMENT);
+  vi.stubEnv("STACKDASH_ENCRYPTION_KEY", Buffer.alloc(32, 7).toString("base64"));
+  vi.stubEnv("STACKDASH_ENCRYPTION_KEYS_PREVIOUS", "");
+  vi.stubEnv("STACKDASH_TRUSTED_PROXY_COUNT", "");
+  vi.stubEnv("VERCEL", "");
+  vi.stubEnv("RESEND_BASE_URL", "https://elsewhere.example.com");
+  sent = [];
   logged = [];
+  replies = { lookup: NOT_FOUND, create: CREATED, add: ADDED };
+  vi.stubGlobal("fetch", vi.fn(fakeResend));
+  rpc.mockResolvedValue({ data: 1, error: null });
   const capture = (chunk: string | Uint8Array): boolean => {
     logged.push(String(chunk));
     return true;
   };
   vi.spyOn(process.stdout, "write").mockImplementation(capture);
   vi.spyOn(process.stderr, "write").mockImplementation(capture);
-  create.mockResolvedValue(OK);
-  get.mockResolvedValue(OK);
-  add.mockResolvedValue(OK);
 });
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  create.mockReset();
-  get.mockReset();
-  add.mockReset();
-  constructed.mockReset();
+  rpc.mockReset();
 });
 
 describe("joinLaunchList", () => {
-  it("saves a new address as a subscribed contact in the launch list segment, through Resend's own API", async () => {
-    vi.stubEnv("RESEND_BASE_URL", "https://elsewhere.example.com");
-
+  it("creates a new address as a subscribed contact in the segment, on Resend's own API with the launch list key", async () => {
     await expect(joinLaunchList(IDLE, submission(`  ${EMAIL} `))).resolves.toEqual({ status: "saved" });
 
-    expect(constructed).toHaveBeenCalledWith(KEY, { baseUrl: RESEND_API_URL });
-    expect(create).toHaveBeenCalledWith(
-      { email: EMAIL, unsubscribed: false, segments: [{ id: SEGMENT }] },
-      { signal: expect.any(AbortSignal) },
-    );
+    expect(sent.map(({ method, url }) => `${method} ${url}`)).toEqual([`GET ${RESEND}/contacts/${EMAIL}`, `POST ${RESEND}/contacts`]);
+    expect(sent[1]?.body).toMatchObject({ email: EMAIL, unsubscribed: false, segments: [{ id: SEGMENT }] });
+    expect(sent.every((request) => request.authorization === `Bearer ${KEY}`)).toBe(true);
     expect(logged).toEqual([]);
   });
 
-  it.each([
-    ["empty", ""],
-    ["without an @", "visitor.example.com"],
-    ["without a dot in the domain", "visitor@example"],
-    ["with a slash that would change the request path", "visitor/x@example.com"],
-    ["with a question mark", "visitor?@example.com"],
-    ["one character over Resend's 320", `${"a".repeat(309)}@example.com`],
-  ])("refuses an address %s without calling Resend", async (_title, email) => {
-    await expect(joinLaunchList(IDLE, submission(email))).resolves.toEqual({ status: "invalid", email: email.trim() });
-    expect(create).not.toHaveBeenCalled();
-  });
-
-  it("accepts an address of exactly 320 characters, Resend's limit", async () => {
-    const email = `${"a".repeat(308)}@example.com`;
-    expect(email).toHaveLength(320);
-    await expect(joinLaunchList(IDLE, submission(email))).resolves.toEqual({ status: "saved" });
-    expect(create).toHaveBeenCalledOnce();
-  });
-
-  it("tells a bot that filled the honeypot it worked, and saves nothing", async () => {
-    await expect(joinLaunchList(IDLE, submission(EMAIL, { website: "https://spam.example.com" }))).resolves.toEqual({ status: "saved" });
-    expect(create).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["1999 ms after the page loaded, too fast for a person", 1999, false],
-    ["2000 ms after the page loaded", 2000, true],
-  ])("submitted %s: saves only when a person could have typed it", async (_title, elapsedMs, saves) => {
-    vi.useFakeTimers({ now: new Date("2026-11-28T12:00:00Z"), toFake: ["Date"] });
-    try {
-      const result = await joinLaunchList(IDLE, submission(EMAIL, { started: String(Date.now() - elapsedMs) }));
-      expect(result).toEqual({ status: "saved" });
-      expect(create).toHaveBeenCalledTimes(saves ? 1 : 0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("saves without the load time, as a form posted before JavaScript ran does", async () => {
-    await expect(joinLaunchList(IDLE, form({ email: EMAIL, website: "" }))).resolves.toEqual({ status: "saved" });
-    expect(create).toHaveBeenCalledOnce();
-  });
-
-  it("adds an address Resend already has to the segment, keeping its subscription status", async () => {
-    create.mockResolvedValue(FAILED("validation_error"));
+  it("only adds an address Resend already has to the segment, never writing its contact, so an unsubscribe stands", async () => {
+    replies.lookup = CONTACT;
 
     await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toEqual({ status: "saved" });
 
-    expect(get).toHaveBeenCalledWith({ email: EMAIL }, { signal: expect.any(AbortSignal) });
-    expect(add).toHaveBeenCalledWith({ email: EMAIL, segmentId: SEGMENT }, { signal: expect.any(AbortSignal) });
+    expect(sent.map(({ method, url }) => `${method} ${url}`)).toEqual([
+      `GET ${RESEND}/contacts/${EMAIL}`,
+      `POST ${RESEND}/contacts/${EMAIL}/segments/${SEGMENT}`,
+    ]);
   });
 
   it("still says saved when adding an existing contact to the segment fails, and logs it without the address", async () => {
-    create.mockResolvedValue(FAILED("validation_error"));
-    add.mockResolvedValue(FAILED("not_found"));
+    replies.lookup = CONTACT;
+    replies.add = RATE_LIMITED;
 
     await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toEqual({ status: "saved" });
 
@@ -145,18 +124,92 @@ describe("joinLaunchList", () => {
     expect(logged.join("")).not.toContain(EMAIL);
   });
 
-  it("fails with a reference when Resend refuses both the new contact and the lookup, and logs it without the address", async () => {
-    create.mockResolvedValue(FAILED("rate_limit_exceeded"));
-    get.mockResolvedValue(FAILED("rate_limit_exceeded"));
+  it.each([
+    ["the lookup", { lookup: RATE_LIMITED }, "launch_list.lookup_failed"],
+    ["creating the contact", { create: RATE_LIMITED }, "launch_list.create_failed"],
+  ])("fails with a reference when Resend refuses %s, and logs it without the address", async (_title, override, event) => {
+    replies = { ...replies, ...override };
 
     const result = await joinLaunchList(IDLE, submission(EMAIL));
 
-    expect(result).toEqual({ status: "failed", email: EMAIL, referenceId: expect.any(String) });
-    const line = logged.join("");
-    expect(line).toContain('"event":"launch_list.save_failed"');
-    expect(line).toContain(result.status === "failed" ? result.referenceId : "no reference");
-    expect(line).not.toContain(EMAIL);
-    expect(add).not.toHaveBeenCalled();
+    if (result.status !== "failed") throw new Error(`expected a failure, got ${result.status}`);
+    const lines = logged.join("");
+    expect(lines).toContain(`"event":"${event}"`);
+    expect(lines).toContain(result.referenceId);
+    expect(lines).not.toContain(EMAIL);
+  });
+
+  it("fails with a reference when Resend cannot be reached", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
+
+    await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toMatchObject({ status: "failed", email: EMAIL });
+    expect(logged.join("")).toContain('"event":"launch_list.lookup_failed"');
+  });
+
+  it.each([
+    ["empty", ""],
+    ["without an @", "visitor.example.com"],
+    ["without a dot in the domain", "visitor@example"],
+    ["with a slash that would change the request path", "visitor/x@example.com"],
+    ["with a backslash, which URL parsing reads as a slash", "visitor\\..\\x@example.com"],
+    ["with a question mark", "visitor?@example.com"],
+    ["one character over Resend's 320", `${"a".repeat(309)}@example.com`],
+  ])("refuses an address %s without calling Resend", async (_title, email) => {
+    await expect(joinLaunchList(IDLE, submission(email))).resolves.toEqual({ status: "invalid", email });
+    expect(sent).toEqual([]);
+  });
+
+  it("accepts an address of exactly 320 characters, Resend's limit", async () => {
+    const email = `${"a".repeat(308)}@example.com`;
+    expect(email).toHaveLength(320);
+    await expect(joinLaunchList(IDLE, submission(email))).resolves.toEqual({ status: "saved" });
+  });
+
+  it("tells a bot that filled the honeypot it worked, and saves nothing", async () => {
+    await expect(joinLaunchList(IDLE, submission(EMAIL, { website: "https://spam.example.com" }))).resolves.toEqual({ status: "saved" });
+    expect(sent).toEqual([]);
+  });
+
+  it.each([
+    ["1999 ms, too fast for a person", "1999", false],
+    ["2000 ms", "2000", true],
+    ["not a number", "soon", false],
+    ["negative", "-5000", false],
+    ["absent, as when the form posted before JavaScript ran", "", true],
+  ])("with the page open for %s: saves only when a person could have typed it", async (_title, elapsed, saves) => {
+    await expect(joinLaunchList(IDLE, submission(EMAIL, { elapsed }))).resolves.toEqual({ status: "saved" });
+    expect(sent.length > 0).toBe(saves);
+  });
+
+  it.each([
+    ["the fifth signup this minute from one address", 5, "saved"],
+    ["the sixth", 6, "limited"],
+  ])("counts by a hash of the network address: %s is %s", async (_title, count, status) => {
+    rpc.mockResolvedValue({ data: count, error: null });
+
+    const result = await joinLaunchList(IDLE, submission(EMAIL));
+
+    expect(result.status).toBe(status);
+    expect(sent.length > 0).toBe(status === "saved");
+    const [name, args] = rpc.mock.calls[0] ?? [];
+    expect(name).toBe("bump_public_rate_limit");
+    expect(JSON.stringify(args)).toMatch(/^\{"p_ip_hash":"[0-9a-f]{64}"\}$/);
+  });
+
+  it("lets the signup through and logs it when the counter cannot count", async () => {
+    rpc.mockResolvedValue({ data: null, error: { message: "connection refused" } });
+
+    await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toEqual({ status: "saved" });
+    expect(logged.join("")).toContain('"event":"launch_list.rate_limit_failed"');
+  });
+
+  it("refuses every request while the coming soon page is off, as only a script can send one then", async () => {
+    vi.stubEnv("STACKDASH_COMING_SOON", "");
+
+    await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toMatchObject({ status: "failed", email: EMAIL });
+    expect(sent).toEqual([]);
+    expect(rpc).not.toHaveBeenCalled();
+    expect(logged.join("")).toContain('"event":"launch_list.refused_page_off"');
   });
 
   it.each([
@@ -167,10 +220,8 @@ describe("joinLaunchList", () => {
     vi.stubEnv("STACKDASH_LAUNCH_LIST_RESEND_API_KEY", key);
     vi.stubEnv("STACKDASH_LAUNCH_LIST_SEGMENT_ID", segment);
 
-    const result = await joinLaunchList(IDLE, submission(EMAIL));
-
-    expect(result).toEqual({ status: "failed", email: EMAIL, referenceId: expect.any(String) });
+    await expect(joinLaunchList(IDLE, submission(EMAIL))).resolves.toMatchObject({ status: "failed", email: EMAIL });
     expect(logged.join("")).toContain(missing);
-    expect(constructed).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
   });
 });

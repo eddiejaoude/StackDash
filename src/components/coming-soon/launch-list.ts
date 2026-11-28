@@ -7,8 +7,12 @@
 export type LaunchListState =
   | Readonly<{ status: "idle" }>
   | Readonly<{ status: "invalid"; email: string }>
+  | Readonly<{ status: "limited"; email: string }>
   | Readonly<{ status: "failed"; email: string; referenceId: string }>
   | Readonly<{ status: "saved" }>;
 
 /** Resend's limit on a contact's email address. */
 export const LAUNCH_LIST_EMAIL_MAX_LENGTH = 320;
+
+/** Signups one network address may make in a minute; the next one waits for the next minute. */
+export const LAUNCH_LIST_SIGNUPS_PER_MINUTE = 5;

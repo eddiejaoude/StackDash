@@ -18,15 +18,11 @@ export function LaunchListForm({ purpose }: { purpose: string }) {
   const inputId = useId();
   const messageId = useId();
   const emailRef = useRef<HTMLInputElement>(null);
-  const startedRef = useRef<HTMLInputElement>(null);
+  const elapsedRef = useRef<HTMLInputElement>(null);
   const savedRef = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
-    if (startedRef.current !== null && startedRef.current.value === "") startedRef.current.value = String(Date.now());
-  }, []);
-
-  useEffect(() => {
-    if (state.status === "invalid" || state.status === "failed") emailRef.current?.focus();
+    if (state.status === "invalid" || state.status === "limited" || state.status === "failed") emailRef.current?.focus();
     if (state.status === "saved") savedRef.current?.focus();
   }, [state]);
 
@@ -41,17 +37,26 @@ export function LaunchListForm({ purpose }: { purpose: string }) {
   const message =
     state.status === "invalid"
       ? "Enter an email address like name@example.com."
-      : state.status === "failed"
-        ? `We could not save your email address. Try again in a few minutes. Reference ${state.referenceId}.`
-        : null;
+      : state.status === "limited"
+        ? "Too many signups from your network address in the last minute. Try again in a minute."
+        : state.status === "failed"
+          ? `We could not save your email address. Try again in a few minutes. Reference ${state.referenceId}.`
+          : null;
 
   // Keeps focus on the button while saving (aria-disabled, not disabled) without sending twice.
-  const blockWhilePending = (event: SubmitEvent<HTMLFormElement>) => {
-    if (pending) event.preventDefault();
+  // Otherwise it stamps how long the page has been open, by the browser's clock alone
+  // (performance.now counts from the start of the page load), for the action's bot check. React
+  // builds the action's form data after this handler runs.
+  const onSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+    if (pending) {
+      event.preventDefault();
+      return;
+    }
+    if (elapsedRef.current !== null) elapsedRef.current.value = String(Math.round(performance.now()));
   };
 
   return (
-    <form action={formAction} onSubmit={blockWhilePending} noValidate className="mt-4 text-left">
+    <form action={formAction} onSubmit={onSubmit} noValidate className="mt-4 text-left">
       <label htmlFor={inputId} className="block text-sm font-medium">
         {purpose}
       </label>
@@ -85,7 +90,7 @@ export function LaunchListForm({ purpose }: { purpose: string }) {
         <label htmlFor={`${inputId}-website`}>Leave this field empty</label>
         <input id={`${inputId}-website`} name="website" type="text" tabIndex={-1} autoComplete="off" defaultValue="" />
       </div>
-      <input ref={startedRef} type="hidden" name="started" defaultValue="" />
+      <input ref={elapsedRef} type="hidden" name="elapsed" defaultValue="" />
 
       <p id={messageId} aria-live="assertive" className="mt-2 text-sm text-danger empty:hidden">
         {message}
