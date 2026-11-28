@@ -8,6 +8,7 @@ import { createSyntheticUser, expect, removeSyntheticUser, type SyntheticUser } 
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { adminClient, notDueForAMonth, personalWorkspace, type Admin } from "./fixtures/db";
 import { expectTopRowFits } from "./fixtures/header";
+import { createSupportMember, drawnPng, removeSupportMember, seedThread, stageImage, supportFolder } from "./fixtures/support";
 
 /*
  * Account deletion (#42) and the account's place in the headers (#175). Every test signs in as
@@ -412,15 +413,23 @@ test.describe("an account with no workspace", () => {
 });
 
 test.describe("deleting an account", () => {
-  test("lists what goes, needs the email, then deletes the user and every row of their workspace", async ({ browser }) => {
+  test("lists what goes, needs the email, then deletes the user, every row of their workspace, and their support images", async ({ browser }) => {
     const admin = adminClient();
-    const user = await createSyntheticUser("delete");
+    const member = await createSupportMember("delete");
+    const { user } = member;
     const context = await signedInContext(browser, user);
     try {
-      const workspaceId = (await personalWorkspace(user.id)).id;
+      const workspaceId = member.workspace.id;
       await seedWorkspace(admin, workspaceId);
 
       const page = await context.newPage();
+      // A support conversation with an image sent in it, and an image attached and never sent (#680):
+      // both objects are in the user's folder of the support bucket, which no cascade reaches.
+      const png = await drawnPng(page);
+      const sent = await stageImage(user.id, png);
+      await seedThread(member, "The usage chart is blank", "Screenshot attached.", [sent.attachmentId]);
+      await stageImage(user.id, png);
+      expect(await supportFolder(user.id)).toHaveLength(2);
       await page.goto("/account");
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Account");
 
@@ -489,9 +498,15 @@ test.describe("deleting an account", () => {
         .select("user_id", { count: "exact", head: true })
         .eq("user_id", user.id);
       expect(profiles).toBe(0);
+      const { count: threads } = await admin
+        .from("support_threads")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", user.id);
+      expect(threads).toBe(0);
+      expect(await supportFolder(user.id)).toEqual([]);
     } finally {
       await context.close();
-      await removeSyntheticUser(user);
+      await removeSupportMember(member);
     }
   });
 
