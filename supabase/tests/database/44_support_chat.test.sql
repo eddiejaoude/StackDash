@@ -438,6 +438,11 @@ select results_eq(
 -- ---------------------------------------------------------------------------
 -- Rate limit: windows of the database clock, per user key and per IP key.
 -- ---------------------------------------------------------------------------
+-- The counters start empty here: the retention check below deletes at most 100 old windows, and a
+-- local app or e2e run leaves more than that, so the windows it checks could be left for later. The
+-- rollback at the end puts them back.
+delete from public.support_rate_limit_counters;
+
 select results_eq(
   $$ select r.window_start = date_bin(interval '60 seconds', now(), 'epoch'::timestamptz), r.user_current, r.user_previous, r.ip_current, r.ip_previous
      from public.bump_support_rate_limit(repeat('a', 64), repeat('b', 64), 60) as r $$,
