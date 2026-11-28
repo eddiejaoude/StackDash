@@ -3,6 +3,7 @@ import Link from "next/link";
 import { GitHubButton } from "@/components/github-button";
 import { StatusBadge } from "@/components/status-badge";
 import { Wordmark } from "@/components/wordmark";
+import { isComingSoon } from "@/lib/env";
 import { docsLink, navLinks, signInLink } from "@/lib/site";
 
 interface SiteNavProps {
@@ -20,6 +21,9 @@ interface SiteNavProps {
  * the actions drop below the wordmark.
  */
 export function SiteNav({ anchorBase = "" }: SiteNavProps) {
+  // Off the landing page while the home page is the coming soon page (#683), the section anchors
+  // would lead to a page without those sections, so they are left out.
+  const sections = anchorBase === "/" && isComingSoon() ? [] : navLinks;
   return (
     <header className="sticky top-0 z-50 border-b border-line bg-background/80 backdrop-blur-md">
       <nav
@@ -36,7 +40,7 @@ export function SiteNav({ anchorBase = "" }: SiteNavProps) {
         </div>
 
         <ul className="hidden items-center gap-8 lg:flex">
-          {navLinks.map((link) => (
+          {sections.map((link) => (
             <li key={link.href}>
               <a
                 href={`${anchorBase}${link.href}`}

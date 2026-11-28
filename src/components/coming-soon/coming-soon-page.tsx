@@ -1,4 +1,5 @@
 import Image from "next/image";
+import Link from "next/link";
 
 import { LaunchListForm } from "@/components/coming-soon/launch-list-form";
 import { PlatformLogo } from "@/components/icons";
@@ -75,9 +76,12 @@ export function ComingSoonPage() {
             <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
               {legal.map((link) => (
                 <li key={link.href}>
-                  <a href={link.href} className="text-foreground underline underline-offset-4 hover:text-accent">
+                  <Link
+                    href={link.href}
+                    className="inline-flex min-h-6 items-center text-foreground underline underline-offset-4 hover:text-accent"
+                  >
                     {link.label}
-                  </a>
+                  </Link>
                 </li>
               ))}
             </ul>

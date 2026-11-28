@@ -3,6 +3,7 @@ import Link from "next/link";
 import { GitHubIcon } from "@/components/icons";
 import { StatusBadge } from "@/components/status-badge";
 import { Wordmark } from "@/components/wordmark";
+import { isComingSoon } from "@/lib/env";
 import { legalLinks } from "@/lib/legal";
 import { docsLink, sectionLinks, signInLink, site } from "@/lib/site";
 
@@ -16,6 +17,9 @@ interface SiteFooterProps {
  * where this instance names an operator, the repository, and one founder credit.
  */
 export function SiteFooter({ anchorBase = "" }: SiteFooterProps) {
+  // Off the landing page while the home page is the coming soon page (#683), the section anchors
+  // would lead to a page without those sections, so they are left out.
+  const sections = anchorBase === "/" && isComingSoon() ? [] : sectionLinks;
   return (
     <footer className="border-t border-line">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-6 py-12 sm:flex-row sm:items-start sm:justify-between">
@@ -30,18 +34,20 @@ export function SiteFooter({ anchorBase = "" }: SiteFooterProps) {
         </div>
 
         <nav aria-label="Footer" className="flex flex-col gap-8 sm:flex-row sm:gap-16">
-          <ul className="grid grid-cols-2 gap-x-16 gap-y-2.5">
-            {sectionLinks.map((link) => (
-              <li key={link.href}>
-                <a
-                  href={`${anchorBase}${link.href}`}
-                  className="inline-flex min-h-6 items-center text-sm text-muted transition-colors hover:text-foreground"
-                >
-                  {link.label}
-                </a>
-              </li>
-            ))}
-          </ul>
+          {sections.length > 0 && (
+            <ul className="grid grid-cols-2 gap-x-16 gap-y-2.5">
+              {sections.map((link) => (
+                <li key={link.href}>
+                  <a
+                    href={`${anchorBase}${link.href}`}
+                    className="inline-flex min-h-6 items-center text-sm text-muted transition-colors hover:text-foreground"
+                  >
+                    {link.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
           <ul className="flex flex-col gap-y-2.5">
             {[docsLink, signInLink, ...legalLinks()].map((link) => (
               <li key={link.href}>
