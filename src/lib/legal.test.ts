@@ -118,6 +118,9 @@ describe("with an operator configured", () => {
     const statements = ["is kept as a contact with Resend", "keeps the launch list", "Your email address on the launch list"];
     for (const statement of statements) expect(html.includes(statement)).toBe(list);
     if (opening !== null) expect(html).toContain(opening);
+    // Only while signups are taken: each one stores a keyed hash of its IP address for a minute
+    // (allowedByRateLimit in src/app/actions.ts).
+    expect(html.includes("each signup stores a keyed hash of the IP address")).toBe(list && comingSoon);
     // One processor entry for Resend, whatever it does for this instance.
     expect(html.split("<strong>Resend</strong>").length - 1).toBe(email !== false || list ? 1 : 0);
   });

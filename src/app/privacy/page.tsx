@@ -21,6 +21,8 @@ import { socialMetadata } from "@/lib/site-metadata";
  * as a contact in the segment only when Resend has none; an address Resend already has only joins
  * the segment, its contact (and so its unsubscribe status) never written. They stay while the list
  * is configured, after launch too, because the addresses stay in Resend until the list is deleted.
+ * While signups are taken, each one bumps bump_public_rate_limit under a keyed hash of its IP
+ * address (allowedByRateLimit in actions.ts), a row the daily retention job deletes after a day.
  *
  * Prerendered: the text, the operator, the processors, and the provider list from docs/ are all
  * known at build time. 'navigation' makes the build fail if the page ever needs request-time
@@ -160,6 +162,8 @@ export default function PrivacyPage() {
             launch email and occasional progress updates. Every email has an unsubscribe link. Entering an address
             that is already on the list never changes it, so an address that unsubscribed is not signed back up. To
             have your address removed from the list, email {contact}.
+            {collecting &&
+              " To limit how many signups come from one network, each signup stores a keyed hash of the IP address it came from for that minute, never the address itself, and the hash is deleted after one day."}
           </p>
         </LegalSection>
       )}
