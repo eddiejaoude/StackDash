@@ -22,6 +22,10 @@ const INSTANCE_WIDE_SPECS = [
   "webhooks*.spec.ts",
 ];
 
+// The coming soon page (#683) needs an app built with STACKDASH_COMING_SOON=1, so its specs run
+// against their own server from playwright.coming-soon.config.ts and never here.
+const COMING_SOON_SPECS = "coming-soon/**";
+
 // Pass this process's environment through (CI sets the Supabase variables here). Locally the dev
 // server loads .env.local itself, and variables already set here take precedence over it.
 const inherited = Object.fromEntries(
@@ -76,7 +80,7 @@ export default defineConfig({
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
-      testIgnore: INSTANCE_WIDE_SPECS,
+      testIgnore: [...INSTANCE_WIDE_SPECS, COMING_SOON_SPECS],
       grepInvert: /@touch/,
     },
     {
@@ -88,13 +92,13 @@ export default defineConfig({
     {
       name: "webkit-touch",
       use: { ...devices["Desktop Safari"], hasTouch: true, isMobile: true },
-      testIgnore: INSTANCE_WIDE_SPECS,
+      testIgnore: [...INSTANCE_WIDE_SPECS, COMING_SOON_SPECS],
       grep: /@touch/,
     },
     {
       name: "firefox-touch",
       use: { ...devices["Desktop Firefox"], hasTouch: true },
-      testIgnore: INSTANCE_WIDE_SPECS,
+      testIgnore: [...INSTANCE_WIDE_SPECS, COMING_SOON_SPECS],
       grep: /@touch/,
     },
   ],
@@ -130,7 +134,8 @@ export default defineConfig({
       // recipient, whichever owner pages other specs hold open (e2e/support-chat.spec.ts).
       // The fake provider's webhook secret (#28) is the synthetic one e2e/webhooks.spec.ts signs
       // with, and every simulated provider's (#479) the one the webhooks-<provider> specs sign
-      // with, whatever .env.local says.
+      // with, whatever .env.local says. The home page is the landing page (#683), whatever
+      // .env.local says: the coming soon page has its own config.
       env: {
         ...inherited,
         ...fakeResendEnv,
@@ -140,6 +145,7 @@ export default defineConfig({
         STACKDASH_SUPER_ADMIN_EMAILS: [E2E_USERS.owner.email, E2E_OFFLINE_SUPER_ADMIN].join(","),
         STACKDASH_FAKE_WEBHOOK_SECRET: FAKE_WEBHOOK_E2E_SECRET,
         STACKDASH_SIMULATED_WEBHOOK_SECRET: SIMULATED_WEBHOOK_E2E_SECRET,
+        STACKDASH_COMING_SOON: "",
       },
     },
   ],

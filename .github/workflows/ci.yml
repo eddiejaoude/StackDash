@@ -153,12 +153,13 @@ jobs:
   # Setup and the suite have separate budgets (#641): a slow Ubuntu mirror once stretched the
   # Playwright install to 20 minutes, and the job's single timeout then cancelled the suite. Each
   # slow step now has its own timeout, and the job's is their sum plus about 8 minutes for the
-  # rest (checkout, npm ci, starting Supabase with its retries): 22 + 5 + 20 + 8 = 55. Typical
-  # times: system packages under a minute, browsers under a minute, the suite 9 to 12 minutes.
+  # rest (checkout, npm ci, starting Supabase with its retries): 22 + 5 + 20 + 8 (the coming soon
+  # suite, #683) + 8 = 63. Typical times: system packages under a minute, browsers under a minute,
+  # the suite 9 to 12 minutes, the coming soon suite a production build plus a minute.
   e2e:
     name: End-to-end tests
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 63
     steps:
       # Keeps the stack's ports out of the ephemeral range. See the db job.
       - name: Reserve the local Supabase ports
@@ -299,6 +300,13 @@ jobs:
       - name: End-to-end tests
         timeout-minutes: 20
         run: npm run test:e2e
+
+      # The coming soon page (#683) is chosen when the app is built, so its specs run against a
+      # second production build with STACKDASH_COMING_SOON=1 (playwright.coming-soon.config.ts),
+      # after the main suite has stopped its server.
+      - name: End-to-end tests, coming soon page
+        timeout-minutes: 8
+        run: npm run test:e2e:coming-soon
 
       - name: Upload Playwright report
         if: failure()
