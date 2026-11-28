@@ -285,17 +285,30 @@ export function MessagesView({ userId, initialPage, initialConversation, initial
   return (
     <div className="mt-8 grid gap-6 md:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
       <section aria-labelledby={listHeadingId} className={`${detailShown ? "hidden md:flex" : "flex"} min-w-0 flex-col gap-3`}>
-        <div className="flex items-center justify-between gap-3">
-          <h2 id={listHeadingId} className="text-sm font-semibold">
-            Conversations
-          </h2>
-          {threads.length === 0 ? null : (
-            <button ref={newButtonRef} type="button" onClick={() => setComposing(true)} className={buttonClass("raised", "xs")}>
-              New conversation
-            </button>
-          )}
+        {/* The list's failure sits in one block with the heading row: always mounted, so it is
+            announced when it appears, and taking no room while empty. */}
+        <div>
+          <div className="flex items-center justify-between gap-3">
+            <h2 id={listHeadingId} className="text-sm font-semibold">
+              Conversations
+            </h2>
+            {threads.length === 0 ? null : (
+              <button ref={newButtonRef} type="button" onClick={() => setComposing(true)} className={buttonClass("raised", "xs")}>
+                New conversation
+              </button>
+            )}
+          </div>
+          <LiveRegion tone="error" className="text-sm">
+            {listFailed ? (
+              <div className="mt-3 flex flex-col items-start gap-2">
+                <p className="text-danger">{LIST_FAILED}</p>
+                <button type="button" onClick={() => void refreshList()} className={buttonClass("secondary", "sm")}>
+                  Try again
+                </button>
+              </div>
+            ) : null}
+          </LiveRegion>
         </div>
-        {listFailed ? <p className="text-sm text-danger">{LIST_FAILED}</p> : null}
         {threads.length === 0 ? (
           <p className="text-sm text-muted">No conversations yet. Your first message starts one.</p>
         ) : (
@@ -415,25 +428,31 @@ export function MessagesView({ userId, initialPage, initialConversation, initial
             <h2 id={detailHeadingId} className="text-base font-semibold">
               {failure === "not_found" ? "Conversation not found" : "Conversation"}
             </h2>
-            <LiveRegion tone="status" className="text-sm text-muted">
-              {loading ? "Loading the conversation" : null}
-            </LiveRegion>
-            {failure === "not_found" ? (
-              <p className="text-sm">
-                This conversation does not exist, or it belongs to another account. Choose one from your conversations, or
-                start a new one.
-              </p>
-            ) : null}
-            {failure === "failed" ? (
-              <div className="flex flex-col items-start gap-2 text-sm">
-                <p className="text-danger">This conversation could not be loaded. Check your connection, then try again.</p>
-                {selectedId === null ? null : (
-                  <button type="button" onClick={() => loadConversation(selectedId)} className={buttonClass("secondary", "sm")}>
-                    Try again
-                  </button>
-                )}
-              </div>
-            ) : null}
+            {/* Loading and failure in one block, both always mounted, so a failure is announced when
+                it appears and the region with nothing to say takes no room. */}
+            <div className="text-sm">
+              <LiveRegion tone="status" className="text-muted">
+                {loading ? "Loading the conversation" : null}
+              </LiveRegion>
+              <LiveRegion tone="error">
+                {failure === "not_found" ? (
+                  <p>
+                    This conversation does not exist, or it belongs to another account. Choose one from your conversations, or
+                    start a new one.
+                  </p>
+                ) : null}
+                {failure === "failed" ? (
+                  <div className="flex flex-col items-start gap-2">
+                    <p className="text-danger">This conversation could not be loaded. Check your connection, then try again.</p>
+                    {selectedId === null ? null : (
+                      <button type="button" onClick={() => loadConversation(selectedId)} className={buttonClass("secondary", "sm")}>
+                        Try again
+                      </button>
+                    )}
+                  </div>
+                ) : null}
+              </LiveRegion>
+            </div>
           </>
         )}
         <p className="text-xs text-muted">{REPLY_TIME_NOTE}</p>

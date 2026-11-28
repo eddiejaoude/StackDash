@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { test, type Locator, type Page } from "@playwright/test";
+import { test, type Locator, type Page, type Route } from "@playwright/test";
 import { REALTIME_SUBSCRIBE_STATES } from "@supabase/supabase-js";
 
 import { SUPPORT_OPERATORS_TOPIC, supportUserTopic } from "../src/lib/support/live";
@@ -372,6 +372,43 @@ test.describe("writing to support as a member", () => {
       await conversationRead;
       await expect(memberConversation(panel)).toContainText(reply);
       await expect(launcher(page)).toHaveAccessibleName("Message support");
+    } finally {
+      await context.close();
+      await removeSupportMember(member);
+    }
+  });
+
+  test("a conversation list that cannot be loaded says so in an alert, and Try again loads it", async ({ browser }) => {
+    const member = await createSupportMember("load-failure");
+    const context = await memberContext(browser, member);
+    try {
+      const page = await context.newPage();
+      const failList = (route: Route) => route.fulfill({ status: 500, json: { error: "failed", referenceId: "REF-E2E" } });
+      const listPath = (url: URL) => url.pathname === "/api/support/threads";
+
+      // The launcher's first read fails.
+      await page.goto(`/w/${member.workspace.slug}/timeline`);
+      await page.route(listPath, failList);
+      await launcher(page).click();
+      const panel = page.getByRole("dialog", { name: "Chat with support" });
+      const panelAlert = panel.getByRole("alert").filter({ hasText: "Your conversation could not be loaded" });
+      await expect(panelAlert).toHaveText(/^Your conversation could not be loaded\. Check your connection, then try again\./, { timeout: LIVE_TIMEOUT_MS });
+      await page.unroute(listPath, failList);
+      await panelAlert.getByRole("button", { name: "Try again" }).click();
+      await expect(panel.getByRole("textbox", { name: "Message to support" })).toBeVisible();
+      await expect(panelAlert).toHaveCount(0);
+
+      // The messages page reads its list again once its channel is ready; that read fails.
+      const channel = watchSupportChannel(page, supportUserTopic(member.user.id));
+      await page.route(listPath, failList);
+      await page.goto(SUPPORT_MESSAGES_PATH);
+      await expectStreamReady(channel, supportUserTopic(member.user.id));
+      const listAlert = page.getByRole("alert").filter({ hasText: "Your conversations could not be loaded" });
+      await expect(listAlert).toHaveText(/^Your conversations could not be loaded\. Check your connection, then try again\./);
+      await page.unroute(listPath, failList);
+      await listAlert.getByRole("button", { name: "Try again" }).click();
+      await expect(listAlert).toHaveCount(0);
+      await expect(page.getByText("No conversations yet. Your first message starts one.")).toBeVisible();
     } finally {
       await context.close();
       await removeSupportMember(member);

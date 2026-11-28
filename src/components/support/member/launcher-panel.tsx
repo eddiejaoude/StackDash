@@ -144,14 +144,17 @@ export function LauncherPanel({ open, revision }: Readonly<{ open: boolean; revi
         </p>
       ) : null}
 
-      {state.kind === "failed" ? (
-        <div className="flex flex-col items-start gap-2 text-sm">
-          <p className="text-danger">{LOAD_FAILED}</p>
-          <button type="button" onClick={() => void load(null)} className={buttonClass("secondary", "sm")}>
-            Try again
-          </button>
-        </div>
-      ) : null}
+      {/* Always mounted, so the failure is announced when it appears; out of the layout while empty. */}
+      <LiveRegion tone="error" className={state.kind === "failed" ? "flex flex-col items-start gap-2 text-sm" : "sr-only"}>
+        {state.kind === "failed" ? (
+          <>
+            <p className="text-danger">{LOAD_FAILED}</p>
+            <button type="button" onClick={() => void load(null)} className={buttonClass("secondary", "sm")}>
+              Try again
+            </button>
+          </>
+        ) : null}
+      </LiveRegion>
 
       {writingNew ? (
         <>
