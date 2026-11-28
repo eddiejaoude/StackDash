@@ -34,8 +34,14 @@ const metadataSchema = z
   })
   .catch({});
 
-function githubAvatar(raw: string | undefined): string | null {
-  if (raw === undefined || !URL.canParse(raw)) return null;
+/**
+ * `raw` as a GitHub avatar the app's CSP allows, sized for a 2x screen, or null for anything else
+ * (another host, plain http, a data: URL, a path on this origin). For every avatar URL a user can
+ * write: GitHub sign-in metadata here, and profiles.avatar_url in the support inbox
+ * (src/lib/support/member.ts).
+ */
+export function githubAvatar(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null || !URL.canParse(raw)) return null;
   const url = new URL(raw);
   if (url.protocol !== "https:" || url.host !== AVATAR_HOST) return null;
   url.searchParams.set("s", AVATAR_SIZE_PX);

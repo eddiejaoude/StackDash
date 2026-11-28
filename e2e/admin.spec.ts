@@ -3,7 +3,7 @@ import { test, type Page } from "@playwright/test";
 import { E2E_USERS, expect, ownerTest, viewerTest } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { adminClient, createTestWorkspace, cronSecret, deleteTestWorkspace } from "./fixtures/db";
-import { expectTopRowFits } from "./fixtures/header";
+import { ADMIN_LINK_NAME, expectTopRowFits } from "./fixtures/header";
 import { expectHydrated } from "./fixtures/hydration";
 import { tabTo } from "./fixtures/keyboard";
 import { combobox, openWith, option, optionsOfKind, palette, resultCount, trigger } from "./fixtures/palette";
@@ -13,7 +13,7 @@ import { combobox, openWith, option, optionsOfKind, palette, resultCount, trigge
 const OWNER_ACCOUNT = `Account: ${E2E_USERS.owner.userName}`;
 
 function adminLink(page: Page) {
-  return page.getByRole("banner").getByRole("link", { name: "Admin", exact: true });
+  return page.getByRole("banner").getByRole("link", { name: ADMIN_LINK_NAME });
 }
 
 function accountLink(page: Page) {
