@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { expect, type Browser, type BrowserContext, type Locator, type Page, type WebSocket } from "@playwright/test";
 import { z } from "zod";
 
-import { ATTACHMENT_BUCKET, SEND_LIMIT_PER_USER, SEND_WINDOW_SECONDS } from "../../src/lib/support/limits";
+import { ATTACHMENT_BUCKET, SEND_LIMIT_PER_USER, SEND_WINDOW_SECONDS, STAGED_ATTACHMENTS_PER_UPLOADER } from "../../src/lib/support/limits";
 
 import { createSyntheticUser, E2E_USERS, findUserId, removeSyntheticUser, type SyntheticUser } from "./auth";
 import { adminClient, personalWorkspace } from "./db";
@@ -168,12 +168,69 @@ export async function supportDeliveries(threadId: string, recipient: string): Pr
 
 /**
  * A conversation the member started, written through the function the app's start action calls
- * (support_start_thread), so a test can begin with one already there. Returns its id.
+ * (support_start_thread), so a test can begin with one already there, with `attachmentIds` (from
+ * `stageImage`) sent in its first message. Returns its id.
  */
-export async function seedThread(member: SupportMember, subject: string, body: string): Promise<string> {
-  const { data, error } = await adminClient().rpc("support_start_thread", { p_user_id: member.user.id, p_subject: subject, p_body: body }).single();
+export async function seedThread(member: SupportMember, subject: string, body: string, attachmentIds: readonly string[] = []): Promise<string> {
+  const { data, error } = await adminClient()
+    .rpc("support_start_thread", { p_user_id: member.user.id, p_subject: subject, p_body: body, p_attachment_ids: [...attachmentIds] })
+    .single();
   if (error) throw new Error(`Starting a support conversation failed (code ${error.code}).`);
   return data.thread_id;
+}
+
+export type StagedImage = Readonly<{ attachmentId: string; objectName: string }>;
+
+/**
+ * An image `uploaderId` claimed for a new conversation, through the function the claim action calls
+ * (stage_support_attachment), with `png` stored under the claimed name as the browser would upload
+ * it. Unsent until a send names it.
+ */
+export async function stageImage(uploaderId: string, png: Buffer): Promise<StagedImage> {
+  const admin = adminClient();
+  const { data, error } = await admin
+    .rpc("stage_support_attachment", {
+      p_uploader_id: uploaderId,
+      p_filename: "screenshot.png",
+      p_mime: "image/png",
+      p_bytes: png.length,
+      p_max_staged: STAGED_ATTACHMENTS_PER_UPLOADER,
+    })
+    .single();
+  if (error) throw new Error(`Claiming a support image failed (code ${error.code}).`);
+  if (data.attachment_id === null || data.object_name === null) throw new Error(`Claiming a support image was refused (${data.refusal ?? "no reason"}).`);
+  const uploaded = await admin.storage.from(ATTACHMENT_BUCKET).upload(data.object_name, png, { contentType: "image/png" });
+  if (uploaded.error) throw new Error(`Uploading a support image failed: ${uploaded.error.message}`);
+  return { attachmentId: data.attachment_id, objectName: data.object_name };
+}
+
+/** The images the user claimed and has not sent, oldest first. */
+export async function unsentImages(uploaderId: string): Promise<StagedImage[]> {
+  const { data, error } = await adminClient()
+    .from("support_attachments")
+    .select("id, object_name")
+    .eq("uploader_id", uploaderId)
+    .is("message_id", null)
+    .order("created_at", { ascending: true });
+  if (error) throw new Error(`Listing unsent support images failed (code ${error.code}).`);
+  return data.map((row) => ({ attachmentId: row.id, objectName: row.object_name }));
+}
+
+/** The names of the objects in the user's folder of the support bucket. */
+export async function supportFolder(userId: string): Promise<string[]> {
+  const { data, error } = await adminClient().storage.from(ATTACHMENT_BUCKET).list(userId, { limit: 100 });
+  if (error) throw new Error(`Listing a support folder failed: ${error.message}`);
+  return data.map((object) => object.name);
+}
+
+/**
+ * When Storage signed a URL, in whole seconds: the `iat` of its token. Two reads within the same
+ * second get the very same URL, since the token holds nothing else that changes.
+ */
+export function signedAt(signedUrl: string): number {
+  const token = new URL(signedUrl).searchParams.get("token") ?? "";
+  const payload: unknown = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"));
+  return z.object({ iat: z.number().int() }).parse(payload).iat;
 }
 
 /**

@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { test, type Locator, type Page, type Route } from "@playwright/test";
 import { REALTIME_SUBSCRIBE_STATES } from "@supabase/supabase-js";
 
+import { ATTACHMENT_BUCKET } from "../src/lib/support/limits";
 import { SUPPORT_OPERATORS_TOPIC, supportUserTopic } from "../src/lib/support/live";
 import { SUPPORT_INBOX_PATH, SUPPORT_MESSAGES_PATH } from "../src/lib/support/paths";
 
 import { E2E_OFFLINE_SUPER_ADMIN, expect, ownerTest, syntheticUserClient, viewerTest, type SyntheticUser } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
+import { adminClient } from "./fixtures/db";
 import { fakeEmails } from "./fixtures/fake-resend";
 import { collectHydrationErrors, expectHydrated } from "./fixtures/hydration";
 import { tabTo } from "./fixtures/keyboard";
@@ -21,8 +23,11 @@ import {
   removeSupportMember,
   seedOperatorReply,
   seedThread,
+  signedAt,
   spendSendLimit,
+  stageImage,
   supportDeliveries,
+  unsentImages,
   watchSupportChannel,
   type SupportMember,
 } from "./fixtures/support";
@@ -52,6 +57,9 @@ const QUESTION = `${QUESTION_SUBJECT}\nI moved teams, and the old address still 
 const FIRST_REPLY = "Open Alerts, then Alert settings, and change the address under Alert emails.";
 const SECOND_REPLY = "Did that work for you?";
 const FOLLOW_UP = "Yes, thank you. The new address gets them now.";
+
+/** A signed URL of a support image, which the page loads straight from Storage. */
+const SIGNED_IMAGE_URL = /\/storage\/v1\/object\/sign\/support-attachments\//;
 
 function launcher(page: Page): Locator {
   return page.getByRole("button", { name: /^Message support/ });
@@ -222,8 +230,27 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       );
       await expect(page.getByRole("list", { name: "Images to send" })).toHaveCount(0);
 
-      await picker.setInputFiles({ name: "usage-chart.png", mimeType: "image/png", buffer: await drawnPng(page) });
+      // Removing an image by keyboard moves focus to the next image's Remove button, then to the
+      // previous one's, and to Attach images once none is left, never to the page. Each removed
+      // image's claim is discarded.
+      const png = await drawnPng(page);
+      await picker.setInputFiles(["first", "second", "third"].map((name) => ({ name: `${name}.png`, mimeType: "image/png", buffer: png })));
       const staged = page.getByRole("list", { name: "Images to send" }).getByRole("listitem");
+      await expect(staged).toHaveCount(3);
+      for (const item of await staged.all()) await expect(item).toContainText("Ready to send", { timeout: LIVE_TIMEOUT_MS });
+      const removeImage = (name: string) => page.getByRole("button", { name: `Remove ${name}.png` });
+      await picker.focus();
+      await tabTo(page, removeImage("second"), 3);
+      await page.keyboard.press("Enter");
+      await expect(removeImage("third")).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(removeImage("first")).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("list", { name: "Images to send" })).toHaveCount(0);
+      await expect(picker).toBeFocused();
+      await expect.poll(async () => (await unsentImages(member.user.id)).length).toBe(0);
+
+      await picker.setInputFiles({ name: "usage-chart.png", mimeType: "image/png", buffer: png });
       await expect(staged).toHaveCount(1);
       await expect(staged).toContainText("usage-chart.png");
       await expect(staged).toContainText("Ready to send", { timeout: LIVE_TIMEOUT_MS });
@@ -244,9 +271,18 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       await operator.goto(`${SUPPORT_INBOX_PATH}?thread=${threadId}`);
       const operatorConversation = operator.getByRole("region", { name: `Conversation with ${member.user.userName}` });
       await expect(operatorConversation).toContainText("The usage chart looks wrong since Monday.");
-      await expectImageLoaded(
-        operatorConversation.getByRole("img", { name: `Image 1 of 1 from ${member.user.userName}. Opens full size in a new tab.` }),
-      );
+      const operatorImageName = `Image 1 of 1 from ${member.user.userName}. Opens full size in a new tab.`;
+      const operatorImage = operatorConversation.getByRole("img", { name: operatorImageName });
+      await expectImageLoaded(operatorImage);
+
+      // An image attached to the reply and never sent is discarded once the reply box goes, since
+      // no screen would list it again.
+      await picker.setInputFiles({ name: "left-behind.png", mimeType: "image/png", buffer: png });
+      await expect(staged).toContainText("Ready to send", { timeout: LIVE_TIMEOUT_MS });
+      expect(await unsentImages(member.user.id)).toHaveLength(1);
+      await page.getByRole("button", { name: "New conversation" }).click();
+      await expect(page.getByRole("heading", { name: "New conversation" })).toBeVisible();
+      await expect.poll(async () => (await unsentImages(member.user.id)).length).toBe(0);
 
       // On a phone the conversation shows alone, with a way back to the list.
       await page.setViewportSize({ width: 390, height: 844 });
@@ -259,6 +295,38 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       await expectHydrated(page);
       expect(hydrationErrors()).toEqual([]);
       await capture(page, "phone-messages");
+
+      // Each read signs new URLs. The thumbnail keeps the one it loaded, so the browser does not
+      // download the image again for every message; the link opens the newest.
+      const firstUrl = await operatorImage.getAttribute("src");
+      if (firstUrl === null) throw new Error("The operator's thumbnail has no URL.");
+      const operatorImageLink = operatorConversation.getByRole("link", { name: operatorImageName });
+      await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Thanks, I can see the chart. Looking into it now.");
+      await operator.getByRole("button", { name: "Send reply" }).click();
+      await expect(operatorConversation).toContainText("Looking into it now.");
+      await expect(operatorImageLink).not.toHaveAttribute("href", firstUrl);
+      await expect(operatorImage).toHaveAttribute("src", firstUrl);
+      await expectImageLoaded(operatorImage);
+
+      // Once the URL it holds fails, as an expired one does every time, the thumbnail moves to a
+      // newer one.
+      const refused: { url: string | null } = { url: null };
+      await operator.route(SIGNED_IMAGE_URL, (route) => {
+        const url = route.request().url();
+        refused.url ??= url;
+        return url === refused.url ? route.fulfill({ status: 400, body: "" }) : route.continue();
+      });
+      await operator.reload();
+      await expect.poll(() => refused.url).not.toBeNull();
+      // Storage signs to the second, so a read within the same second signs the very same URL. The
+      // next read waits until a newer one can be signed, as it always can ten minutes on.
+      const refusedAt = signedAt(refused.url ?? "");
+      await expect.poll(() => Math.floor(Date.now() / 1000), { message: "The clock never passed the refused URL's" }).toBeGreaterThan(refusedAt);
+      await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Which week did it start?");
+      await operator.getByRole("button", { name: "Send reply" }).click();
+      await expect(operatorConversation).toContainText("Which week did it start?");
+      await expectImageLoaded(operatorImage);
+      expect(await operatorImage.getAttribute("src")).not.toBe(refused.url);
     } finally {
       await context.close();
       await removeSupportMember(member);
@@ -412,6 +480,84 @@ test.describe("writing to support as a member", () => {
     } finally {
       await context.close();
       await removeSupportMember(member);
+    }
+  });
+
+  test("a send is refused for an image never uploaded, bytes that are not the image claimed, and another member's image, and writes nothing", async ({
+    browser,
+  }) => {
+    // The picker checks the bytes in the browser, which a hostile client skips: it can claim a PNG
+    // and upload anything under that name, since the bucket checks only the declared type. Each
+    // case here is what such a client would send; only the server's check stands in the way.
+    const member = await createSupportMember("image-check");
+    const other = await createSupportMember("image-other");
+    const context = await memberContext(browser, member);
+    try {
+      const page = await context.newPage();
+      const channel = watchSupportChannel(page, supportUserTopic(member.user.id));
+      await page.goto(SUPPORT_MESSAGES_PATH);
+      // The messages view joins its channel once it has hydrated, and only then does the picker
+      // handle a file.
+      await expectStreamReady(channel, supportUserTopic(member.user.id));
+      const png = await drawnPng(page);
+      await page.getByLabel("Attach images", { exact: true }).setInputFiles({ name: "chart.png", mimeType: "image/png", buffer: png });
+      await expect(page.getByRole("list", { name: "Images to send" })).toContainText("Ready to send", { timeout: LIVE_TIMEOUT_MS });
+      const [own] = await unsentImages(member.user.id);
+      if (own === undefined) throw new Error("The picker claimed no image.");
+      const othersImage = await stageImage(other.user.id, png);
+      const bucket = adminClient().storage.from(ATTACHMENT_BUCKET);
+      const memberBucket = syntheticUserClient(member.user).storage.from(ATTACHMENT_BUCKET);
+
+      const draft = "The chart on the usage page is blank.";
+      const field = page.getByRole("textbox", { name: "Your message to support" });
+      /** Sends the draft with `attachmentId` (the composer's hidden field, which has no role) set to `id`. */
+      async function send(id: string): Promise<void> {
+        await field.fill(draft);
+        // After the fill: any render puts the composer's own id back in the field.
+        await page.locator('input[type="hidden"][name="attachmentId"]').evaluate((input: HTMLInputElement, value) => {
+          input.value = value;
+        }, id);
+        await page.getByRole("button", { name: "Send message" }).click();
+      }
+      async function expectRefused(message: string): Promise<void> {
+        await expect(page.getByRole("alert").filter({ hasText: message })).toHaveText(message);
+        await expect(field).toHaveValue(draft);
+        await expect(page).toHaveURL(/\/account\/messages$/);
+        const { count, error } = await adminClient().from("support_threads").select("id", { count: "exact", head: true }).eq("user_id", member.user.id);
+        if (error) throw new Error(`Counting the member's conversations failed (code ${error.code}).`);
+        expect(count).toBe(0);
+      }
+
+      // Claimed, and never uploaded.
+      const removed = await bucket.remove([own.objectName]);
+      if (removed.error) throw new Error(`Removing the uploaded image failed: ${removed.error.message}`);
+      await send(own.attachmentId);
+      await expectRefused("This file did not finish uploading. Try attaching it again.");
+
+      // Uploaded by the member's own session as a PNG, and not a PNG.
+      const wrong = await memberBucket.upload(own.objectName, Buffer.from("A plain text file, not an image."), { contentType: "image/png" });
+      expect(wrong.error).toBeNull();
+      await send(own.attachmentId);
+      await expectRefused("An attached image could not be read as a PNG, JPEG, GIF, or WebP image, so the message was not sent. Remove the image and attach it again.");
+
+      // Another member's unsent image, uploaded and a real PNG.
+      await send(othersImage.attachmentId);
+      await expectRefused("This file did not finish uploading. Try attaching it again.");
+      expect(await unsentImages(other.user.id)).toEqual([othersImage]);
+
+      // The member's own image, once its bytes are the PNG it was claimed as, is sent.
+      const cleared = await bucket.remove([own.objectName]);
+      if (cleared.error) throw new Error(`Removing the wrong bytes failed: ${cleared.error.message}`);
+      const right = await memberBucket.upload(own.objectName, png, { contentType: "image/png" });
+      expect(right.error).toBeNull();
+      await send(own.attachmentId);
+      await expect(page).toHaveURL(/\/account\/messages\?thread=[0-9a-f-]{36}$/);
+      await expectImageLoaded(memberConversation(page).getByRole("img", { name: "Image 1 of 1 from You. Opens full size in a new tab." }));
+      expect(await unsentImages(member.user.id)).toEqual([]);
+    } finally {
+      await context.close();
+      await removeSupportMember(member);
+      await removeSupportMember(other);
     }
   });
 
