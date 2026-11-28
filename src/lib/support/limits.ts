@@ -10,6 +10,12 @@ export const MESSAGE_MAX_CHARS = 4000;
 /** Characters of a thread's subject, the first line of its first message, before the ellipsis. */
 export const SUBJECT_MAX_CHARS = 80;
 
+/**
+ * Characters of a member's profile name as operators see it, before the ellipsis. The name is free
+ * text its user writes (profiles.display_name has no length constraint), so it is cut where it is read.
+ */
+export const MEMBER_NAME_MAX_CHARS = 80;
+
 /** Threads per page of either list. The list functions cap a page at 100. */
 export const THREAD_PAGE_SIZE = 25;
 

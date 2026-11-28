@@ -13,6 +13,7 @@ import { isWorkspaceSlug } from "@/lib/workspaces/paths";
 
 import { attachmentRow, checkStagedAttachments, signAttachments } from "./attachment-store";
 import { MESSAGE_PAGE_SIZE, THREAD_PAGE_SIZE } from "./limits";
+import { supportMember } from "./member";
 import { notifyMember, notifyOperators } from "./notify";
 import { checkSupportRateLimit } from "./rate-limit";
 import { supportSubject } from "./text";
@@ -202,7 +203,7 @@ export async function listOperatorThreads(
   });
   if (error) throw new Error("Loading the support inbox failed", { cause: error });
   return pageOf(z.array(operatorThreadRow).parse(data), (row) => ({
-    member: { userId: row.user_id, email: row.member_email, name: row.member_name, avatarUrl: row.member_avatar_url },
+    member: supportMember(row),
     context: { fromPage: row.from_page, workspaceName: row.workspace_name, memberRole: row.member_role },
   }));
 }
@@ -327,7 +328,7 @@ export async function loadOperatorConversation(
   return {
     thread: {
       ...threadView(detail, detail.operator_read_at),
-      member: { userId: detail.user_id, email: detail.member_email, name: detail.member_name, avatarUrl: detail.member_avatar_url },
+      member: supportMember(detail),
       context: { fromPage: detail.from_page, workspaceName: detail.workspace_name, memberRole: detail.member_role },
     },
     messages,

@@ -19,8 +19,9 @@ export function MemberAvatar({ url, size }: { url: string | null; size: 32 | 40 
         <path d="M4 21a8 8 0 0 1 16 0" />
       </svg>
       {url === null ? null : (
-        // Served as-is, as the account link serves GitHub avatars: the CSP allows the host, and
-        // optimizing would add a metered transformation per member.
+        // Only a GitHub avatar gets here: the server drops any other URL the member wrote into their
+        // profile (supportMember in src/lib/support/member.ts), so the CSP allows the host. Served
+        // as-is: GitHub resizes on `s`, and optimizing would add a metered transformation per member.
         <Image src={url} alt="" width={size} height={size} unoptimized className="absolute inset-0 size-full object-cover" />
       )}
     </span>

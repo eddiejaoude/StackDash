@@ -13,6 +13,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { roleLabel } from "@/lib/workspaces/permissions";
 
 import { SUPPORT_OPERATORS_TOPIC, supportUserTopic } from "./live";
+import { memberName } from "./member";
 import { SUPPORT_INBOX_PATH, SUPPORT_MESSAGES_PATH, supportThreadPath } from "./paths";
 import { presenceKeys } from "./presence";
 import { REFERENCE_LIMIT, buildThreadHeaders, normalizeMessageId, threadSubject } from "./thread-headers";
@@ -50,11 +51,12 @@ const threadRow = z.object({
 
 type NotifyThread = z.infer<typeof threadRow>;
 
+/** The thread for an email. The member's name is their own free text, cut as the inbox cuts it (memberName). */
 async function loadThread(threadId: string): Promise<NotifyThread | null> {
   const { data, error } = await createAdminClient().rpc("support_thread_detail", { p_thread_id: threadId, p_reader_id: threadId });
   if (error) throw new Error("Loading a support thread for email failed", { cause: error });
   const [row] = z.array(threadRow).parse(data);
-  return row ?? null;
+  return row === undefined ? null : { ...row, member_name: memberName(row.member_name) };
 }
 
 export type EmailBody = Readonly<{ subject: string; text: string; html: string }>;
