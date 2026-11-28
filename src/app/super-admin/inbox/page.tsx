@@ -96,7 +96,8 @@ async function InboxContent({ operatorId, searchParams }: { operatorId: string }
   const view = query[INBOX_VIEW_PARAM];
   const cursor = query[INBOX_CURSOR_PARAM] ?? null;
   const threadId = query[SUPPORT_THREAD_PARAM] ?? null;
-  // Admin views are logged, as the instance overview's are: who read members' conversations, when.
+  // Admin views are logged, as the instance overview's are: this line for the list, and one per
+  // conversation read in its route handler (src/app/api/support/inbox/threads/[threadId]/route.ts).
   log.info("admin.viewed", { userId: operatorId, page: "support_inbox", view });
 
   const page = await listOperatorThreads(operatorId, view, cursor);
