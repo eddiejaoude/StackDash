@@ -38,6 +38,33 @@ function senderName(message: SupportMessageView, viewer: ConversationViewer, mem
   return viewer === "operator" ? "Support team" : "Support";
 }
 
+/**
+ * One sent image: a thumbnail that links to the full size. Every read of a conversation signs new
+ * URLs (signAttachments), and a new URL is a new download, so the thumbnail keeps the first URL it
+ * was given and the browser keeps showing the copy it already has. Only once that URL fails, as it
+ * does after it expires, does the thumbnail move to the newest URL a read has brought, or to the
+ * next one if none has come yet. The link always opens the newest URL, which has the most time left.
+ */
+function AttachmentThumbnail({ url, alt }: Readonly<{ url: string; alt: string }>) {
+  const [pinned, setPinned] = useState(url);
+  const [failed, setFailed] = useState(false);
+  if (failed && url !== pinned) {
+    setPinned(url);
+    setFailed(false);
+  }
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="block rounded-md border border-line focus-visible:outline-2 focus-visible:outline-accent"
+    >
+      {/* Signed URLs expire, so the image optimizer has nothing to cache. */}
+      <Image src={pinned} unoptimized width={96} height={96} alt={alt} className="size-24 rounded-md object-cover" onError={() => setFailed(true)} />
+    </a>
+  );
+}
+
 export function MessageList({ messages, viewer, label, memberName = "The user", empty, before }: MessageListProps) {
   // Ids rendered before, to announce only what arrives later. Null until the first render is in.
   const shown = useRef<ReadonlySet<string> | null>(null);
@@ -89,22 +116,10 @@ export function MessageList({ messages, viewer, label, memberName = "The user", 
                             {attachment.filename} ({formatMegabytes(attachment.bytes)}) cannot be shown right now. Reload to try again.
                           </span>
                         ) : (
-                          <a
-                            href={attachment.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="block rounded-md border border-line focus-visible:outline-2 focus-visible:outline-accent"
-                          >
-                            {/* Signed URLs expire and change per read, so the image optimizer has nothing to cache. */}
-                            <Image
-                              src={attachment.url}
-                              unoptimized
-                              width={96}
-                              height={96}
-                              alt={`Image ${index + 1} of ${message.attachments.length} from ${name}. Opens full size in a new tab.`}
-                              className="size-24 rounded-md object-cover"
-                            />
-                          </a>
+                          <AttachmentThumbnail
+                            url={attachment.url}
+                            alt={`Image ${index + 1} of ${message.attachments.length} from ${name}. Opens full size in a new tab.`}
+                          />
                         )}
                       </li>
                     ))}
