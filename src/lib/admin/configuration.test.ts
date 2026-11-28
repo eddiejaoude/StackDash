@@ -33,6 +33,9 @@ beforeEach(() => {
   vi.stubEnv("STACKDASH_ALLOW_PRIVATE_WEBHOOKS", "");
   vi.stubEnv("STACKDASH_SIMULATE_PROVIDERS", "");
   vi.stubEnv("STACKDASH_ENABLE_FAKE_PROVIDER", "");
+  vi.stubEnv("STACKDASH_COMING_SOON", "");
+  vi.stubEnv("STACKDASH_LAUNCH_LIST_RESEND_API_KEY", "");
+  vi.stubEnv("STACKDASH_LAUNCH_LIST_SEGMENT_ID", "");
 });
 
 afterEach(() => {
@@ -77,6 +80,31 @@ describe("alert email", () => {
     expect(result).toMatchObject({ status: "attention", summary: "Invalid" });
     expect(result.detail).toContain("STACKDASH_EMAIL_FROM");
     expect(result.detail).not.toContain("re_secret_value");
+  });
+});
+
+describe("coming soon", () => {
+  it.each([
+    ["off", "", "ok", "Off"],
+    ["on", "1", "info", "On"],
+  ])("the coming soon page is %s", (_title, flag, status, summary) => {
+    vi.stubEnv("STACKDASH_COMING_SOON", flag);
+    expect(check("Coming soon page")).toMatchObject({ status, summary });
+  });
+
+  it.each([
+    ["not set while the page is off", "", "", "", "info", "Not set"],
+    ["not set while the page is on, so the form fails", "1", "", "", "attention", "Not set"],
+    ["set while the page is on", "1", "re_launch_value", "segment-value", "ok", "Set"],
+    ["set while the page is off", "", "re_launch_value", "segment-value", "info", "Set"],
+    ["half set", "1", "re_launch_value", "", "attention", "Invalid"],
+  ])("the launch list is %s", (_title, flag, key, segment, status, summary) => {
+    vi.stubEnv("STACKDASH_COMING_SOON", flag);
+    vi.stubEnv("STACKDASH_LAUNCH_LIST_RESEND_API_KEY", key);
+    vi.stubEnv("STACKDASH_LAUNCH_LIST_SEGMENT_ID", segment);
+    const result = check("Launch list");
+    expect(result).toMatchObject({ status, summary });
+    expect(result.detail).not.toContain("re_launch_value");
   });
 });
 
@@ -131,6 +159,8 @@ it("never returns a configured value, only whether it is set", () => {
     CRON_SECRET: "cron-value-".repeat(4),
     STACKDASH_EMAIL_FROM: "sender-value@example.com",
     STACKDASH_RESEND_API_KEY: "resend-key-value",
+    STACKDASH_LAUNCH_LIST_RESEND_API_KEY: "launch-list-key-value",
+    STACKDASH_LAUNCH_LIST_SEGMENT_ID: "launch-list-segment-value",
     STACKDASH_SUPER_ADMIN_EMAILS: "admin-value@example.com",
     GITHUB_APP_CLIENT_ID: "github-id-value",
     GITHUB_APP_CLIENT_SECRET: "github-secret-value",

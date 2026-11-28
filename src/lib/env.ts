@@ -81,12 +81,21 @@ const operatorEnvSchema = z.object({
   STACKDASH_GOVERNING_LAW: z.string().trim().min(1).max(200),
 });
 
+// The coming soon launch list (#683, first #440): each address the coming soon page's form takes
+// becomes a Resend contact in one segment. Separate from STACKDASH_RESEND_API_KEY, the alert
+// sending key: creating contacts needs a Full access key, which alert email must not hold.
+const launchListEnvSchema = z.object({
+  STACKDASH_LAUNCH_LIST_RESEND_API_KEY: z.string().min(1),
+  STACKDASH_LAUNCH_LIST_SEGMENT_ID: z.string().min(1),
+});
+
 export type PublicEnv = z.infer<typeof publicEnvSchema>;
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
 export type EncryptionEnv = z.infer<typeof encryptionEnvSchema>;
 export type EmailEnv = Readonly<{ from: string; apiKey: string; apiUrl: string }>;
 export type ClientIpEnv = Readonly<{ header: "x-vercel-forwarded-for" | "x-forwarded-for"; trustedProxies: number }>;
 export type OperatorEnv = Readonly<{ name: string; email: string; governingLaw: string }>;
+export type LaunchListEnv = Readonly<{ apiKey: string; segmentId: string }>;
 
 function parseEnv<Schema extends z.ZodType>(
   schema: Schema,
@@ -231,4 +240,31 @@ export function operatorEnv(): OperatorEnv | null {
   if (!input.STACKDASH_OPERATOR_NAME && !input.STACKDASH_OPERATOR_EMAIL && !input.STACKDASH_GOVERNING_LAW) return null;
   const env = parseEnv(operatorEnvSchema, input);
   return { name: env.STACKDASH_OPERATOR_NAME, email: env.STACKDASH_OPERATOR_EMAIL, governingLaw: env.STACKDASH_GOVERNING_LAW };
+}
+
+/**
+ * Whether the home page is the coming soon page (#683): STACKDASH_COMING_SOON set to exactly 1. The
+ * landing page then moves to the unlisted /launch-preview. Off for every other value, so a
+ * self-hosted instance never shows another operator's launch list. The home page is prerendered, so
+ * it takes the value `next build` saw: deploy again after changing it.
+ */
+export function isComingSoon(): boolean {
+  return process.env.STACKDASH_COMING_SOON === "1";
+}
+
+/**
+ * The launch list settings, or null when neither variable is set. One without the other is a
+ * configuration error rather than a silent "off", and the message names the missing variable.
+ */
+export function launchListEnv(): LaunchListEnv | null {
+  if (typeof window !== "undefined") {
+    throw new Error("launchListEnv() was called in the browser. Secret variables are server only.");
+  }
+  const input = {
+    STACKDASH_LAUNCH_LIST_RESEND_API_KEY: process.env.STACKDASH_LAUNCH_LIST_RESEND_API_KEY,
+    STACKDASH_LAUNCH_LIST_SEGMENT_ID: process.env.STACKDASH_LAUNCH_LIST_SEGMENT_ID,
+  };
+  if (!input.STACKDASH_LAUNCH_LIST_RESEND_API_KEY && !input.STACKDASH_LAUNCH_LIST_SEGMENT_ID) return null;
+  const env = parseEnv(launchListEnvSchema, input);
+  return { apiKey: env.STACKDASH_LAUNCH_LIST_RESEND_API_KEY, segmentId: env.STACKDASH_LAUNCH_LIST_SEGMENT_ID };
 }

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { emailEnv, isLoopbackUrl, onVercel, operatorEnv, superAdminEmails } from "./env";
+import { emailEnv, isComingSoon, isLoopbackUrl, launchListEnv, onVercel, operatorEnv, superAdminEmails } from "./env";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -167,5 +167,44 @@ describe("superAdminEmails", () => {
     vi.stubEnv("STACKDASH_SUPER_ADMIN_EMAILS", "ops@example.com,not-an-address");
     expect(() => superAdminEmails()).toThrow("entry 2 is not an email address");
     expect(() => superAdminEmails()).not.toThrow("not-an-address");
+  });
+});
+
+describe("isComingSoon", () => {
+  it.each([
+    ["exactly 1", "1", true],
+    ["unset", "", false],
+    ["true, which is not 1", "true", false],
+    ["0", "0", false],
+    ["1 with a space", " 1", false],
+  ])("is %s: %s", (_title, value, expected) => {
+    vi.stubEnv("STACKDASH_COMING_SOON", value);
+    expect(isComingSoon()).toBe(expected);
+  });
+});
+
+describe("launchListEnv", () => {
+  function stubLaunchList(key: string, segment: string): void {
+    vi.stubEnv("STACKDASH_LAUNCH_LIST_RESEND_API_KEY", key);
+    vi.stubEnv("STACKDASH_LAUNCH_LIST_SEGMENT_ID", segment);
+  }
+
+  it("is off when neither variable is set", () => {
+    stubLaunchList("", "");
+    expect(launchListEnv()).toBeNull();
+  });
+
+  it("reads both", () => {
+    stubLaunchList("re_launch_key", "segment-1");
+    expect(launchListEnv()).toEqual({ apiKey: "re_launch_key", segmentId: "segment-1" });
+  });
+
+  it.each([
+    ["the segment", "re_launch_key", "", "STACKDASH_LAUNCH_LIST_SEGMENT_ID is not set"],
+    ["the key", "", "segment-1", "STACKDASH_LAUNCH_LIST_RESEND_API_KEY is not set"],
+  ])("refuses a configuration without %s, naming it but never the other value", (_title, key, segment, message) => {
+    stubLaunchList(key, segment);
+    expect(() => launchListEnv()).toThrow(message);
+    expect(() => launchListEnv()).not.toThrow(key === "" ? segment : key);
   });
 });

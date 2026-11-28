@@ -187,10 +187,14 @@ export function AchievementCard({ achievement, projectName }: { achievement: Pub
   );
 }
 
-/** The site-wide link preview (#338): what StackDash does and who it is for, for the landing page and the docs. */
-export function SiteCard() {
+/**
+ * The site-wide link preview (#338): what StackDash does and who it is for, for the landing page and
+ * the docs. `tag` is the pill: "Open source", or the coming soon page's badge (#683) so a shared link
+ * never suggests the product is live.
+ */
+export function SiteCard({ tag }: { tag: string }) {
   return (
-    <Frame tag={<Tag text="Open source" color={COLORS.accent} />} footer={[site.tagline, site.githubUrl.replace(/^https:\/\//, "")]}>
+    <Frame tag={<Tag text={tag} color={COLORS.accent} />} footer={[site.tagline, site.githubUrl.replace(/^https:\/\//, "")]}>
       <div style={{ display: "flex", fontSize: 68, lineHeight: 1.1, letterSpacing: -2 }}>{site.headline}</div>
       <div style={{ display: "flex", fontSize: 32, lineHeight: 1.3, marginTop: 28, color: COLORS.muted }}>{`For ${site.audience}.`}</div>
     </Frame>
