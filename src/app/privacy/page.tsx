@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 
 import { LegalCode, LegalDocument, LegalLink, LegalSection } from "@/components/legal/legal-document";
 import { listDocs } from "@/lib/docs";
-import { emailEnv, onVercel, RESEND_API_URL } from "@/lib/env";
+import { emailEnv, isComingSoon, onVercel, RESEND_API_URL } from "@/lib/env";
 import { PRIVACY_UPDATED, requireOperator } from "@/lib/legal";
 import { privacyLink, site } from "@/lib/site";
 import { socialMetadata } from "@/lib/site-metadata";
@@ -47,6 +47,8 @@ function emailProcessor(): "resend" | "other" | null {
 export default function PrivacyPage() {
   const operator = requireOperator();
   const email = emailProcessor();
+  // The coming soon page's launch list (#683) lives in Resend whatever alert email uses.
+  const launchList = isComingSoon();
   const providers = listDocs().filter((doc) => doc.group === "providers");
   const contact = <LegalLink href={`mailto:${operator.email}`}>{operator.email}</LegalLink>;
 
@@ -140,6 +142,17 @@ export default function PrivacyPage() {
         </ul>
       </LegalSection>
 
+      {launchList && (
+        <LegalSection id="launch-list" title="The launch list">
+          <p>
+            While {site.name} is coming soon, the home page takes email addresses for a launch list. An address you
+            enter there is kept as a contact with Resend, our email provider, and used only for the launch email and
+            occasional progress updates. Every email has an unsubscribe link. Entering an address that already
+            unsubscribed does not sign it back up. To have your address removed from the list, email {contact}.
+          </p>
+        </LegalSection>
+      )}
+
       <LegalSection id="public" title="What becomes public">
         <p>
           Nothing in a workspace is public until an owner or admin publishes it. Publishing a metric for a project
@@ -211,7 +224,12 @@ export default function PrivacyPage() {
           {email === "resend" && (
             <li>
               <strong>Resend</strong>: sends alert and digest emails, so it receives your email address and the
-              message.
+              message.{launchList && " It also keeps the launch list, as the launch list section above says."}
+            </li>
+          )}
+          {email !== "resend" && launchList && (
+            <li>
+              <strong>Resend</strong>: keeps the launch list, as the launch list section above says.
             </li>
           )}
           {email === "other" && (
@@ -241,6 +259,12 @@ export default function PrivacyPage() {
           <li>
             Your email address on the invite list: until we remove it. Deleting your account does not remove it.
           </li>
+          {launchList && (
+            <li>
+              Your email address on the launch list: until we remove it. Unsubscribing stops the emails and keeps the
+              address, marked as unsubscribed, so it cannot be signed up again.
+            </li>
+          )}
           <li>
             The log of sign-in events: Supabase keeps it in its own logs for the period its service sets. Any copy in
             the database stays until we delete it: nothing in {site.name} deletes it, and deleting your account does
