@@ -1,6 +1,12 @@
 import { expect, type Page } from "@playwright/test";
 
 /**
+ * The super admin's Admin link (#364). Its name carries the support inbox's unread count when there
+ * is one (#680), and that count is instance-wide: any spec's unread support thread changes it.
+ */
+export const ADMIN_LINK_NAME = /^Admin(?: (?:\d+|99\+) unread in the support inbox)?$/;
+
+/**
  * Asserts that the workspace header's top-row controls sit in order without overlapping, each holds
  * its own content and is at least 24 by 24 pixels, and the page does not scroll sideways (#198).
  * `adminLink` adds the super admin's Admin link (#364), which sits before the account link. It
@@ -17,7 +23,7 @@ export async function expectTopRowFits(
     header.getByRole("link", { name: "StackDash", exact: true }),
     header.getByRole("button", { name: /^Workspace: / }),
     liveIndicator,
-    ...(adminLink ? [header.getByRole("link", { name: "Admin", exact: true })] : []),
+    ...(adminLink ? [header.getByRole("link", { name: ADMIN_LINK_NAME })] : []),
     header.getByRole("link", { name: accountName, exact: true }),
     header.getByRole("button", { name: "Sign out", exact: true }),
   ];
