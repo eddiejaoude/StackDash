@@ -57,6 +57,10 @@ function joinSupportTopic(options: JoinOptions): () => void {
   let active = true;
   let closeReason: string | undefined;
 
+  function track(joined: RealtimeChannel): void {
+    if (options.presenceKey !== null) void joined.track({ online_at: new Date().toISOString() });
+  }
+
   function subscribe(): void {
     if (!active) return;
     const presence = options.presenceKey === null ? {} : { key: options.presenceKey };
@@ -86,13 +90,18 @@ function joinSupportTopic(options: JoinOptions): () => void {
       }
       if (hints === null || !active) return;
       options.onStatus("live");
+      // Presence tells the other side this tab will see a hint, which is what holds back email, so
+      // a channel with hints shows its user online only once its stream is ready.
+      track(next);
       hints.onReady();
     });
     channel = next.subscribe((status, error) => {
       if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
-        // A channel with hints is live once its stream is ready (the system message above).
-        if (hints === null) options.onStatus("live");
-        if (options.presenceKey !== null) void next.track({ online_at: new Date().toISOString() });
+        // A channel with hints is live, and its user online, once its stream is ready (above).
+        if (hints === null) {
+          options.onStatus("live");
+          track(next);
+        }
         return;
       }
       // The cleanup below removed it.
@@ -133,8 +142,10 @@ export type SupportChannelOptions = Readonly<{
   onReady: () => void;
   /**
    * The signed-in user's id, to be shown online: on the user's own topic, so operators see them and
-   * support email waits; on the operators' topic, so other operators' email skips them. Never pass
-   * an operator's id on a user's topic: Realtime refuses that track.
+   * support email waits; on the operators' topic, so other operators' email skips them. A channel
+   * that listens for hints tracks it only once its stream is ready, so nobody counts as online
+   * while a hint could still miss them. Never pass an operator's id on a user's topic: Realtime
+   * refuses that track.
    */
   presenceKey?: string;
 }>;
