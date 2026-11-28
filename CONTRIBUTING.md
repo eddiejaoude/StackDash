@@ -98,6 +98,7 @@ npm run test:db          # database tests (pgTAP)
 npm run db:types:check   # fails if the generated database types are stale
 npm run build            # production build
 npm run test:e2e         # Playwright end-to-end tests
+npm run test:e2e:coming-soon  # the end-to-end specs of the coming soon page, built with its flag
 ```
 
 While you work, run the narrowest check that proves your change, such as `npx vitest run <file>`
