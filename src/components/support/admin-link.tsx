@@ -13,9 +13,9 @@ import { useSupportChannel } from "./use-support-channel";
  * The header's Admin link for a super admin (#364), with the support inbox's unread count (#680).
  * The server renders it for a super admin only and passes the path, so nobody else's page or this
  * shared module carries it. The count comes from the shell's SupportShellProvider; the operators'
- * Realtime channel, joined here with the operator's presence, reads it again after each hint
- * (GET /api/support/inbox/unread). A read by another operator changes only their own count, so its
- * hint is ignored.
+ * Realtime channel, joined here with the operator's presence, reads it again after each hint and
+ * each time its stream is ready (GET /api/support/inbox/unread). A read by another operator changes
+ * only their own count, so its hint is ignored.
  */
 
 export function AdminLink({ href, className }: Readonly<{ href: string; className: string }>) {
@@ -62,7 +62,7 @@ function LiveOperatorBadge({ operatorId }: Readonly<{ operatorId: string }>) {
       if (activity.kind === "read" && activity.operatorId !== operatorId) return;
       void readCount();
     },
-    onReconnect: () => void readCount(),
+    onReady: () => void readCount(),
   });
 
   return (

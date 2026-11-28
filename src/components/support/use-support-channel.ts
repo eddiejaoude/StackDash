@@ -14,8 +14,15 @@ import { SUPPORT_ACTIVITY_EVENT, supportActivity, supportUserTopic, type Support
  * first with setAuth(), a join again after Realtime closes the channel, and the channel removed when
  * the component unmounts or the topic changes. Topics and payloads: src/lib/support/live.ts.
  *
- * A hint carries no content, so a listener reads again through the server on every hint and after
- * every reconnect (`onReconnect`): Broadcast does not replay what was sent while a channel was away.
+ * A channel that listens for hints joins with `broadcast.replication_ready`, as LiveRefresh does:
+ * Realtime then sends a `system` message once the replication connection that carries the
+ * database's hints is up for this join, and closes the channel when it is not up within a minute,
+ * which shows as offline rather than as a channel that says live and can receive nothing. The
+ * channel is live from that message on, and every hint committed after it arrives. A write that
+ * committed before it (between the page's server read and the join, or while a closed channel was
+ * away) sent a hint this channel never got, and Broadcast does not replay it, so the listener reads
+ * once through the server on every ready message, the first join's included (`onReady`). A hint
+ * carries no content either, so the listener reads again on each one too.
  */
 
 // realtime-js joins again on its own after an error or a timed out join, but not after Realtime
@@ -24,36 +31,46 @@ const REJOIN_AFTER_CLOSE_MS = 10_000;
 
 export type SupportChannelStatus = "connecting" | "live" | "offline";
 
+type Hints = Readonly<{
+  onActivity: (activity: SupportActivity) => void;
+  /** The stream that carries the hints is ready for this join. */
+  onReady: () => void;
+}>;
+
 type JoinOptions = Readonly<{
   topic: string;
   /** Tracks presence on the topic under this key: the user on their own topic, an operator on the operators' topic. */
   presenceKey: string | null;
-  onActivity: ((activity: SupportActivity) => void) | null;
+  /** The database's hints, or null for a channel that only reads presence, which needs no stream. */
+  hints: Hints | null;
   onPresence: ((keys: ReadonlySet<string>) => void) | null;
-  onStatus: (status: SupportChannelStatus, joinedBefore: boolean) => void;
+  onStatus: (status: SupportChannelStatus) => void;
 }>;
 
 /** Joins one private support topic until the returned function leaves it. */
 function joinSupportTopic(options: JoinOptions): () => void {
   // The browser client is a singleton, so every channel shares the page's one socket.
   const supabase = createClient();
+  const { hints } = options;
   let channel: RealtimeChannel | undefined;
   let rejoinTimer: number | undefined;
   let active = true;
-  let joinedBefore = false;
   let closeReason: string | undefined;
 
   function subscribe(): void {
     if (!active) return;
     const presence = options.presenceKey === null ? {} : { key: options.presenceKey };
     const next = supabase.channel(options.topic, {
-      config: { private: true, presence: { ...presence, enabled: options.onPresence !== null } },
+      config: {
+        private: true,
+        presence: { ...presence, enabled: options.onPresence !== null },
+        ...(hints === null ? {} : { broadcast: { replication_ready: true } }),
+      },
     });
-    if (options.onActivity !== null) {
-      const onActivity = options.onActivity;
+    if (hints !== null) {
       next.on("broadcast", { event: SUPPORT_ACTIVITY_EVENT }, ({ payload }: { payload: unknown }) => {
         const activity = supportActivity(payload);
-        if (activity !== null) onActivity(activity);
+        if (activity !== null) hints.onActivity(activity);
       });
     }
     if (options.onPresence !== null) {
@@ -62,18 +79,25 @@ function joinSupportTopic(options: JoinOptions): () => void {
     }
     next.on("system", {}, (payload: unknown) => {
       const message = liveSystemMessage(payload);
-      if (message !== null && !message.ok) closeReason = message.message;
+      if (message === null) return;
+      if (!message.ok) {
+        closeReason = message.message;
+        return;
+      }
+      if (hints === null || !active) return;
+      options.onStatus("live");
+      hints.onReady();
     });
     channel = next.subscribe((status, error) => {
       if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
-        options.onStatus("live", joinedBefore);
-        joinedBefore = true;
+        // A channel with hints is live once its stream is ready (the system message above).
+        if (hints === null) options.onStatus("live");
         if (options.presenceKey !== null) void next.track({ online_at: new Date().toISOString() });
         return;
       }
       // The cleanup below removed it.
       if (!active) return;
-      options.onStatus("offline", joinedBefore);
+      options.onStatus("offline");
       console.error(
         JSON.stringify({
           ...redactFields({ topic: options.topic, status, error, reason: closeReason }),
@@ -102,8 +126,11 @@ export type SupportChannelOptions = Readonly<{
   topic: string | null;
   /** Called with each hint. Read the thread or the list again through the server. */
   onActivity: (activity: SupportActivity) => void;
-  /** Called when a channel that was live joins again: read everything again, hints may have been missed. */
-  onReconnect?: () => void;
+  /**
+   * Called each time the channel's stream is ready, on the first join and after every rejoin: read
+   * everything again through the server, since a hint sent before it never reached the channel.
+   */
+  onReady: () => void;
   /**
    * The signed-in user's id, to be shown online: on the user's own topic, so operators see them and
    * support email waits; on the operators' topic, so other operators' email skips them. Never pass
@@ -114,24 +141,21 @@ export type SupportChannelOptions = Readonly<{
 
 /**
  * Listens to one support topic while mounted. Returns the channel's status, for a "live" or
- * "reconnecting" hint in the UI.
+ * "reconnecting" hint in the UI: live only once hints written from then on are certain to arrive.
  */
-export function useSupportChannel({ topic, onActivity, onReconnect, presenceKey }: SupportChannelOptions): SupportChannelStatus {
+export function useSupportChannel({ topic, onActivity, onReady, presenceKey }: SupportChannelOptions): SupportChannelStatus {
   const [status, setStatus] = useState<SupportChannelStatus>("connecting");
   const activity = useEffectEvent((hint: SupportActivity) => onActivity(hint));
-  const reconnect = useEffectEvent(() => onReconnect?.());
+  const ready = useEffectEvent(() => onReady());
 
   useEffect(() => {
     if (topic === null) return;
     const leave = joinSupportTopic({
       topic,
       presenceKey: presenceKey ?? null,
-      onActivity: (hint) => activity(hint),
+      hints: { onActivity: (hint) => activity(hint), onReady: () => ready() },
       onPresence: null,
-      onStatus: (next, joinedBefore) => {
-        setStatus(next);
-        if (next === "live" && joinedBefore) reconnect();
-      },
+      onStatus: setStatus,
     });
     return () => {
       leave();
@@ -163,7 +187,7 @@ export function useOnlineMembers(userIds: readonly string[]): ReadonlySet<string
       joinSupportTopic({
         topic: supportUserTopic(userId),
         presenceKey: null,
-        onActivity: null,
+        hints: null,
         onPresence: (keys) =>
           setOnline((previous) => {
             const next = new Set(previous);

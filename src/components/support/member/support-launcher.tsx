@@ -21,8 +21,9 @@ import { useSupportChannel } from "../use-support-channel";
  *
  * It also holds the member's own Realtime channel for as long as the shell shows it, tracking
  * presence there, which is how operators see the member online and how reply email knows to wait.
- * A hint reads the badge count again (GET /api/support/threads); once the panel has loaded, the
- * panel reads it with the conversation it shows, so one hint costs one round of reads.
+ * A hint, and the channel's stream becoming ready (once per join, so a reply written before the
+ * join is not missed), read the badge count again (GET /api/support/threads); once the panel has
+ * loaded, the panel reads it with the conversation it shows, so one hint costs one round of reads.
  */
 
 const LauncherPanel = dynamic(() => import("./launcher-panel").then((module) => module.LauncherPanel), {
@@ -92,7 +93,7 @@ function Launcher({ userId }: Readonly<{ userId: string }>) {
     presenceKey: userId,
     // A read (in another tab) changes only the count; a message or a status change the conversation too.
     onActivity: (activity) => (activity.kind === "read" ? void readCount() : readAgain()),
-    onReconnect: readAgain,
+    onReady: readAgain,
   });
 
   // Opening moves focus into the panel, so a screen reader hears its name and Tab goes on from there.

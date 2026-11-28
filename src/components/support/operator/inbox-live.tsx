@@ -14,8 +14,9 @@ import { threadRowId } from "./inbox";
  * presence there, and reads again through the server on every hint: the list by refreshing the
  * page (its Server Components read it), the open conversation by bumping `conversationSignal`,
  * which the conversation pane reloads on. Another operator's read changes nothing here, so its
- * hint is ignored; this operator's own read moves the list's unread marks. After a reconnect
- * everything is read again, since Broadcast does not replay what was missed.
+ * hint is ignored; this operator's own read moves the list's unread marks. Each time the channel's
+ * stream is ready (every join, the first included) everything is read again, since Broadcast does
+ * not replay a hint sent before it: one between the page's render and the join, or while away.
  *
  * List refreshes go through the workspace pages' refresh scheduler (src/lib/realtime/
  * refresh-scheduler.ts): a burst of hints renders the page once, one refresh runs at a time, and a
@@ -101,7 +102,7 @@ export function InboxLive({
       refreshList();
       if (activity.threadId === selectedThreadId) setConversationSignal((signal) => signal + 1);
     },
-    onReconnect: () => {
+    onReady: () => {
       refreshList();
       setConversationSignal((signal) => signal + 1);
     },

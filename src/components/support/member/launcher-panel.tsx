@@ -102,7 +102,7 @@ export function LauncherPanel({ open, revision }: Readonly<{ open: boolean; revi
     if (open) loadFromEffect(null);
   }, [open]);
 
-  // A Realtime hint or a reconnect: read the conversation on screen again.
+  // A Realtime hint, or the channel's stream becoming ready: read the conversation on screen again.
   useEffect(() => {
     if (revision > 0) reloadShown();
   }, [revision]);

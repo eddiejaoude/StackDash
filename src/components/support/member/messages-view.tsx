@@ -31,7 +31,8 @@ import { useMarkRead } from "./use-mark-read";
  *
  * The member's Realtime channel runs while the page is open (the launcher is not on this page), with
  * presence, so operators see the member online. A hint reads the list again, and the open
- * conversation when it is the one that changed; a reconnect reads both.
+ * conversation when it is the one that changed; the channel's stream becoming ready (on every join,
+ * the first included) reads both.
  */
 
 type Detail =
@@ -188,7 +189,7 @@ export function MessagesView({ userId, initialPage, initialConversation, initial
       void refreshList();
       if (activity.kind !== "read" && activity.threadId === conversation?.thread.id) loadConversation(activity.threadId);
     },
-    onReconnect: () => {
+    onReady: () => {
       void refreshList();
       if (conversation !== null) loadConversation(conversation.thread.id);
     },

@@ -22,9 +22,9 @@ import { MemberAvatar } from "./member-avatar";
  * The open conversation in the support inbox (#680). It loads through
  * GET /api/support/inbox/threads/<id>, not a Server Action: Next.js runs a client's actions one at a
  * time, so opening a conversation would wait behind a reply still sending. It reads again on every
- * hint for this conversation and after every reconnect (InboxLive's `conversationSignal`), after a
- * reply, and after a status change. Older pages the operator loaded stay above the newest page as
- * long as the two still meet.
+ * hint for this conversation and each time the channel's stream is ready (InboxLive's
+ * `conversationSignal`), after a reply, and after a status change. Older pages the operator loaded
+ * stay above the newest page as long as the two still meet.
  *
  * A conversation is marked read once it is on screen in a visible tab, through the `seenThrough` of
  * the newest page, so a message that arrives while it is open stays unread until it is shown. A
@@ -123,7 +123,7 @@ function ConversationPane({ threadId, backHref, signInHref }: Readonly<{ threadI
   const [reloads, setReloads] = useState(0);
   const attachments = useAttachmentUploads({ claim: claimAttachment, discard: discardAttachment, threadId });
 
-  // The newest page: on open, on every hint and reconnect, and after this operator's own changes.
+  // The newest page: on open, on every hint and ready stream, and after this operator's own changes.
   useEffect(() => {
     const controller = new AbortController();
     void fetchConversation(threadId, null, controller.signal).then((result) => {

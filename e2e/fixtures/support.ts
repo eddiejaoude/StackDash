@@ -1,15 +1,13 @@
 import { createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 
-import { expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
-import { REALTIME_SUBSCRIBE_STATES } from "@supabase/supabase-js";
+import { expect, type Browser, type BrowserContext, type Locator, type Page, type WebSocket } from "@playwright/test";
 import { z } from "zod";
 
 import { ATTACHMENT_BUCKET, SEND_LIMIT_PER_USER, SEND_WINDOW_SECONDS } from "../../src/lib/support/limits";
-import { SUPPORT_OPERATORS_TOPIC } from "../../src/lib/support/live";
 
 import { createSyntheticUser, E2E_USERS, findUserId, removeSyntheticUser, type SyntheticUser } from "./auth";
-import { adminClient, newAdminClient, personalWorkspace } from "./db";
+import { adminClient, personalWorkspace } from "./db";
 import { FrameSchema, LIVE_TIMEOUT_MS, StreamReadySchema } from "./realtime";
 
 /*
@@ -64,90 +62,64 @@ export function memberContext(browser: Browser, member: SupportMember): Promise<
   });
 }
 
-export type TopicJoin = Readonly<{ joined: () => boolean }>;
+export type SupportChannel = Readonly<{
+  /** Whether the stream of the page's latest join of the topic is ready. */
+  ready: () => boolean;
+}>;
 
 /**
- * Watches the page's Realtime socket for its join of a private support topic and whether Realtime
- * accepted it: the `phx_reply` with status ok to the latest `phx_join` (realtime-js serializer
- * 2.0.0 frames, [join_ref, ref, topic, event, payload], see ./realtime.ts). Call it before
- * navigating. A new document, a new join, or the socket closing clears it until that join is
- * accepted, as `watchLiveChannel` does.
+ * Watches the page's Realtime socket for its channel on a private support topic, as
+ * `watchLiveChannel` (./realtime.ts) does for the workspace channel: the page's support channels
+ * join with `broadcast.replication_ready`, and Realtime sends the channel a `system` message once
+ * the replication connection that carries the database's hints is up for that join. A hint written
+ * after it reaches the page, so a test waits for it before writing. Call it before navigating. A
+ * new document, a new join of the topic, or the socket closing clears it until that join's stream
+ * is ready. Frames are realtime-js serializer 2.0.0 text frames, [join_ref, ref, topic, event,
+ * payload].
  */
-export function watchSupportJoin(page: Page, topic: string): TopicJoin {
+export function watchSupportChannel(page: Page, topic: string): SupportChannel {
   const wire = `realtime:${topic}`;
-  const ReplySchema = z.object({ status: z.string() });
-  let joinRef: unknown = null;
-  let joined = false;
+  let ready = false;
+  // The page's current Realtime socket, the one whose channel `ready` describes.
+  let current: WebSocket | null = null;
+
+  function topicFrame(data: string | Buffer): z.infer<typeof FrameSchema> | null {
+    if (typeof data !== "string") return null;
+    const frame = FrameSchema.safeParse(JSON.parse(data));
+    return frame.success && frame.data[2] === wire ? frame.data : null;
+  }
 
   page.on("request", (request) => {
     if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
-    joinRef = null;
-    joined = false;
+    current = null;
+    ready = false;
   });
 
   page.on("websocket", (socket) => {
     if (!socket.url().includes("/realtime/v1/websocket")) return;
+    current = socket;
+    ready = false;
     socket.on("framesent", ({ payload }) => {
-      if (typeof payload !== "string") return;
-      const frame = FrameSchema.safeParse(JSON.parse(payload));
-      if (!frame.success || frame.data[2] !== wire || frame.data[3] !== "phx_join") return;
-      joinRef = frame.data[1];
-      joined = false;
+      if (topicFrame(payload)?.[3] === "phx_join") ready = false;
     });
     socket.on("framereceived", ({ payload }) => {
-      if (typeof payload !== "string") return;
-      const frame = FrameSchema.safeParse(JSON.parse(payload));
-      if (!frame.success || frame.data[2] !== wire || frame.data[3] !== "phx_reply" || frame.data[1] !== joinRef) return;
-      joined = ReplySchema.safeParse(frame.data[4]).data?.status === "ok";
+      const frame = topicFrame(payload);
+      if (socket === current && frame?.[3] === "system" && StreamReadySchema.safeParse(frame[4]).success) ready = true;
     });
     socket.on("close", () => {
-      joined = false;
+      if (socket !== current) return;
+      current = null;
+      ready = false;
     });
   });
 
-  return { joined: () => joined };
+  return { ready: () => ready };
 }
 
-export async function expectJoined(join: TopicJoin, topic: string): Promise<void> {
+export async function expectStreamReady(channel: SupportChannel, topic: string): Promise<void> {
   await expect
-    .poll(join.joined, { timeout: LIVE_TIMEOUT_MS, message: `Realtime never accepted the page's join of ${topic}` })
+    .poll(channel.ready, { timeout: LIVE_TIMEOUT_MS, message: `The page's channel on ${topic} never had its stream ready` })
     .toBe(true);
-}
-
-/**
- * Resolves once Realtime's replication connection, which carries the hints the database sends on
- * the support topics (realtime.send inside each write), is up. The support channels join without
- * `broadcast.replication_ready`, so a joined channel says nothing about it, and on an idle local
- * stack the first write after a join could go out before the connection is. A service role channel
- * of its own joins with it, waits for Realtime's ready message, and leaves; the connection belongs
- * to the project, not the channel, so it stays up for the test's writes.
- */
-export async function supportStreamReady(): Promise<void> {
-  const admin = newAdminClient();
-  await admin.realtime.setAuth();
-  let state = "joining";
-  const channel = admin
-    .channel(SUPPORT_OPERATORS_TOPIC, { config: { private: true, broadcast: { replication_ready: true } } })
-    .on("system", {}, (payload: unknown) => {
-      if (StreamReadySchema.safeParse(payload).success) state = "ready";
-    })
-    .subscribe((status) => {
-      if (
-        status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR ||
-        status === REALTIME_SUBSCRIBE_STATES.TIMED_OUT ||
-        status === REALTIME_SUBSCRIBE_STATES.CLOSED
-      ) {
-        state = status;
-      }
-    });
-  try {
-    await expect
-      .poll(() => state, { timeout: LIVE_TIMEOUT_MS, message: "Realtime's replication connection never became ready" })
-      .toBe("ready");
-  } finally {
-    await admin.removeChannel(channel);
-    admin.realtime.disconnect();
-  }
 }
 
 /**

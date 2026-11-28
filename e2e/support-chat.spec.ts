@@ -16,15 +16,14 @@ import {
   createSupportMember,
   drawnPng,
   expectImageLoaded,
-  expectJoined,
+  expectStreamReady,
   memberContext,
   removeSupportMember,
   seedOperatorReply,
   seedThread,
   spendSendLimit,
   supportDeliveries,
-  supportStreamReady,
-  watchSupportJoin,
+  watchSupportChannel,
   type SupportMember,
 } from "./fixtures/support";
 import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
@@ -100,8 +99,8 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
     const context = await memberContext(browser, member);
     try {
       const memberPage = await context.newPage();
-      const operatorJoin = watchSupportJoin(operator, SUPPORT_OPERATORS_TOPIC);
-      const memberJoin = watchSupportJoin(memberPage, supportUserTopic(member.user.id));
+      const operatorChannel = watchSupportChannel(operator, SUPPORT_OPERATORS_TOPIC);
+      const memberChannel = watchSupportChannel(memberPage, supportUserTopic(member.user.id));
 
       await operator.goto(SUPPORT_INBOX_PATH);
       await expect(operator.getByRole("heading", { level: 1 })).toHaveText("Support inbox");
@@ -109,12 +108,11 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
         "aria-current",
         "page",
       );
-      await expectJoined(operatorJoin, SUPPORT_OPERATORS_TOPIC);
+      await expectStreamReady(operatorChannel, SUPPORT_OPERATORS_TOPIC);
 
       const timeline = `/w/${member.workspace.slug}/timeline`;
       await memberPage.goto(timeline);
-      await expectJoined(memberJoin, supportUserTopic(member.user.id));
-      await supportStreamReady();
+      await expectStreamReady(memberChannel, supportUserTopic(member.user.id));
       await expect(inboxRow(operator, member)).toHaveCount(0);
 
       // The member writes from the launcher and sees the message in the thread.
@@ -183,7 +181,7 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       // The member's answer is unread for the operator, though the member has just read the
       // conversation, until the operator opens it; the member's badge stays clear throughout.
       await operator.goto(SUPPORT_INBOX_PATH);
-      await expectJoined(operatorJoin, SUPPORT_OPERATORS_TOPIC);
+      await expectStreamReady(operatorChannel, SUPPORT_OPERATORS_TOPIC);
       await panel.getByRole("textbox", { name: "Message to support" }).fill(FOLLOW_UP);
       await panel.getByRole("button", { name: "Send message" }).click();
       await expect(memberConversation(panel)).toContainText(FOLLOW_UP);
@@ -324,10 +322,10 @@ test.describe("writing to support as a member", () => {
     try {
       const threadId = await seedThread(member, "Why did my alert not fire?", "Why did my alert not fire?");
       const page = await context.newPage();
-      const join = watchSupportJoin(page, supportUserTopic(member.user.id));
+      const channel = watchSupportChannel(page, supportUserTopic(member.user.id));
       const timeline = `/w/${member.workspace.slug}/timeline`;
       await page.goto(timeline);
-      await expectJoined(join, supportUserTopic(member.user.id));
+      await expectStreamReady(channel, supportUserTopic(member.user.id));
       // Opened once and closed, the panel reads each reply in the background, so it holds the
       // reply when it opens again and marks it read straight away.
       const panel = await openLauncher(page);
