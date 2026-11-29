@@ -1,9 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DOCS_ROUTE } from "@/lib/docs";
 import { site } from "@/lib/site";
 
-import { LANDING_TITLE, robotsRules, ROBOTS_DISALLOW, SITE_IMAGE, siteMetadataBase, sitemapEntries, socialMetadata } from "./site-metadata";
+import { LANDING_TITLE, robotsRules, ROBOTS_DISALLOW, siteMetadataBase, sitemapEntries, socialMetadata } from "./site-metadata";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+// The root metadata image, src/app/opengraph-image.tsx.
+const SITE_IMAGE = {
+  url: "/opengraph-image",
+  width: 1200,
+  height: 630,
+  alt: "StackDash: One timeline and one alert for your whole developer stack",
+};
 
 const ORIGIN = "https://stackdash.example";
 const DOC_PATHS = ["/docs/providers/vercel", "/docs/operations/deploy"];
@@ -91,6 +103,7 @@ describe("socialMetadata", () => {
   const page = { title: "Vercel", description: "StackDash reads deployments from Vercel.", path: "/docs/providers/vercel" };
 
   it("gives a page its own canonical address, cards, and the site image when the site URL is set", () => {
+    vi.stubEnv("STACKDASH_COMING_SOON", "");
     expect(socialMetadata(page, ORIGIN)).toEqual({
       alternates: { canonical: page.path },
       openGraph: {
@@ -123,9 +136,17 @@ describe("socialMetadata", () => {
   });
 
   it("has no canonical address or og:url without a path, as in the root layout", () => {
+    vi.stubEnv("STACKDASH_COMING_SOON", "");
     const metadata = socialMetadata({ title: LANDING_TITLE, description: site.description }, ORIGIN);
     expect(metadata.alternates).toBeUndefined();
     expect(metadata.openGraph).not.toHaveProperty("url");
     expect(metadata.openGraph?.images).toEqual([SITE_IMAGE]);
+  });
+
+  it("says coming soon in the site image's alt text while the home page is the coming soon page (#683)", () => {
+    vi.stubEnv("STACKDASH_COMING_SOON", "1");
+    expect(socialMetadata(page, ORIGIN).openGraph?.images).toEqual([
+      { ...SITE_IMAGE, alt: "StackDash, coming soon: One timeline and one alert for your whole developer stack" },
+    ]);
   });
 });

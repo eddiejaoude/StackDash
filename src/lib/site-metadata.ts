@@ -1,6 +1,7 @@
 import type { Metadata, MetadataRoute } from "next";
 
 import { DOCS_ROUTE } from "@/lib/docs";
+import { isComingSoon } from "@/lib/env";
 import { CARD_SIZE } from "@/lib/public-metrics/share";
 import { site } from "@/lib/site";
 
@@ -19,20 +20,20 @@ import { site } from "@/lib/site";
 /** The landing page's title, which every page without its own title also uses: the promise (#305). */
 export const LANDING_TITLE = `${site.name} · ${site.headline}`;
 
+type SocialImage = Readonly<{ url: string; width: number; height: number; alt: string }>;
+
 /**
  * The site-wide preview image, src/app/opengraph-image.tsx. Next.js serves a root metadata image
  * at this path (node_modules/next/dist/build/webpack/loaders/next-metadata-image-loader.js,
  * fillStaticMetadataSegment). Pages name it explicitly, because a page that sets its own
  * `openGraph` replaces the parent's whole object, image included ("Merging" in
  * node_modules/next/dist/docs/01-app/03-api-reference/04-functions/generate-metadata.md).
+ * While the home page is the coming soon page (#683) the card says so, and so does its alt text.
  */
-export const SITE_IMAGE = {
-  url: "/opengraph-image",
-  ...CARD_SIZE,
-  alt: `${site.name}: ${site.headline}`,
-} as const;
-
-type SocialImage = Readonly<{ url: string; width: number; height: number; alt: string }>;
+export function siteImage(): SocialImage {
+  const alt = isComingSoon() ? `${site.name}, coming soon: ${site.headline}` : `${site.name}: ${site.headline}`;
+  return { url: "/opengraph-image", ...CARD_SIZE, alt };
+}
 
 /** True when NEXT_PUBLIC_SITE_URL is set, so relative metadata URLs resolve against it. */
 function hasSiteUrl(siteUrl: string | undefined): siteUrl is string {
@@ -72,7 +73,7 @@ export function socialMetadata(
 ): Pick<Metadata, "alternates" | "openGraph" | "twitter"> {
   const absolute = hasSiteUrl(siteUrl);
   const path = absolute ? page.path : undefined;
-  const images = absolute ? [...(page.images ?? [SITE_IMAGE])] : [];
+  const images = absolute ? [...(page.images ?? [siteImage()])] : [];
   return {
     ...(path === undefined ? {} : { alternates: { canonical: path } }),
     openGraph: {

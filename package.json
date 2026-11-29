@@ -14,6 +14,7 @@
     "typecheck": "next typegen && tsc --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "test:e2e:coming-soon": "playwright test -c playwright.coming-soon.config.ts",
     "test:db": "supabase test db",
     "db:types": "supabase gen types typescript --schema public > src/lib/supabase/database.types.ts",
     "db:types:check": "supabase gen types typescript --schema public > \"${TMPDIR:-/tmp}/stackdash-database.types.ts\" && diff -u src/lib/supabase/database.types.ts \"${TMPDIR:-/tmp}/stackdash-database.types.ts\"",

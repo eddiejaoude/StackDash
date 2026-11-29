@@ -5,7 +5,7 @@ import { isFakeProviderEnabled, liveProviderSetup } from "@/lib/adapters/registr
 import { isProviderSimulationEnabled, SIMULATE_PROVIDERS_ENV } from "@/lib/adapters/simulated";
 import type { LiveProviderId } from "@/lib/adapters/types";
 import { currentKeyId } from "@/lib/crypto/credentials";
-import { clientIpEnv, emailEnv, publicEnv, serverEnv, superAdminEmails } from "@/lib/env";
+import { clientIpEnv, emailEnv, isComingSoon, launchListEnv, publicEnv, serverEnv, superAdminEmails } from "@/lib/env";
 import { formatList } from "@/lib/format";
 import { CRON_SECRET_MIN_LENGTH } from "@/lib/jobs/runner";
 import { urlPolicyFromEnv } from "@/lib/notifications/channels";
@@ -145,6 +145,35 @@ function alertEmailCheck(): ConfigCheck {
   }
 }
 
+function comingSoonCheck(): ConfigCheck {
+  const base = { name: "Coming soon page", variables: ["STACKDASH_COMING_SOON"] };
+  return isComingSoon()
+    ? {
+        ...base,
+        status: "info",
+        summary: "On",
+        detail: "The home page is the coming soon page and the landing page is at /launch-preview. Read when the app is built: deploy again after changing it.",
+      }
+    : { ...base, status: "ok", summary: "Off", detail: "The home page is the landing page." };
+}
+
+function launchListCheck(): ConfigCheck {
+  const base = { name: "Launch list", variables: ["STACKDASH_LAUNCH_LIST_RESEND_API_KEY", "STACKDASH_LAUNCH_LIST_SEGMENT_ID"] };
+  const comingSoon = isComingSoon();
+  try {
+    if (launchListEnv() === null) {
+      return comingSoon
+        ? { ...base, status: "attention", summary: "Not set", detail: "The coming soon page's signup form shows an error until both are set." }
+        : { ...base, status: "info", summary: "Not set", detail: "Only the coming soon page uses it." };
+    }
+    return comingSoon
+      ? { ...base, status: "ok", summary: "Set", detail: "Signups on the coming soon page become Resend contacts in the segment." }
+      : { ...base, status: "info", summary: "Set", detail: "No signups while the coming soon page is off. The privacy policy describes the list until both are removed." };
+  } catch (error) {
+    return { ...base, status: "attention", summary: "Invalid", detail: messageOf(error) };
+  }
+}
+
 export type ProviderSetup = Readonly<{ provider: LiveProviderId; check: ConfigCheck }>;
 
 /** Whether each live provider's OAuth app is registered here, in catalog order. */
@@ -240,6 +269,7 @@ export function instanceConfiguration(): ConfigGroup[] {
     { title: "Core", checks: [supabaseCheck(), siteUrlCheck(), superAdminCheck()] },
     { title: "Secrets and background jobs", checks: [encryptionKeyCheck(), previousKeysCheck(), cronSecretCheck()] },
     { title: "Alert email", checks: [alertEmailCheck()] },
+    { title: "Coming soon", checks: [comingSoonCheck(), launchListCheck()] },
     { title: "Network", checks: [trustedProxyCheck(), privateWebhooksCheck()] },
     { title: "Development settings", checks: [simulationCheck(), fakeProviderCheck()] },
   ];

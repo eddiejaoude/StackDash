@@ -576,6 +576,15 @@ channel's database stream before they write (`expectSubscribed` in `e2e/fixtures
 the local stack needs every migration applied (`supabase migration up`, step 5) for live updates to
 arrive at all.
 
+The coming soon page (`STACKDASH_COMING_SOON=1`, see [Coming soon mode](operations/deploy.md#coming-soon-mode))
+is chosen when the app is built, so its specs in `e2e/coming-soon/` run against their own server,
+from `playwright.coming-soon.config.ts`, and `npm run test:e2e` leaves them out. CI runs them
+after the main suite:
+
+```bash
+npm run test:e2e:coming-soon   # needs no database: the pages under test are static
+```
+
 ## Project layout
 
 ```text

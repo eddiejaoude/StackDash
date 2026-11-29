@@ -100,6 +100,31 @@ describe("with an operator configured", () => {
     for (const processor of absent) expect(html).not.toContain(`<strong>${processor}</strong>`);
   });
 
+  // The launch list (#683) is described while it is configured, which outlasts the coming soon page:
+  // the addresses stay in Resend after launch until the list is deleted.
+  it.each<[string, { comingSoon: boolean; list: boolean }, Hosting["email"], string | null]>([
+    ["the page on, the list set, alert email through Resend", { comingSoon: true, list: true }, RESEND, "Until StackDash launches, the home page takes"],
+    ["the page on, the list set, no alert email", { comingSoon: true, list: true }, false, "Until StackDash launches, the home page takes"],
+    ["the page off after launch, the list still set", { comingSoon: false, list: true }, false, "Before StackDash launched, the home page took"],
+    ["no list, alert email through Resend", { comingSoon: false, list: false }, RESEND, null],
+  ])("with %s, the policy describes the launch list only while it exists", (_title, { comingSoon, list }, email, opening) => {
+    stubOperator(OPERATOR);
+    stubHosting({ vercel: false, email });
+    vi.stubEnv("STACKDASH_COMING_SOON", comingSoon ? "1" : "");
+    vi.stubEnv("STACKDASH_LAUNCH_LIST_RESEND_API_KEY", list ? "re_launch_key" : "");
+    vi.stubEnv("STACKDASH_LAUNCH_LIST_SEGMENT_ID", list ? "segment-1" : "");
+    const html = renderToStaticMarkup(createElement(PrivacyPage));
+
+    const statements = ["is kept as a contact with Resend", "keeps the launch list", "Your email address on the launch list"];
+    for (const statement of statements) expect(html.includes(statement)).toBe(list);
+    if (opening !== null) expect(html).toContain(opening);
+    // Only while signups are taken: each one stores a keyed hash of its IP address for a minute
+    // (allowedByRateLimit in src/app/actions.ts).
+    expect(html.includes("each signup stores a keyed hash of the IP address")).toBe(list && comingSoon);
+    // One processor entry for Resend, whatever it does for this instance.
+    expect(html.split("<strong>Resend</strong>").length - 1).toBe(email !== false || list ? 1 : 0);
+  });
+
   it.each([
     ["on Vercel, the policy describes the page view counts the root layout loads", true],
     ["self-hosted, the policy says no analytics run, because the root layout loads none", false],

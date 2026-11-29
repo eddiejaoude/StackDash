@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 
 import { LegalCode, LegalDocument, LegalLink, LegalSection } from "@/components/legal/legal-document";
 import { listDocs } from "@/lib/docs";
-import { emailEnv, onVercel, RESEND_API_URL } from "@/lib/env";
+import { emailEnv, isComingSoon, launchListEnv, onVercel, RESEND_API_URL } from "@/lib/env";
 import { PRIVACY_UPDATED, requireOperator } from "@/lib/legal";
 import { privacyLink, site } from "@/lib/site";
 import { socialMetadata } from "@/lib/site-metadata";
@@ -12,9 +12,17 @@ import { socialMetadata } from "@/lib/site-metadata";
  * request that changes this text lists the code path behind each one, and so must the next. The
  * operator comes from server configuration (`operatorEnv`), and an instance without one answers 404.
  * The processors follow this instance's own configuration too: Vercel and its Web Analytics only on
- * Vercel (`onVercel`, the same check that renders `WebAnalytics` in the root documents),
- * Resend only where alert email goes to Resend's own API (`emailEnv`), so a self-hosted copy never
- * lists a service it does not use.
+ * Vercel (`onVercel`, the same check that renders `WebAnalytics` in the root documents), and
+ * Resend where alert email goes to Resend's own API (`emailEnv`) or where this instance keeps a
+ * launch list there (`launchListEnv`, #683), so a self-hosted copy never lists a service it does
+ * not use.
+ *
+ * The launch list statements follow joinLaunchList in src/app/actions.ts: an address is created
+ * as a contact in the segment only when Resend has none; an address Resend already has only joins
+ * the segment, its contact (and so its unsubscribe status) never written. They stay while the list
+ * is configured, after launch too, because the addresses stay in Resend until the list is deleted.
+ * While signups are taken, each one bumps bump_public_rate_limit under a keyed hash of its IP
+ * address (allowedByRateLimit in actions.ts), a row the daily retention job deletes after a day.
  *
  * Prerendered: the text, the operator, the processors, and the provider list from docs/ are all
  * known at build time. 'navigation' makes the build fail if the page ever needs request-time
@@ -47,6 +55,10 @@ function emailProcessor(): "resend" | "other" | null {
 export default function PrivacyPage() {
   const operator = requireOperator();
   const email = emailProcessor();
+  // The launch list (#683) lives in Resend whatever alert email uses, for as long as it is
+  // configured: the form takes addresses only while the coming soon page is on.
+  const launchList = launchListEnv() !== null;
+  const collecting = isComingSoon();
   const providers = listDocs().filter((doc) => doc.group === "providers");
   const contact = <LegalLink href={`mailto:${operator.email}`}>{operator.email}</LegalLink>;
 
@@ -140,6 +152,22 @@ export default function PrivacyPage() {
         </ul>
       </LegalSection>
 
+      {launchList && (
+        <LegalSection id="launch-list" title="The launch list">
+          <p>
+            {collecting
+              ? `Until ${site.name} launches, the home page takes email addresses for a launch list.`
+              : `Before ${site.name} launched, the home page took email addresses for a launch list.`}{" "}
+            An address entered there is kept as a contact with Resend, our email provider, and used only for the
+            launch email and occasional progress updates. Every email has an unsubscribe link. Entering an address
+            that is already on the list never changes it, so an address that unsubscribed is not signed back up. To
+            have your address removed from the list, email {contact}.
+            {collecting &&
+              " To limit how many signups come from one network, each signup stores a keyed hash of the IP address it came from for that minute, never the address itself, and the hash is deleted after one day."}
+          </p>
+        </LegalSection>
+      )}
+
       <LegalSection id="public" title="What becomes public">
         <p>
           Nothing in a workspace is public until an owner or admin publishes it. Publishing a metric for a project
@@ -211,7 +239,12 @@ export default function PrivacyPage() {
           {email === "resend" && (
             <li>
               <strong>Resend</strong>: sends alert and digest emails, so it receives your email address and the
-              message.
+              message.{launchList && " It also keeps the launch list, as the launch list section above says."}
+            </li>
+          )}
+          {email !== "resend" && launchList && (
+            <li>
+              <strong>Resend</strong>: keeps the launch list, as the launch list section above says.
             </li>
           )}
           {email === "other" && (
@@ -241,6 +274,12 @@ export default function PrivacyPage() {
           <li>
             Your email address on the invite list: until we remove it. Deleting your account does not remove it.
           </li>
+          {launchList && (
+            <li>
+              Your email address on the launch list: until we remove it. Unsubscribing stops the emails and keeps the
+              address, marked as unsubscribed, so it cannot be signed up again.
+            </li>
+          )}
           <li>
             The log of sign-in events: Supabase keeps it in its own logs for the period its service sets. Any copy in
             the database stays until we delete it: nothing in {site.name} deletes it, and deleting your account does

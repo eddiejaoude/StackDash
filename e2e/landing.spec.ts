@@ -319,3 +319,10 @@ test.describe("skip to content", () => {
     }
   });
 });
+
+// /launch-preview shows the landing page only while the home page is the coming soon page (#683,
+// e2e/coming-soon/). Here the home page is the landing page, so it has one address.
+test("the launch preview address answers page not found while the home page is the landing page", async ({ page }) => {
+  const response = await page.goto("/launch-preview");
+  expect(response?.status()).toBe(404);
+});

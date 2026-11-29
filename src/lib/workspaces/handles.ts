@@ -33,6 +33,7 @@ export const RESERVED_HANDLES: ReadonlySet<string> = new Set([
   "badge",
   "card",
   "docs",
+  "launch-preview",
   "oauth",
   "p",
   "sign-in",

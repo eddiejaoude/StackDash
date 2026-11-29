@@ -17,6 +17,18 @@ export const site = {
   },
 } as const;
 
+/**
+ * The coming soon page's copy (#683, first #438): the home page while STACKDASH_COMING_SOON is 1,
+ * which only the hosted instance at stackda.sh sets. Removed with the page at launch.
+ */
+export const comingSoon = {
+  title: `${site.name}: coming soon`,
+  badge: "Coming soon · Open source",
+  description: `${site.name} is an open-source dashboard for ${audience}, coming soon: one timeline and one alert for your whole developer stack. Deploys, stars, signups, payments, and errors in one feed, alerts by email, Slack, Discord, or webhook, and the stats you choose to publish.`,
+  /** The logo with the domain under it, /brand/stackdash-logo-dark-domain.svg. */
+  logoAlt: `${site.name}, stackda.sh`,
+} as const;
+
 /** Every platform with a brand mark: the landing page's hero preview and live feed, and each provider. */
 export type Platform =
   | "Vercel"
