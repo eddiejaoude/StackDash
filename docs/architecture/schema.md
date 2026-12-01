@@ -389,6 +389,7 @@ The MCP server does exactly this. `src/app/api/mcp/route.ts` calls `authenticate
 | `webhook_endpoints` | while the connection exists; deleting the connection deletes it | not applicable |
 | `onboarding_checklist_dismissals` | while the membership exists; leaving the workspace, deleting the workspace, or deleting the account removes the row by cascade | not applicable |
 | `access_invites` | until the operator removes the invite (`npm run invite -- <email> --remove`) or the person deletes their account | not applicable |
+| `auth.audit_log_entries` (Supabase Auth's sign-in event log) | none written while the project's **Write audit logs to the database** switch is off ([Deploy, audit logs](../operations/deploy.md#audit-logs)); rows written while it is on stay until the operator deletes them by hand, because nothing in StackDash deletes them and deleting an account does not | not applicable |
 
 Nothing is aggregated in the MVP.
 

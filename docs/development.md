@@ -92,6 +92,12 @@ end-to-end suite relies on the default: `e2e/realtime.spec.ts` joins a public ch
 a message sent there reaches no private subscriber. A hosted project turns public channels off in
 one dashboard step: [Deploy, turn off public Realtime channels](operations/deploy.md#turn-off-public-realtime-channels).
 
+The local stack also writes every Auth event to `auth.audit_log_entries`, each naming the account's
+email. A hosted project turns that off with **Write audit logs to the database**, but the CLI has no
+setting for it in `supabase/config.toml`, so the local table keeps every sign-in, including your own
+if you sign in with GitHub locally. Nothing in StackDash reads or deletes it:
+[Deploy, audit logs](operations/deploy.md#audit-logs).
+
 ### 4. Create `.env.local`
 
 ```bash

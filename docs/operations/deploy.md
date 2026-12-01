@@ -141,6 +141,33 @@ Supabase throttles key changes to about one every 5 minutes. No variable in the 
 
 What the rotation trades away: on the legacy secret, Auth checks the session on every app page, so a session ended on the server (a sign-out of all devices, an account deleted from another device, a ban) is refused on the next request. With the asymmetric key the app checks only the signature and the expiry, so the proxy and the pages keep accepting such a session until its access token expires: up to the project's JWT expiry, 3600 seconds by default. Supabase names the same trade-off in its guide ("To ensure secure revocation, Auth server is in the hot path of your application").
 
+### Audit logs
+
+Supabase Auth logs every sign-up, sign-in, session renewal, sign-out, and account deletion, and each entry names the person's email address. It always keeps this log in Supabase's own log storage, for as long as your Supabase plan keeps logs, where neither you nor StackDash can delete it. It also writes a copy to the `auth.audit_log_entries` table in your database while **Write audit logs to the database** is on ([Auth audit logs](https://supabase.com/docs/guides/auth/audit-logs)). StackDash never reads that table and nothing in StackDash deletes from it, so deleting an account on the account page leaves the person's entries there.
+
+**Authentication, Audit Logs** (under **Configuration**): turn off **Write audit logs to the database** and save. From then on Auth writes no row to the table, and the events still appear in the dashboard's Auth logs. Do it on a new project right away, and on an existing project at any time: nothing in StackDash depends on the table. The switch belongs to each project, so turn it off on the staging project that previews use too (see step 5).
+
+#### Remove the rows written before the switch
+
+Turning the switch off deletes nothing: the dashboard warns that existing rows stay in the table and that backing them up is up to you. Remove them once, by hand, in the Supabase SQL editor, after the switch is off:
+
+```sql
+select count(*) from auth.audit_log_entries;   -- rows written before the switch
+delete from auth.audit_log_entries;
+select count(*) from auth.audit_log_entries;   -- 0
+```
+
+`auth.audit_log_entries` is Supabase Auth's table, not StackDash's. Supabase documents the switch but not deleting rows from the table, and its [User Management](https://supabase.com/docs/guides/auth/managing-user-data) guide warns that the database objects Supabase manages "may change at any time". That is why this is a one-off step you run by hand rather than something StackDash's migrations or jobs do. Supabase forbids writes to `auth.schema_migrations` but not to this table ([Restricting access on auth, storage, and realtime schemas](https://supabase.com/changelog/34270-restricting-access-on-auth-storage-and-realtime-schemas-on-april-21-2025)), and the SQL editor runs as `postgres`, which may delete from it. The `delete` removes every account's entries, not only those of deleted accounts. If you want to keep them, run `select * from auth.audit_log_entries` first and export the result as CSV from the SQL editor.
+
+Then sign in to StackDash once and run the count again: it stays at `0` while the switch is off. The privacy policy tells people who delete their account to email the operator to have the database copy of this log removed. With the switch off and the old rows deleted there is no such copy; on a project where the switch is still on, these same two steps are how you answer that request.
+
+#### Self-hosted Supabase and the local stack
+
+Both write rows to `auth.audit_log_entries` unless they are configured not to:
+
+- **Supabase you run yourself** with Supabase's Docker setup, rather than a project on supabase.com, takes the setting from its environment: set `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES=true` on its Auth service, which defaults to `false` ([Supabase's self-hosting configuration reference](https://github.com/supabase/supabase/blob/master/docker/CONFIG.md)). Then remove the earlier rows as above.
+- **The local stack** (`supabase start`) always writes them: `supabase/config.toml` has no setting for the switch, so nothing in this repository can turn it off. Its entries name whoever signed in to it: the seed's and the end-to-end suite's synthetic users, and your own email if you sign in with GitHub locally. The same `delete` clears them.
+
 ## 4. Invite testers
 
 The invite list lives in `public.access_invites`, which only the service role can write. Run the invite script with the **production** variables in the environment. It reads `.env.local` when that file exists, so run it from a directory where `.env.local` does not point at production by accident, or export the variables in a shell that has no `.env.local` to pick up:

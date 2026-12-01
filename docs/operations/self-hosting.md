@@ -29,7 +29,7 @@ Do these in order: each step needs something an earlier one creates, and [Deploy
 
 1. **Fork the repository** on GitHub and clone your fork. You deploy from your fork, and you upgrade by bringing new commits into it ([Upgrade](#upgrade)).
 2. **Create the Supabase project, turn off public Realtime channels, and apply the migrations**: [Deploy, steps 1 and 2](deploy.md#1-create-the-production-supabase-project), with [Turn off public Realtime channels](deploy.md#turn-off-public-realtime-channels).
-3. **Configure Supabase Auth**: the site URL, GitHub sign-in, and the invite hook, in [Deploy, step 3](deploy.md#3-configure-supabase-auth).
+3. **Configure Supabase Auth**: the site URL, GitHub sign-in, the invite hook, and turning off audit log writes to the database, in [Deploy, step 3](deploy.md#3-configure-supabase-auth).
 4. **Invite yourself** with `npm run invite`: [Deploy, step 4](deploy.md#4-invite-testers).
 5. **Create the Vercel project and set the environment variables**: [Deploy, step 5](deploy.md#5-create-the-vercel-project), with the secrets from [step 6](deploy.md#6-generate-the-deployment-secrets).
 6. **Schedule syncs** by registering the `pg_cron` job: [Jobs, register the pg_cron job](jobs.md#register-the-pg_cron-job).
