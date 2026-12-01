@@ -859,10 +859,26 @@ describe("sync on an account's first sync (backfillFrom)", () => {
     });
   });
 
-  it("records a 404 on the newest range as the missing Billing Insights gap, as on any sync", async () => {
+  it("reads the live window on its own when the newest range answers 404, and keeps the live reading", async () => {
     const api = routes({ [NEWEST]: () => Response.json({ id: "not_found" }, { status: 404 }) });
+    const { result, logger } = await firstSync(api);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER, LIVE]);
+    expect(result.partialErrors).toBeUndefined();
+    const droplet = skuDays(result.metrics, DROPLET);
+    expect(droplet.get("2026-11-04")).toEqual([2000, undefined]);
+    expect([...droplet.keys()].sort()).toEqual([...days("2026-09-04", "2026-10-04"), "2026-11-04"]);
+    expect(logger.warn).toHaveBeenCalledWith("digitalocean.insights.backfill_range_skipped", {
+      start: "2026-10-05",
+      end: "2026-11-04",
+      reason: "not_found",
+    });
+  });
+
+  it("records the missing Billing Insights gap when the live window answers 404 too, as on any sync", async () => {
+    const notFound = () => Response.json({ id: "not_found" }, { status: 404 });
+    const api = routes({ [NEWEST]: notFound, [LIVE]: notFound });
     const { result } = await firstSync(api);
-    expect(billingCalls(api)).toEqual([NEWEST]);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER, LIVE]);
     expect(result.metrics.some((item) => item.metricKey.startsWith("digitalocean.daily_spend."))).toBe(false);
     expect(result.partialErrors?.map((error) => error.message)).toEqual(["DigitalOcean has no Billing Insights for this team."]);
   });

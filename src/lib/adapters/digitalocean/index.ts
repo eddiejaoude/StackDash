@@ -684,10 +684,12 @@ async function readInsights(
 /**
  * An account's first sync: Billing Insights from `from` to `end`, in ranges of at most
  * INSIGHTS_MAX_RANGE_DAYS, newest first. Only complete ranges count: a range whose pages stopped
- * at the cap states none of its days, since any of them may be missing SKUs. The newest range
- * answers for Billing Insights as a whole, so its 404 is the gap the sync records; an older range's
- * 404 loses only its own days. `newestComplete` says whether the newest range, which holds the
- * live window, was read whole.
+ * at the cap states none of its days, since any of them may be missing SKUs. A range that answers
+ * 404 loses only its own days, the newest one included: whether DigitalOcean answers 404 for a
+ * range that starts before the team existed is not documented, so the newest range's 404 is not
+ * taken as the gap. `newestComplete` says whether the newest range, which holds the live window,
+ * was read whole; when it was not, the caller reads the live window on its own, and that read's
+ * 404 is the gap the sync records.
  */
 async function readPastInsights(
   ctx: OAuthContext,
@@ -705,7 +707,7 @@ async function readPastInsights(
     try {
       range = await readInsights(ctx, credential, urn, rangeStart, rangeEnd);
     } catch (error) {
-      if (newest || !(error instanceof InvalidResponseError && error.status === 404)) throw error;
+      if (!(error instanceof InvalidResponseError && error.status === 404)) throw error;
       ctx.logger.warn("digitalocean.insights.backfill_range_skipped", { start: isoDay(rangeStart), end: isoDay(rangeEnd), reason: "not_found" });
       continue;
     }
@@ -738,7 +740,7 @@ async function syncInsights(
   const liveStart = end - (INSIGHTS_LOOKBACK_DAYS - 1) * DAY_MS;
   const past = backfillFrom === undefined ? undefined : await readPastInsights(ctx, credential, urn, Date.parse(`${backfillFrom}T00:00:00Z`), end);
   // The newest range already holds the live window; read it on its own when there is no such
-  // range, or when that range stopped at the page cap.
+  // range, or when that range stopped at the page cap or answered 404.
   const live =
     past?.newestComplete === true
       ? past.points.filter((point) => Date.parse(`${point.start_date}T00:00:00Z`) >= liveStart)

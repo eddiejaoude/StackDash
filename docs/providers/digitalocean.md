@@ -101,7 +101,7 @@ A team's first sync also reads the 62 whole UTC days before today (see [Past day
 - It reads two ranges of up to 31 days, the newest first, each up to 5 pages of 200 data points as on any sync. The newest range also holds the last three days, so the latest day present there is the live reading, as on any sync.
 - Every earlier day is stored as that day's reading, stated for the day after it as a sync that day would have stored it, with at most 50 SKUs a day, largest first. A day that has more logs `digitalocean.insights.backfill_skus_skipped` with the number of days cut.
 - A range whose pages stop at the cap stores none of its days, because the order of data points is not documented and any day of it may be missing SKUs. It logs `digitalocean.insights.page_cap_reached` and `digitalocean.insights.backfill_range_skipped`, and the rest of the sync goes on. When that is the newest range, the last three days are read again on their own for the live reading. Five pages hold 1,000 data points; the documented example has one per resource and day, which makes about 32 resources a day over 31 days.
-- A `404` on the newest range is the gap below. A `404` on the older range loses only that range's days, and logs `digitalocean.insights.backfill_range_skipped`.
+- A `404` on either range loses only that range's days, and logs `digitalocean.insights.backfill_range_skipped`. When it is the newest range, the last three days are read again on their own, and a `404` there is the gap below. Whether DigitalOcean answers `404` for a range that starts before the team existed is not documented, so the newest range's `404` is not taken as the gap: a team younger than 31 days still gets its live reading.
 
 The spend card does not change: it counts verified spend only, the month to date from the balance, and the balance has no history. Billing Insights are DigitalOcean's estimates, and an estimate never stands in for verified spend, so the card keeps "Comparison from <date>" until its own daily readings of the month to date cover both windows. Invoices are monthly and cannot fill a week either.
 
@@ -354,7 +354,7 @@ Confirm with a test team before the adapter is offered to users:
 14. The control panel field names in Self-hosted registration.
 15. Which team roles can read billing (a `403` is recorded as a `billing:read` gap either way).
 16. How many Billing Insights data points a team has per day. One per resource is read from the documented example; it decides how often a first sync's 31 day range stops at the page cap and stores none of its days.
-17. Whether an older Billing Insights range answers `404` for days before a team existed, or an empty page. Either way that range stores nothing and the rest of the first sync is kept.
+17. Whether a Billing Insights range answers `404` for days before a team existed, or an empty page. Either way that range stores nothing and the rest of the first sync is kept, the live reading included.
 
 ## Sources
 
