@@ -280,15 +280,15 @@ function collectBreakdowns(collector: MetricCollector, items: readonly Aggregate
 }
 
 /**
- * `/usage` items summed per UTC day (`date`) and product, under the metric name `nameOf` gives a
- * product. Exact sums: `MetricCollector.spend` rounds each day's product once.
+ * `/usage` items summed per UTC day (`date`) and product, under the product's daily spend metric
+ * name. Exact sums: `MetricCollector.spend` rounds each day's product once.
  */
-function spendPerDay(items: readonly BillingUsageItem[], nameOf: (product: string) => MetricName): Map<string, Map<string, Group>> {
+function spendPerDay(items: readonly BillingUsageItem[]): Map<string, Map<string, Group>> {
   const byDay = new Map<string, Map<string, Group>>();
   for (const item of items) {
     const day = byDay.get(item.date) ?? new Map<string, Group>();
     byDay.set(item.date, day);
-    const name = nameOf(item.product);
+    const name = billingMetricNames.dailySpend(item.product);
     addTo(day, name.metricKey, name.label, item.netAmount);
   }
   return byDay;
@@ -306,7 +306,7 @@ function collectDaily(collector: MetricCollector, items: readonly BillingUsageIt
   // One instant for every day, so the day each is stored on is decided against the day it is read
   // on, even when the sync crosses 00:00 UTC.
   const today = retrievedAt.toISOString().slice(0, 10);
-  for (const [date, groups] of spendPerDay(items, billingMetricNames.dailySpend)) {
+  for (const [date, groups] of spendPerDay(items)) {
     const start = Date.parse(`${date}T00:00:00Z`);
     const storedOn = new Date(start + DAY_MS).toISOString().slice(0, 10);
     if (storedOn > today) continue;
