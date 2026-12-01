@@ -30,6 +30,15 @@ export const MAX_REQUEST_TARGET_BYTES = 8_177;
 export const ID_FILTER_CHUNK_SIZE = 100;
 
 /**
+ * Most lists of one `readAllByIdChunks` read in flight at once. PostgREST holds 10 database
+ * connections by default (`db-pool`, https://docs.postgrest.org/en/stable/references/configuration.html#db-pool)
+ * and supabase/config.toml does not change it, so 5 leaves half the pool to the reads
+ * running beside this one. Each list holds up to the read's `maxRows` until it is merged, so this
+ * also bounds the rows held to 6 caps: the running result and one batch.
+ */
+export const ID_FILTER_CONCURRENCY = 5;
+
+/**
  * Every row of one query, read in pages of at most MAX_ROWS_PER_REQUEST rows, up to `maxRows`.
  * `readPage(from, to)` returns rows `from` to `to`, both included (PostgREST's `.range`), of a query
  * whose order ends with a unique column, so the order is total and pages of an unchanged table
@@ -56,11 +65,13 @@ export async function readAllPages<Row>(
  * Every row of one read narrowed to `ids`, up to `maxRows`, with the ids split into lists of at most
  * ID_FILTER_CHUNK_SIZE so that no request outgrows MAX_REQUEST_TARGET_BYTES. `readChunk(ids)` is
  * the read of one list in the read's order, up to the same `maxRows` (readAllPages, or a keyset
- * read), and `compare` is that order. The lists are read together; their rows are merged in order
- * and cut at `maxRows`, which leaves the rows one read of every id would hold, since each of those
- * is among the first `maxRows` of its own list. Rows `compare` ranks equal keep their lists' order.
- * The merged read is complete only when every list's read is and their rows fit in `maxRows`. No
- * ids sends no request and reads no rows, as `in.()` matches none.
+ * read), and `compare` is that order. The lists are read ID_FILTER_CONCURRENCY at a time; each
+ * batch's rows are merged in order into the rows so far and cut at `maxRows`, which leaves the rows
+ * one read of every id would hold, since each of those is among the first `maxRows` of its own list
+ * and of every merge it passes through. Rows `compare` ranks equal keep their lists' order. The
+ * merged read is complete only when every list's read is and their rows fit in `maxRows`. A failed
+ * list fails the read and starts no further batch. No ids sends no request and reads no rows, as
+ * `in.()` matches none.
  */
 export async function readAllByIdChunks<Row>(
   ids: readonly string[],
@@ -68,12 +79,20 @@ export async function readAllByIdChunks<Row>(
   compare: (a: Row, b: Row) => number,
   maxRows: number,
 ): Promise<PagedRows<Row>> {
+  // One list is already one read's rows, in order and cut.
+  if (ids.length > 0 && ids.length <= ID_FILTER_CHUNK_SIZE) return readChunk(ids);
   const chunks: (readonly string[])[] = [];
   for (let start = 0; start < ids.length; start += ID_FILTER_CHUNK_SIZE) chunks.push(ids.slice(start, start + ID_FILTER_CHUNK_SIZE));
-  const reads = await Promise.all(chunks.map((chunk) => readChunk(chunk)));
-  // One list is already one read's rows, in order and cut.
-  const [only] = reads;
-  if (reads.length === 1 && only !== undefined) return only;
-  const rows = reads.flatMap((read) => read.rows).sort(compare);
-  return { rows: rows.slice(0, maxRows), complete: rows.length <= maxRows && reads.every((read) => read.complete) };
+  let rows: Row[] = [];
+  let complete = true;
+  for (let start = 0; start < chunks.length; start += ID_FILTER_CONCURRENCY) {
+    const reads = await Promise.all(chunks.slice(start, start + ID_FILTER_CONCURRENCY).map((chunk) => readChunk(chunk)));
+    rows = rows.concat(...reads.map((read) => read.rows)).sort(compare);
+    if (rows.length > maxRows) {
+      rows.length = maxRows;
+      complete = false;
+    }
+    if (!reads.every((read) => read.complete)) complete = false;
+  }
+  return { rows, complete };
 }

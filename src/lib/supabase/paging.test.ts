@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { ID_FILTER_CHUNK_SIZE, MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "./paging";
+import { ID_FILTER_CHUNK_SIZE, ID_FILTER_CONCURRENCY, MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "./paging";
 
 /** A query of `count` rows behind PostgREST's `.range`, which never returns more than max_rows. */
 function table(count: number) {
@@ -99,6 +99,11 @@ describe("readAllByIdChunks", () => {
     { name: "one under the list size", count: ID_FILTER_CHUNK_SIZE - 1, lists: [ID_FILTER_CHUNK_SIZE - 1] },
     { name: "exactly the list size", count: ID_FILTER_CHUNK_SIZE, lists: [ID_FILTER_CHUNK_SIZE] },
     { name: "one over the list size", count: ID_FILTER_CHUNK_SIZE + 1, lists: [ID_FILTER_CHUNK_SIZE, 1] },
+    {
+      name: "one list over a batch",
+      count: ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1,
+      lists: [...Array.from({ length: ID_FILTER_CONCURRENCY }, () => ID_FILTER_CHUNK_SIZE), 1],
+    },
   ])("reads every id once, in lists of at most ID_FILTER_CHUNK_SIZE, and merges their rows in order (boundary: $name)", async ({ count, lists }) => {
     const query = accounts(count);
     const read = await readAllByIdChunks(query.ids, query.readChunk(10_000), byKey, 10_000);
@@ -114,6 +119,32 @@ describe("readAllByIdChunks", () => {
     expect(read).toEqual({ rows: query.ordered.slice(0, 150), complete: false });
   });
 
+  it("keeps the first maxRows rows when a later batch holds the earliest rows (boundary: more rows than the bound, one list over a batch)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1, () => 2);
+    const read = await readAllByIdChunks(query.ids, query.readChunk(150), byKey, 150);
+    // The last account, alone in the second batch, holds the first two rows.
+    expect(read.rows.slice(0, 2).map((row) => row.account)).toEqual([query.ids.at(-1), query.ids.at(-1)]);
+    expect(read).toEqual({ rows: query.ordered.slice(0, 150), complete: false });
+  });
+
+  it("reads at most ID_FILTER_CONCURRENCY lists at once (boundary: one list over a batch)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1);
+    let inFlight = 0;
+    let mostInFlight = 0;
+    const tracked = async (list: readonly string[]) => {
+      inFlight += 1;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      // A list started beside this one starts before this one resumes.
+      await Promise.resolve();
+      inFlight -= 1;
+      return query.readChunk(10_000)(list);
+    };
+    const read = await readAllByIdChunks(query.ids, tracked, byKey, 10_000);
+    expect(mostInFlight).toBe(ID_FILTER_CONCURRENCY);
+    expect(query.lists).toHaveLength(ID_FILTER_CONCURRENCY + 1);
+    expect(read).toEqual({ rows: query.ordered, complete: true });
+  });
+
   it("is complete when every list was read whole and their rows fill the bound exactly (boundary: rows equal to the bound)", async () => {
     const query = accounts(ID_FILTER_CHUNK_SIZE + 1);
     const read = await readAllByIdChunks(query.ids, query.readChunk(ID_FILTER_CHUNK_SIZE + 1), byKey, ID_FILTER_CHUNK_SIZE + 1);
@@ -126,12 +157,15 @@ describe("readAllByIdChunks", () => {
     expect(read).toEqual({ rows: query.ordered, complete: false });
   });
 
-  it("passes on the error of one list (boundary: a failed request)", async () => {
-    const query = accounts(ID_FILTER_CHUNK_SIZE + 1);
+  it("passes on the error of one list and starts no further batch (boundary: a failed request)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1);
+    const asked: (readonly string[])[] = [];
     const failing = async (list: readonly string[]) => {
-      if (list.length === 1) throw new Error("list failed");
+      asked.push(list);
+      if (asked.length === 1) throw new Error("list failed");
       return query.readChunk(10_000)(list);
     };
     await expect(readAllByIdChunks(query.ids, failing, byKey, 10_000)).rejects.toThrow("list failed");
+    expect(asked).toHaveLength(ID_FILTER_CONCURRENCY);
   });
 });
