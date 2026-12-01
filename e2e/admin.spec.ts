@@ -1,6 +1,6 @@
 import { test, type Page } from "@playwright/test";
 
-import { E2E_USERS, expect, ownerTest, viewerTest } from "./fixtures/auth";
+import { E2E_USERS, createSyntheticUser, expect, ownerTest, removeSyntheticUser, viewerTest } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { adminClient, createTestWorkspace, cronSecret, deleteTestWorkspace } from "./fixtures/db";
 import { ADMIN_LINK_NAME, expectTopRowFits } from "./fixtures/header";
@@ -59,7 +59,7 @@ ownerTest.describe("the instance overview as a super admin", () => {
       expect(response?.status()).toBe(200);
       await expect(page).toHaveTitle("Instance overview · StackDash");
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Instance overview");
-      for (const section of ["Usage", "Configuration", "Providers", "Background jobs", "Workspaces", "Deployment"]) {
+      for (const section of ["Usage", "Activation", "Configuration", "Providers", "Background jobs", "Workspaces", "Deployment"]) {
         await expect(page.getByRole("heading", { level: 2, name: section })).toBeVisible();
       }
 
@@ -143,6 +143,47 @@ ownerTest.describe("the instance overview as a super admin", () => {
     } finally {
       await deleteTestWorkspace(workspace);
     }
+  });
+
+  // Exact figures are proved in pgTAP (46_admin_activation.test.sql): other specs create accounts
+  // in parallel, so here only the shape, the period switch, and accessibility are checked.
+  ownerTest("shows activation for both steps over 30 days, and switches to 7 days by keyboard", async ({ page }) => {
+    // A brand new account, so someone signed up in every period whatever else the database holds.
+    const newcomer = await createSyntheticUser("activation");
+    try {
+      await page.goto("/app/admin");
+      const panel = page.getByRole("region", { name: "Activation", exact: true });
+      const periods = panel.getByRole("navigation", { name: "Activation period" });
+      const steps = page.getByRole("region", { name: "Time to first value" }).getByRole("rowheader");
+      await expect(panel).toContainText("People who signed up in the last 30 days");
+      await expect(periods.getByRole("link", { name: "Last 30 days" })).toHaveAttribute("aria-current", "true");
+      await expect(steps).toHaveText(["First connection", "First alert rule"]);
+      await expectNoAxeViolations(page);
+
+      await expectHydrated(page);
+      const sevenDays = periods.getByRole("link", { name: "Last 7 days" });
+      await tabTo(page, sevenDays, 15);
+      await page.keyboard.press("Enter");
+      await expect(page).toHaveURL("/app/admin?period=7#activation");
+      await expect(panel).toContainText("People who signed up in the last 7 days");
+      await expect(sevenDays).toHaveAttribute("aria-current", "true");
+      await expect(periods.getByRole("link", { name: "Last 30 days" })).not.toHaveAttribute("aria-current");
+      await expect(steps).toHaveText(["First connection", "First alert rule"]);
+      await expectNoAxeViolations(page);
+    } finally {
+      await removeSyntheticUser(newcomer);
+    }
+  });
+
+  ownerTest("keeps the workspace page when the period changes, and the period when the page changes", async ({ page }) => {
+    // Any `after` is kept in the links; one that is not a real cursor shows the first page.
+    await page.goto("/app/admin?period=7&after=page-two");
+    const periods = page.getByRole("navigation", { name: "Activation period" });
+    await expect(periods.getByRole("link", { name: "Last 90 days" })).toHaveAttribute("href", "/app/admin?period=90&after=page-two#activation");
+    await expect(page.getByRole("navigation", { name: "Workspace pages" }).getByRole("link", { name: "Show the newest workspaces" })).toHaveAttribute(
+      "href",
+      "/app/admin?period=7",
+    );
   });
 });
 
