@@ -59,8 +59,13 @@ export async function runSampleDataJob(job: ClaimedJob, deps: SyncDeps): Promise
     const [first] = steps;
     if (first === undefined) throw new Error("The sample data history has no steps.");
     await deps.store.clearSyncCursors(workspaceId, connectionIds);
-    await replayHistory({ ...replayClock(deps, first.at), workspaceId, connectionIds, steps });
-    await deps.store.markAlertsDispatched(workspaceId, deps.now());
+    try {
+      await replayHistory({ ...replayClock(deps, first.at), workspaceId, connectionIds, steps });
+    } finally {
+      // Also after a replay that failed part way: on the last attempt the hold lifts with it, and
+      // the alerts the days it did replay triggered would otherwise go out as one email.
+      await deps.store.markAlertsDispatched(workspaceId, deps.now());
+    }
   }
   await deps.store.finishSampleDataBuild(workspaceId);
   deps.log.info("sample_data.built", { jobId: job.id, workspaceId, connections: connectionIds.length, days: SAMPLE_DATA_HISTORY_DAYS });

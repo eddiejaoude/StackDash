@@ -182,6 +182,32 @@ describe("runSampleDataJob", () => {
     });
   });
 
+  it("leaves no replayed alert to email when the replay fails part way (boundary: a failed last attempt lifts the hold)", async () => {
+    const { store, deps } = await harness();
+    let syncs = 0;
+    const failing: SyncDeps = {
+      ...deps,
+      // Every sync records an alert, as a threshold the replayed spend crosses would.
+      evaluateAlerts: async (workspaceId) => {
+        store.undispatchedAlertWorkspaces.push(workspaceId);
+      },
+      // The providers answer the first day's syncs, then stop.
+      getAdapter: (id) => {
+        syncs += 1;
+        if (syncs > store.connections.length) throw new Error("provider down");
+        return deps.getAdapter(id);
+      },
+    };
+    const queued = await claimedBuild(store);
+    const job = { ...queued, attempts: queued.max_attempts };
+
+    await expect(runSampleDataJob(job, failing)).rejects.toThrow();
+    expect(syncs).toBeGreaterThan(store.connections.length);
+    expect(store.undispatchedAlertWorkspaces).toEqual([]);
+    // Not built: the request stays for the next attempt.
+    expect(await store.loadSampleDataRequest(WORKSPACE_ID)).toEqual(REQUESTED_AT);
+  });
+
   it("builds nothing for connections deleted before it ran, and never syncs a real connection (boundary: no simulated connection)", async () => {
     const { store, deps } = await harness();
     for (const connection of store.connections) connection.status = "revoked";
