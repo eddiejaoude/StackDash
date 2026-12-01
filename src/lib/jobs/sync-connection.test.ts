@@ -1097,6 +1097,23 @@ describe("sync job: past days on the first sync (#706)", () => {
       ],
       null,
     ],
+    [
+      "a live finished billing period",
+      (live) => [
+        { ...live, metricKey: "fake.spend.invoice", timeframe: { type: "period", start: new Date("2026-09-01T00:00:00.000Z"), end: new Date("2026-10-01T00:00:00.000Z") } },
+        { ...pastSpend(live, "2026-10-13"), metricKey: "fake.spend.invoice" },
+      ],
+      null,
+    ],
+    ["the same day stated twice", (live) => [pastSpend(live, "2026-10-13"), pastSpend(live, "2026-10-13")], null],
+    [
+      "a breakdown beside its live total",
+      (live) => [
+        { ...live, metricKey: "fake.spend.month.compute" },
+        { ...pastSpend(live, "2026-10-13"), metricKey: "fake.spend.month.compute" },
+      ],
+      null,
+    ],
     ["a reset time", (live) => [{ ...pastSpend(live, "2026-10-13"), resetsAt: new Date("2026-11-01T00:00:00.000Z") }], null],
     [
       "an allowance",

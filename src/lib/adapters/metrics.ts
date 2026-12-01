@@ -196,15 +196,51 @@ function measureOf(metric: AdapterMetric): string {
 }
 
 /**
+ * The key `metricKey` totals, when it is a total: `<prefix>.total` totals `<prefix>`'s parts, and
+ * any other key totals the keys one segment below it (GitHub's `github.spend` and
+ * `github.spend.actions`). See `breakdownParentOf`.
+ */
+export function breakdownTotalOf(metricKey: string): string {
+  return metricKey.endsWith(".total") ? metricKey.slice(0, -".total".length) : metricKey;
+}
+
+/**
+ * The key whose total supersedes `metricKey` as a breakdown, within one account, kind, and
+ * currency: the key one segment up, reported as itself or as `<it>.total`. Null for a
+ * `<prefix>.total` key, which nothing supersedes. The dashboard drops a breakdown beside its total
+ * by this rule (`dropSupersededBreakdowns`), so nothing is counted twice.
+ */
+export function breakdownParentOf(metricKey: string): string | null {
+  return metricKey.endsWith(".total") ? null : metricKey.slice(0, metricKey.lastIndexOf("."));
+}
+
+function utcDay(at: Date): string {
+  return at.toISOString().slice(0, 10);
+}
+
+/**
  * The rules a past day (`forDate`) must keep, so every reader of the history can tell it from a
- * live reading (docs/adapters.md, "Past days on the first sync"). A daily amount and a point need
- * their key's live reading in the same batch, which is what keeps the current value live: a past
- * day is never the latest row. A daily amount's running total starts on a UTC month's first day,
- * where the trends sum its days from. Nothing a past day says may raise an allowance reset event.
+ * live reading (docs/adapters.md, "Past days on the first sync"):
+ * - It is stored on its own day (`toSnapshotRow`), so no live reading of its account and key is
+ *   stored on that day, and no other past day of the batch states the same account, key, and day:
+ *   either would replace the other without a word.
+ * - A daily amount and a point need their key's live reading in the same batch, read on a later
+ *   UTC day, which is what keeps the current value live: a past day is never the latest row.
+ * - A daily amount's live reading is a running total: a period from a UTC month's first day,
+ *   still open when it was read, as the readers define one, so the trends can sum its days from
+ *   the month's first day.
+ * - A daily amount is never a breakdown of a total the batch reports live, so the headline never
+ *   adds a breakdown's past days beside its total's month to date.
+ * - Nothing a past day says may raise an allowance reset event.
  */
 function pastDayIssues(entries: readonly Readonly<{ index: number; metric: AdapterMetric }>[], backfillFrom: string | undefined): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
   const live = entries.flatMap(({ metric }) => (metric.forDate === undefined ? [metric] : []));
+  const storedOn = (metric: AdapterMetric, date: string) => `${metric.externalAccountId} ${metric.metricKey} ${date}`;
+  const liveDays = new Set(live.map((metric) => storedOn(metric, utcDay(metric.retrievedAt))));
+  const totalOf = (metric: AdapterMetric, key: string) => `${metric.externalAccountId} ${metric.kind} ${"currency" in metric ? metric.currency : ""} ${key}`;
+  const liveTotals = new Set(live.map((metric) => totalOf(metric, breakdownTotalOf(metric.metricKey))));
+  const pastDays = new Set<string>();
   for (const { index, metric } of entries) {
     const { forDate } = metric;
     if (forDate === undefined) continue;
@@ -212,9 +248,15 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
       issues.push({ index, path: "forDate", message: "a past day is stated only on an account's first sync" });
       continue;
     }
-    if (forDate < backfillFrom || forDate >= metric.retrievedAt.toISOString().slice(0, 10)) {
+    if (forDate < backfillFrom || forDate >= utcDay(metric.retrievedAt)) {
       issues.push({ index, path: "forDate", message: `must fall from ${backfillFrom} to the UTC day before retrievedAt` });
     }
+    const stored = storedOn(metric, forDate);
+    if (liveDays.has(stored)) {
+      issues.push({ index, path: "forDate", message: "is the UTC day a live reading of the same account and key is stored on" });
+    }
+    if (pastDays.has(stored)) issues.push({ index, path: "forDate", message: "is stated twice for the same account and key in this batch" });
+    pastDays.add(stored);
     if (metric.resetsAt !== undefined) issues.push({ index, path: "resetsAt", message: "a past day never sets resetsAt" });
     if (metric.kind === "included_allowance" || metric.kind === "remaining_allowance") {
       issues.push({ index, path: "kind", message: "an allowance is never stated for a past day" });
@@ -229,14 +271,37 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
       continue;
     }
     if (shape === "finished_day") continue;
-    const counterpart = live.find((other) => other.metricKey === metric.metricKey && measureOf(other) === measureOf(metric));
+    const counterpart = live.find(
+      (other) => other.externalAccountId === metric.externalAccountId && other.metricKey === metric.metricKey && measureOf(other) === measureOf(metric),
+    );
     if (counterpart === undefined) {
-      issues.push({ index, path: "metricKey", message: "has no live reading of the same kind and currency or unit in this batch" });
+      issues.push({ index, path: "metricKey", message: "has no live reading of the same account, kind, and currency or unit in this batch" });
       continue;
     }
+    if (forDate >= utcDay(counterpart.retrievedAt)) {
+      issues.push({ index, path: "forDate", message: "must be before the UTC day its live reading was read" });
+    }
+    if (shape === "point") continue;
     const total = counterpart.timeframe;
-    if (shape === "daily_amount" && !(total.type === "period" && total.start.getTime() % DAY_MS === 0 && total.start.getUTCDate() === 1)) {
-      issues.push({ index, path: "timeframe", message: "a daily amount's live running total must start on the first day of a UTC month" });
+    const read = counterpart.retrievedAt.getTime();
+    if (
+      !(
+        total.type === "period" &&
+        total.start.getTime() % DAY_MS === 0 &&
+        total.start.getUTCDate() === 1 &&
+        total.start.getTime() <= read &&
+        total.end.getTime() >= read
+      )
+    ) {
+      issues.push({
+        index,
+        path: "timeframe",
+        message: "a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+      });
+    }
+    const parent = breakdownParentOf(metric.metricKey);
+    if (parent !== null && liveTotals.has(totalOf(metric, parent))) {
+      issues.push({ index, path: "metricKey", message: `a daily amount is never stated for a breakdown of ${parent}, which this batch reports live` });
     }
   }
   return issues;

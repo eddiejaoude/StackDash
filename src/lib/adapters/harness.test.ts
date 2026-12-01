@@ -824,12 +824,40 @@ describe("checkSyncResult: past days on the first sync (#706)", () => {
       backfill,
       "metrics[1].timeframe: a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
     ],
-    ["no live reading", [pastDay], backfill, "metrics[0].metricKey: has no live reading of the same kind and currency or unit in this batch"],
+    ["no live reading", [pastDay], backfill, "metrics[0].metricKey: has no live reading of the same account, kind, and currency or unit in this batch"],
+    [
+      "a past day for the day its live reading was read, across midnight",
+      [{ ...monthToDate, retrievedAt: new Date("2026-11-15T23:59:00.000Z") }, { ...pastDay, retrievedAt: new Date("2026-11-16T00:00:30.000Z") }],
+      backfill,
+      "metrics[1].forDate: must be before the UTC day its live reading was read",
+    ],
+    [
+      "the same key and day stated twice",
+      [monthToDate, pastDay, { ...pastDay, amountMinor: 400 }],
+      backfill,
+      "metrics[2].forDate: is stated twice for the same account and key in this batch",
+    ],
     [
       "a live running total that starts mid-month",
       [{ ...monthToDate, timeframe: { type: "period", start: new Date("2026-11-02T00:00:00.000Z"), end: NOW } }, pastDay],
       backfill,
-      "metrics[1].timeframe: a daily amount's live running total must start on the first day of a UTC month",
+      "metrics[1].timeframe: a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+    ],
+    [
+      "a live reading of a finished billing period",
+      [{ ...monthToDate, timeframe: { type: "period", start: new Date("2026-10-01T00:00:00.000Z"), end: new Date("2026-11-01T00:00:00.000Z") } }, pastDay],
+      backfill,
+      "metrics[1].timeframe: a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+    ],
+    [
+      "a breakdown beside its live total",
+      [
+        monthToDate,
+        { ...monthToDate, metricKey: `${metricKeys.spendMonthToDate}.compute` },
+        { ...pastDay, metricKey: `${metricKeys.spendMonthToDate}.compute` },
+      ],
+      backfill,
+      `metrics[2].metricKey: a daily amount is never stated for a breakdown of ${metricKeys.spendMonthToDate}, which this batch reports live`,
     ],
     ["a reset time", [monthToDate, { ...pastDay, resetsAt: NOW }], backfill, "metrics[1].resetsAt: a past day never sets resetsAt"],
     [

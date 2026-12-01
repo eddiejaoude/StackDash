@@ -17,6 +17,7 @@
  * - A value that is missing is `null` and shown as "Unavailable", never as 0.
  * - A value is stale when it was retrieved more than two poll intervals ago.
  */
+import { breakdownParentOf, breakdownTotalOf } from "@/lib/adapters/metrics";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import type { AdapterCapabilities } from "@/lib/adapters/types";
 import { formatDateTime, formatList, formatRelative } from "@/lib/format";
@@ -282,7 +283,9 @@ export function isDailyAmount(
 const LEGACY_POSTHOG_PRODUCT_SPEND = /^posthog\.[a-z0-9_]+\.spend$/;
 
 /**
- * Breakdowns are dropped so nothing is counted twice. Within one account, kind, and currency:
+ * Breakdowns are dropped so nothing is counted twice. Within one account, kind, and currency, a
+ * total supersedes its breakdowns (`breakdownParentOf`, the rule validation applies to a first
+ * sync's past days too):
  * - a total (`<prefix>.total`) supersedes its parts (`<prefix>.<part>`), as Vercel reports them;
  * - a metric supersedes the keys one segment below it, as GitHub reports per product
  *   (`github.spend.actions`) and per SKU (`github.spend.actions.actions_linux`), and PostHog per
@@ -291,14 +294,11 @@ const LEGACY_POSTHOG_PRODUCT_SPEND = /^posthog\.[a-z0-9_]+\.spend$/;
 export function dropSupersededBreakdowns<T extends SnapshotInput>(rows: readonly T[]): T[] {
   const groupOf = (row: T, key: string) => `${row.external_account_id} ${row.kind} ${row.currency ?? ""} ${key}`;
   const parents = new Set<string>();
-  for (const row of rows) {
-    parents.add(groupOf(row, row.metric_key.endsWith(".total") ? row.metric_key.slice(0, -".total".length) : row.metric_key));
-  }
+  for (const row of rows) parents.add(groupOf(row, breakdownTotalOf(row.metric_key)));
   return rows.filter((row) => {
     const key = row.metric_key;
-    if (key.endsWith(".total")) return true;
-    const parent = LEGACY_POSTHOG_PRODUCT_SPEND.test(key) ? "posthog.spend.current" : key.slice(0, key.lastIndexOf("."));
-    return !parents.has(groupOf(row, parent));
+    const parent = LEGACY_POSTHOG_PRODUCT_SPEND.test(key) ? "posthog.spend.current" : breakdownParentOf(key);
+    return parent === null || !parents.has(groupOf(row, parent));
   });
 }
 

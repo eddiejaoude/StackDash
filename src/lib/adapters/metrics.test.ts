@@ -140,8 +140,8 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
   // The live month to date spend, and what it gained on 2026-10-30.
   const dailyAmount: AdapterMetric = { ...verifiedSpend, forDate: "2026-10-30", timeframe: dayOf("2026-10-30"), amountMinor: 70 };
   const provenance = { source: "provider_api" } as const;
-  // PostHog's daily signups for 2026-10-29, stated as the live reading of 2026-10-30 would have been.
-  const finishedDay: AdapterMetric = {
+  // PostHog's daily signups for 2026-10-29, as read live on 2026-10-30, and stated as that past day.
+  const liveSignups: AdapterMetric = {
     kind: "usage",
     metricKey: "resend.signups.daily",
     label: "Signups",
@@ -151,8 +151,8 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
     externalAccountId: "team_1",
     retrievedAt,
     provenance,
-    forDate: "2026-10-30",
   };
+  const finishedDay: AdapterMetric = { ...liveSignups, forDate: "2026-10-30" };
   // A star count read at an instant, live today and on 2026-10-30.
   const liveStars: AdapterMetric = {
     kind: "usage",
@@ -178,6 +178,25 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
     {
       name: "a point at the first instant of its day (boundary)",
       metrics: [liveStars, { ...pastStars, timeframe: { type: "point", at: day("2026-10-30") } }],
+    },
+    {
+      name: "a daily amount whose running total ends the instant it was read (boundary: still open)",
+      metrics: [{ ...verifiedSpend, timeframe: { type: "period", start: day("2026-10-01"), end: retrievedAt } }, dailyAmount],
+    },
+    {
+      name: "a daily amount of a breakdown whose total the batch does not report",
+      metrics: [
+        { ...verifiedSpend, metricKey: "resend.spend.monthly.emails" },
+        { ...dailyAmount, metricKey: "resend.spend.monthly.emails" },
+      ],
+    },
+    {
+      name: "a daily amount of a breakdown whose total is another account's",
+      metrics: [
+        { ...verifiedSpend, externalAccountId: "team_2" },
+        { ...verifiedSpend, metricKey: "resend.spend.monthly.emails" },
+        { ...dailyAmount, metricKey: "resend.spend.monthly.emails" },
+      ],
     },
   ])("accepts $name", ({ metrics }) => {
     expect(validateAdapterMetrics("resend", metrics, backfill)).toEqual({ ok: true, items: metrics });
@@ -224,28 +243,121 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
       metrics: [dailyAmount],
       options: backfill,
       path: "metricKey",
-      message: "has no live reading of the same kind and currency or unit in this batch",
+      message: "has no live reading of the same account, kind, and currency or unit in this batch",
+    },
+    {
+      name: "a daily amount whose live reading is another account's",
+      metrics: [{ ...verifiedSpend, externalAccountId: "team_2" }, dailyAmount],
+      options: backfill,
+      path: "metricKey",
+      message: "has no live reading of the same account, kind, and currency or unit in this batch",
     },
     {
       name: "a daily amount whose live reading is in another currency",
       metrics: [{ ...verifiedSpend, currency: "EUR" }, dailyAmount],
       options: backfill,
       path: "metricKey",
-      message: "has no live reading of the same kind and currency or unit in this batch",
+      message: "has no live reading of the same account, kind, and currency or unit in this batch",
     },
     {
       name: "a point whose live reading is another kind",
       metrics: [{ ...liveStars, kind: "remaining_allowance" }, pastStars],
       options: backfill,
       path: "metricKey",
-      message: "has no live reading of the same kind and currency or unit in this batch",
+      message: "has no live reading of the same account, kind, and currency or unit in this batch",
+    },
+    {
+      name: "a daily amount for the day its live total was read, across midnight (boundary: read at 23:59, stated at 00:00)",
+      metrics: [
+        { ...verifiedSpend, retrievedAt: new Date("2026-10-30T23:59:00Z") },
+        { ...dailyAmount, retrievedAt: new Date("2026-10-31T00:00:30Z") },
+      ],
+      options: backfill,
+      path: "forDate",
+      message: "must be before the UTC day its live reading was read",
+    },
+    {
+      name: "a point for the day its live reading was read, across midnight",
+      metrics: [
+        { ...liveStars, retrievedAt: new Date("2026-10-30T23:59:00Z"), timeframe: { type: "point", at: new Date("2026-10-30T23:59:00Z") } },
+        { ...pastStars, retrievedAt: new Date("2026-10-31T00:00:30Z") },
+      ],
+      options: backfill,
+      path: "forDate",
+      message: "must be before the UTC day its live reading was read",
+    },
+    {
+      name: "a finished day stored on the day its live reading is, across midnight",
+      metrics: [
+        { ...liveSignups, retrievedAt: new Date("2026-10-30T23:59:00Z") },
+        { ...finishedDay, retrievedAt: new Date("2026-10-31T00:00:30Z") },
+      ],
+      options: backfill,
+      path: "forDate",
+      message: "is the UTC day a live reading of the same account and key is stored on",
+    },
+    {
+      name: "the same key and day stated twice",
+      metrics: [verifiedSpend, dailyAmount, { ...dailyAmount, amountMinor: 80 }],
+      options: backfill,
+      path: "forDate",
+      message: "is stated twice for the same account and key in this batch",
+    },
+    {
+      name: "a finished day and a daily amount for the same key and day",
+      metrics: [verifiedSpend, dailyAmount, { ...dailyAmount, timeframe: dayOf("2026-10-29") }],
+      options: backfill,
+      path: "forDate",
+      message: "is stated twice for the same account and key in this batch",
     },
     {
       name: "a daily amount whose live running total starts mid-month",
       metrics: [{ ...verifiedSpend, timeframe: { type: "period", start: day("2026-10-15"), end: day("2026-11-15") } }, dailyAmount],
       options: backfill,
       path: "timeframe",
-      message: "a daily amount's live running total must start on the first day of a UTC month",
+      message: "a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+    },
+    {
+      name: "a daily amount whose live reading is a finished day that starts on the 1st (boundary: read on the 2nd)",
+      metrics: [
+        { ...verifiedSpend, timeframe: dayOf("2026-10-01"), retrievedAt: new Date("2026-10-02T12:00:00Z") },
+        { ...dailyAmount, forDate: "2026-10-01", timeframe: dayOf("2026-10-01"), retrievedAt: new Date("2026-10-02T12:00:00Z") },
+      ],
+      options: backfill,
+      path: "timeframe",
+      message: "a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+    },
+    {
+      name: "a daily amount whose live reading is a finished billing period (last month's invoice)",
+      metrics: [{ ...verifiedSpend, timeframe: { type: "period", start: day("2026-09-01"), end: day("2026-10-01") } }, dailyAmount],
+      options: backfill,
+      path: "timeframe",
+      message: "a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+    },
+    {
+      name: "a daily amount whose live running total starts after it was read",
+      metrics: [{ ...verifiedSpend, timeframe: { type: "period", start: day("2026-11-01"), end: day("2026-12-01") } }, dailyAmount],
+      options: backfill,
+      path: "timeframe",
+      message: "a daily amount's live reading must be a running total: a period from the first day of a UTC month, still open when it was read",
+    },
+    {
+      name: "a daily amount of a breakdown beside its live total (one segment up)",
+      metrics: [verifiedSpend, { ...verifiedSpend, metricKey: "resend.spend.monthly.emails" }, { ...dailyAmount, metricKey: "resend.spend.monthly.emails" }],
+      options: backfill,
+      path: "metricKey",
+      message: "a daily amount is never stated for a breakdown of resend.spend.monthly, which this batch reports live",
+    },
+    {
+      name: "a daily amount of a part beside its live <prefix>.total",
+      metrics: [
+        { ...verifiedSpend, metricKey: "resend.spend.total" },
+        { ...verifiedSpend, metricKey: "resend.spend.emails" },
+        { ...dailyAmount, metricKey: "resend.spend.emails" },
+      ],
+      options: backfill,
+      path: "metricKey",
+      message: "a daily amount is never stated for a breakdown of resend.spend, which this batch reports live",
     },
     {
       name: "a past day that sets resetsAt",
