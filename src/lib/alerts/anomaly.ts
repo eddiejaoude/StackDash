@@ -41,8 +41,13 @@
  *   (`dropSupersededBreakdowns`: `<prefix>.total`, and `github.spend.actions.actions_linux` beside
  *   `github.spend.actions`), and a window inside a longer billing window of the same account,
  *   kind, and currency is dropped (`dropSubWindows`: `github.daily_spend.actions` inside the
- *   month's `github.spend.actions`), so one spike is one event. `checkedRows` is that rule, and
- *   alert settings lists only the metrics it keeps, so every mute silences something.
+ *   month's `github.spend.actions`), so one spike is one event. A daily amount holds its day the
+ *   way a month to date holds the days inside it, but the finished day of the same day is stored
+ *   the day after, beside no month: so a row of exactly one UTC day that is not a daily amount is
+ *   dropped where its account, kind, and currency have a daily amount for that day (GitHub's
+ *   `github.daily_spend.actions` beside the first sync's `github.spend.actions` days). `checkedRows`
+ *   is that rule, and alert settings lists only the metrics it keeps, so every mute silences
+ *   something.
  * - The checked day is compared with the 14 days before it. It needs at least 7 of
  *   them, and it fires only when all three hold: the day is at least twice the median, it is above
  *   the median by at least the minimum change for its currency or unit, and its modified z-score
@@ -219,20 +224,31 @@ function isLongerThanADay(row: AnomalyRow): boolean {
  * `countedSnapshots` leaves them out, and declared daily totals (`dailyTotals`), then the
  * dashboard's breakdown and sub-window drops, applied to each snapshot date's rows on their own
  * (across dates, a later month to date reading would cover every earlier one and leave no
- * history), then only spend and usage over a period that starts on a UTC day boundary with an
- * amount.
+ * history), then a one day row whose day a daily amount of the same money holds, then only spend
+ * and usage over a period that starts on a UTC day boundary with an amount.
  */
 export function checkedRows<T extends AnomalyRow>(rows: readonly T[], projectedSpend: readonly string[], dailyTotals: readonly string[]): T[] {
   const byDate = new Map<string, T[]>();
+  // Account, kind, currency, and UTC day of every daily amount (`isDailyAmount`) of money.
+  const dailyAmountDays = new Set<string>();
+  const moneyDay = (row: AnomalyRow, day: string) => `${row.external_account_id} ${row.kind} ${row.currency ?? ""} ${day}`;
   for (const row of rows) {
     if (isDeclaredProjection(row, projectedSpend) || dailyTotals.includes(row.metric_key)) continue;
+    if (row.currency !== null && isDailyAmount(row)) dailyAmountDays.add(moneyDay(row, row.snapshot_date));
     const dayRows = byDate.get(row.snapshot_date);
     if (dayRows === undefined) byDate.set(row.snapshot_date, [row]);
     else dayRows.push(row);
   }
+  const heldByDailyAmount = (row: AnomalyRow) =>
+    row.currency !== null &&
+    row.period_start !== null &&
+    row.period_end !== null &&
+    Date.parse(row.period_end) - Date.parse(row.period_start) === DAY_MS &&
+    !isDailyAmount(row) &&
+    dailyAmountDays.has(moneyDay(row, new Date(row.period_start).toISOString().slice(0, 10)));
   return [...byDate.values()]
     .flatMap((dayRows) => dropSubWindows(dropSupersededBreakdowns(dayRows)))
-    .filter((row) => isDailyCandidate(row) && measureOf(row) !== null);
+    .filter((row) => isDailyCandidate(row) && measureOf(row) !== null && !heldByDailyAmount(row));
 }
 
 type Cell = {
