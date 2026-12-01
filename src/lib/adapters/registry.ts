@@ -89,6 +89,26 @@ export function availableProviders(): ProviderAdapter[] {
 }
 
 /**
+ * The providers the catalog suggests first (#701, step 4 of #411): a common hosted stack for a solo
+ * developer, and all three can backfill history under #411's decision 1. Misjudging the set costs
+ * a change to this constant only.
+ */
+export const START_HERE_PROVIDERS = ["vercel", "github", "stripe"] as const satisfies readonly LiveProviderId[];
+
+/**
+ * `availableProviders` split for the catalog: Start here in START_HERE_PROVIDERS order, then the
+ * others in catalog order with the fake one last. Simulated twins keep their live ids, so the
+ * groups hold while simulation is on.
+ */
+export function catalogGroups(): { startHere: ProviderAdapter[]; others: ProviderAdapter[] } {
+  const startHereIds: readonly ProviderId[] = START_HERE_PROVIDERS;
+  return {
+    startHere: START_HERE_PROVIDERS.map((id) => getAdapter(id)),
+    others: availableProviders().filter((adapter) => !startHereIds.includes(adapter.id)),
+  };
+}
+
+/**
  * What adapters declare for figures across providers: every event type, every usage metric that
  * is a daily signup total or another daily total, every estimated spend metric that is a
  * projection, and the providers that report revenue or spend. The fake provider's are included
