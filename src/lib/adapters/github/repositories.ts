@@ -104,7 +104,7 @@ export const eventTypes: readonly EventType[] = [
   {
     id: eventTypeIds.starsDaily,
     label: "New stars",
-    description: "Net new stars on a repository over one UTC day, from hourly star count snapshots.",
+    description: "New stars on a repository over one UTC day.",
     shownByDefault: true,
     emoji: "⭐",
   },
@@ -276,7 +276,8 @@ function starEvents({ repo, previous, externalAccountId, now }: RepoContext, cou
   yesterdayGain: number | undefined;
 } {
   const today = now.toISOString().slice(0, 10);
-  // First sync: no history, so set the baselines without backfilling events.
+  // First sync: no baseline yet, so this only sets it. Past days, the first sync's star events
+  // included, come from the star history (`pastStars`).
   if (previous === undefined) {
     return { events: [], state: { day: today, dayCount: count, milestone: highestMilestone(count) }, yesterdayGain: undefined };
   }
@@ -442,8 +443,10 @@ async function readStarHistory(ctx: OAuthContext, repo: Repository, installation
  * are stored on:
  * - each repository read: its count at the end of each day from `backfillFrom` to yesterday, a
  *   point at the day's last millisecond. That is its count now less the stars created after the
- *   day, so a star since removed is missing from the days it counted on: a day's count can be
- *   lower than it was, never higher;
+ *   day, so a star since removed is missing from the days it counted on, and a star created between
+ *   the list read and the history read on the same UTC day is taken off every day: a day's count
+ *   can be lower than it was, and higher only by the stars in the count that a lagging history has
+ *   not caught up with (docs/providers/github.md, Unverified);
  * - each repository read: a `github.stars.daily` event for each of the last 7 days with new stars,
  *   with a day close's dedupe key and date, so a day is stored once;
  * - only when every repository was read, since a sum of some would understate the rest: the total
