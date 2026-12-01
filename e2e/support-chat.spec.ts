@@ -98,13 +98,25 @@ async function panelThreadId(panel: Locator): Promise<string> {
 }
 
 /**
- * Waits until Storage can sign a newer URL than `signedUrl`. Storage signs to the second, so every
- * read within the second `signedUrl` was signed in gets the very same URL back (signedAt); a read
- * that starts after this returns brings a different one.
+ * Waits until Storage signs a newer URL than `signedUrl`. Storage signs to the second, so every read
+ * within the second `signedUrl` was signed in gets the very same URL back (signedAt). This asks
+ * Storage itself, signing the same object until the signature carries a later second, so it holds
+ * whatever the test runner's clock says: a read that starts after this returns brings a newer URL.
  */
 async function waitPastSigningSecond(signedUrl: string): Promise<void> {
   const at = signedAt(signedUrl);
-  await expect.poll(() => Math.floor(Date.now() / 1000), { message: "The clock never passed the second the URL was signed in" }).toBeGreaterThan(at);
+  const objectName = decodeURIComponent(new URL(signedUrl).pathname.split(`/object/sign/${ATTACHMENT_BUCKET}/`)[1] ?? "");
+  const bucket = adminClient().storage.from(ATTACHMENT_BUCKET);
+  await expect
+    .poll(
+      async () => {
+        const { data, error } = await bucket.createSignedUrl(objectName, 60);
+        if (error) throw new Error(`Signing ${objectName} failed: ${error.message}`);
+        return signedAt(data.signedUrl);
+      },
+      { message: "Storage never signed the object in a later second than the URL" },
+    )
+    .toBeGreaterThan(at);
 }
 
 ownerTest.describe("support chat between a member and the support inbox", () => {
@@ -329,7 +341,9 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Thanks, I can see the chart. Looking into it now.");
       await operator.getByRole("button", { name: "Send reply" }).click();
       await expect(operatorConversation).toContainText("Looking into it now.");
-      await expect(operatorImageLink).not.toHaveAttribute("href", firstUrl);
+      await expect
+        .poll(async () => signedAt((await operatorImageLink.getAttribute("href")) ?? firstUrl), { message: "The link never moved to a newer signed URL" })
+        .toBeGreaterThan(signedAt(firstUrl));
       await expect(operatorImage).toHaveAttribute("src", firstUrl);
       await expectImageLoaded(operatorImage);
 
