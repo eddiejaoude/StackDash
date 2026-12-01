@@ -313,7 +313,7 @@ describe("exploreWithSampleData and a workspace that gains a connection meanwhil
     vi.stubEnv("STACKDASH_ENCRYPTION_KEYS_PREVIOUS", "");
   });
 
-  it("connects every simulated provider once into an empty workspace, queues its history, and opens the timeline", async () => {
+  it("connects every simulated provider once into an empty workspace, queues its history, and opens the timeline with a fresh header", async () => {
     const before = Date.now();
     const { connections, builds } = sampleDataDatabase();
     stubConnectionCount(1, () => connections.length);
@@ -325,6 +325,8 @@ describe("exploreWithSampleData and a workspace that gains a connection meanwhil
     expect(builds[0]?.p_workspace_id).toBe(WORKSPACE.id);
     expect(Date.parse(builds[0]?.p_requested_at ?? "")).toBeGreaterThanOrEqual(before);
     expect(Date.parse(builds[0]?.p_requested_at ?? "")).toBeLessThanOrEqual(Date.now());
+    // The workspace layout renders again with the timeline, so its header counts the new connections (#692).
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
   });
 
   it("connects one set and queues one history between two submits that both found the workspace empty, and gives the other the reason (boundary: concurrent submits)", async () => {
@@ -337,6 +339,8 @@ describe("exploreWithSampleData and a workspace that gains a connection meanwhil
     // The refused submit queued no sync and no history: it stopped before asking for either.
     expect(mocks.enqueueSync).toHaveBeenCalledTimes(ONE_SET.length);
     expect(builds).toHaveLength(1);
+    // Only the submit that connected the set refreshes the header (#692).
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
   });
 
   it("refuses with the reason and writes nothing when a connection landed after the count (boundary: one connection)", async () => {
@@ -346,5 +350,6 @@ describe("exploreWithSampleData and a workspace that gains a connection meanwhil
     expect(connections).toHaveLength(1);
     expect(mocks.enqueueSync).not.toHaveBeenCalled();
     expect(builds).toHaveLength(0);
+    expect(mocks.refresh).not.toHaveBeenCalled();
   });
 });
