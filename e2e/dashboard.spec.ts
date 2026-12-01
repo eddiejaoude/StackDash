@@ -15,6 +15,8 @@ import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
 
 const HOUR_MS = 3_600_000;
 
+const MIXED_CURRENCY_NOTE = "Each currency is shown on its own. StackDash never converts or adds amounts across currencies.";
+
 type SnapshotInsert = Database["public"]["Tables"]["usage_snapshots"]["Insert"];
 
 /**
@@ -171,6 +173,8 @@ ownerTest.describe("dashboard as the owner", () => {
 
       const totals = page.getByRole("region", { name: "Spending this billing period" });
       await expect(totals.getByRole("region")).toHaveCount(2);
+      // Two currencies, so the totals say they are never converted or added together (#675).
+      await expect(totals.getByText(MIXED_CURRENCY_NOTE, { exact: true })).toBeVisible();
       // Nothing was unusual (one day of rows is no history), so there is no summary at all (#270).
       await expect(page.getByRole("region", { name: "What changed" })).toHaveCount(0);
 
@@ -541,7 +545,8 @@ ownerTest.describe("dashboard GitHub spend", () => {
       const usd = page.getByRole("region", { name: "Spending this billing period" }).getByRole("region", { name: "Spend in USD" });
       await expect(usd).toContainText("$51.75");
       await expect(usd).not.toContainText("$116.02");
-      // No allowances, so no list of them (#675).
+      // One currency, so no note about keeping currencies apart; no allowances, so no list of them (#675).
+      await expect(page.getByRole("region", { name: "Spending this billing period" }).getByText(MIXED_CURRENCY_NOTE)).toHaveCount(0);
       await expect(page.getByRole("region", { name: "Allowances closest to their limit" })).toHaveCount(0);
 
       const now = new Date();

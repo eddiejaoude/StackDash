@@ -42,6 +42,9 @@ function Section({ title, description, children }: { title: string; description?
   );
 }
 
+/** Beside the spend totals when they hold more than one currency (#675). */
+const MIXED_CURRENCY_NOTE = "Each currency is shown on its own. StackDash never converts or adds amounts across currencies.";
+
 type MoneyGroup = "spend" | "revenue";
 
 const GROUP_NOUNS: Record<MoneyGroup, string> = { spend: "Spend", revenue: "Revenue" };
@@ -386,7 +389,7 @@ export function DashboardView({
 
       {/* The billing period totals, with revenue sharing the row on wide screens. */}
       <div className={hasRevenue ? "grid gap-x-6 xl:grid-cols-[2fr_1fr]" : undefined}>
-        <Section title="Spending this billing period">
+        <Section title="Spending this billing period" {...(view.totals.length > 1 ? { description: MIXED_CURRENCY_NOTE } : {})}>
           {view.totals.length === 0 ? (
             <p className="text-sm text-muted">
               No spend has been reported for the current billing period yet. Values appear after the next sync.
