@@ -15,6 +15,8 @@ import { collectHydrationErrors, expectHydrated } from "./fixtures/hydration";
 import { tabTo } from "./fixtures/keyboard";
 import { LIVE_TIMEOUT_MS } from "./fixtures/realtime";
 import {
+  clearOperatorSendCount,
+  clientAddress,
   createSupportMember,
   drawnPng,
   expectImageLoaded,
@@ -95,7 +97,37 @@ async function panelThreadId(panel: Locator): Promise<string> {
   return id;
 }
 
+/**
+ * Waits until Storage signs a newer URL than `signedUrl`. Storage signs to the second, so every read
+ * within the second `signedUrl` was signed in gets the very same URL back (signedAt). This asks
+ * Storage itself, signing the same object until the signature carries a later second, so it holds
+ * whatever the test runner's clock says: a read that starts after this returns brings a newer URL.
+ */
+async function waitPastSigningSecond(signedUrl: string): Promise<void> {
+  const at = signedAt(signedUrl);
+  const objectName = decodeURIComponent(new URL(signedUrl).pathname.split(`/object/sign/${ATTACHMENT_BUCKET}/`)[1] ?? "");
+  const bucket = adminClient().storage.from(ATTACHMENT_BUCKET);
+  await expect
+    .poll(
+      async () => {
+        const { data, error } = await bucket.createSignedUrl(objectName, 60);
+        if (error) throw new Error(`Signing ${objectName} failed: ${error.message}`);
+        return signedAt(data.signedUrl);
+      },
+      { message: "Storage never signed the object in a later second than the URL" },
+    )
+    .toBeGreaterThan(at);
+}
+
 ownerTest.describe("support chat between a member and the support inbox", () => {
+  // The operator is the e2e owner, a user every inbox test shares, so its replies are made
+  // independent of earlier tests and repeats the way a member's sends are: its send count starts
+  // clear, and its page sends from a client address of its own.
+  ownerTest.beforeEach(async ({ page: operator }) => {
+    await clearOperatorSendCount();
+    await operator.setExtraHTTPHeaders({ "x-forwarded-for": clientAddress() });
+  });
+
   ownerTest("a message from the launcher reaches the inbox live with its context, replies reach the member live, and each side's unread is its own", async ({
     page: operator,
     browser,
@@ -301,10 +333,17 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       const firstUrl = await operatorImage.getAttribute("src");
       if (firstUrl === null) throw new Error("The operator's thumbnail has no URL.");
       const operatorImageLink = operatorConversation.getByRole("link", { name: operatorImageName });
+      // A newer URL comes only from a read in a later second than the thumbnail's (#693). Every
+      // read so far can fall in that second, the page's first and the stream's ready alike, and a
+      // reply sent within it reads the very same URL back. So the reply waits for a later second:
+      // its read then changes the link, and the reply showing means that read has landed.
+      await waitPastSigningSecond(firstUrl);
       await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Thanks, I can see the chart. Looking into it now.");
       await operator.getByRole("button", { name: "Send reply" }).click();
       await expect(operatorConversation).toContainText("Looking into it now.");
-      await expect(operatorImageLink).not.toHaveAttribute("href", firstUrl);
+      await expect
+        .poll(async () => signedAt((await operatorImageLink.getAttribute("href")) ?? firstUrl), { message: "The link never moved to a newer signed URL" })
+        .toBeGreaterThan(signedAt(firstUrl));
       await expect(operatorImage).toHaveAttribute("src", firstUrl);
       await expectImageLoaded(operatorImage);
 
@@ -318,10 +357,9 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       });
       await operator.reload();
       await expect.poll(() => refused.url).not.toBeNull();
-      // Storage signs to the second, so a read within the same second signs the very same URL. The
-      // next read waits until a newer one can be signed, as it always can ten minutes on.
-      const refusedAt = signedAt(refused.url ?? "");
-      await expect.poll(() => Math.floor(Date.now() / 1000), { message: "The clock never passed the refused URL's" }).toBeGreaterThan(refusedAt);
+      // The next read waits until a newer URL than the refused one can be signed, as it always can
+      // ten minutes on.
+      await waitPastSigningSecond(refused.url ?? "");
       await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Which week did it start?");
       await operator.getByRole("button", { name: "Send reply" }).click();
       await expect(operatorConversation).toContainText("Which week did it start?");
