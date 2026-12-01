@@ -93,7 +93,8 @@ export default function PrivacyPage() {
           <li>
             While {site.name} is invite only, your email address is checked against the list of invited email
             addresses before your account is created. An address that is not on the list gets no account. Your address
-            stays on the list until we remove it, including after you delete your account.
+            stays on the list until we remove it or you delete your account. Coming back after deleting your account
+            needs a new invite.
           </li>
           <li>
             Supabase Auth keeps a record of each session you are signed in on, with the IP address and browser details
@@ -271,9 +272,7 @@ export default function PrivacyPage() {
           <li>Triggered alerts: for as long as the alert rule that raised them exists.</li>
           <li>Your account, workspaces, connections, and settings: until you delete them.</li>
           <li>The record of a signed-in session: until you sign out of it or delete your account.</li>
-          <li>
-            Your email address on the invite list: until we remove it. Deleting your account does not remove it.
-          </li>
+          <li>Your email address on the invite list: until we remove it or you delete your account.</li>
           {launchList && (
             <li>
               Your email address on the launch list: until we remove it. Unsubscribing stops the emails and keeps the
@@ -297,15 +296,15 @@ export default function PrivacyPage() {
       <LegalSection id="delete" title="Deleting your account">
         <p>
           You can delete your account at any time on the <LegalLink href="/account">account page</LegalLink>. Deleting
-          it removes your sign-in, every signed-in session, your profile, the metrics you published, and every
-          workspace only you belong to, with its connections, tokens, and history. Before deleting a connection,{" "}
-          {site.name} asks the service to revoke its access where the service allows that, and then lists any service
-          where you need to remove the access yourself. If you are the only owner of a workspace other people belong
-          to, transfer ownership or delete that workspace first.
+          it removes your sign-in, every signed-in session, your profile, your email address on the invite list, the
+          metrics you published, and every workspace only you belong to, with its connections, tokens, and history.
+          Before deleting a connection, {site.name} asks the service to revoke its access where the service allows
+          that, and then lists any service where you need to remove the access yourself. If you are the only owner
+          of a workspace other people belong to, transfer ownership or delete that workspace first.
         </p>
         <p>
-          Two records in our database that hold your email address stay after you delete your account: your entry on
-          the invite list, and the log of sign-in events. To have them removed from the database, email {contact}.
+          One record in our database that holds your email address stays after you delete your account: the log of
+          sign-in events. To have it removed from the database, email {contact}.
           {email !== null && (
             <>
               {" "}

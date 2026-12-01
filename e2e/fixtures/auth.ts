@@ -273,7 +273,12 @@ export function syntheticUserClient(user: SyntheticUser): SupabaseClient<Databas
   });
 }
 
-/** Deletes a synthetic user if it still exists, and its invite. Never call with the shared users. */
+/**
+ * Deletes a synthetic user if it still exists, and its invite. Never call with the shared users.
+ * The admin API deletes no invite, so this does. After the app's own account deletion, which deletes
+ * the invite (deleteUserAccount, #359), the invite delete is a no-op; when that deletion left the
+ * invite behind, this still removes it.
+ */
 export async function removeSyntheticUser(user: SyntheticUser): Promise<void> {
   if (Object.values(E2E_USERS).some(({ email }) => email === user.email)) {
     throw new Error("Refusing to delete a shared e2e user.");

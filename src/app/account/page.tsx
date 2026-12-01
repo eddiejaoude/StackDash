@@ -160,10 +160,13 @@ async function DeletionDetails({
     <>
       <div>
         <h3 className="font-semibold">What is deleted</h3>
-        <p className="mt-1 text-muted">This cannot be undone.</p>
+        <p className="mt-1 text-muted">
+          This cannot be undone. While sign-up is invite only, coming back needs a new invite.
+        </p>
         <ul aria-label="What is deleted" className="mt-3 flex flex-col gap-3">
           <li className="rounded-lg border border-line bg-panel-raised px-4 py-3">
-            Your profile, your sign-in, your membership of every workspace, and every metric you published.
+            Your profile, your sign-in, your email address on the invite list, your membership of every workspace, and
+            every metric you published.
           </li>
           {preview.workspaces.map((workspace) => (
             <WorkspaceDeletion key={workspace.workspaceId} workspace={workspace} />

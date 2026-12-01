@@ -153,7 +153,7 @@ npm run invite -- tester@example.com
 npm run invite -- tester@example.com --remove     # same variables; stops new sign-ups only
 ```
 
-Start the line with a space if your shell is set to skip such lines in history, or export the key from your password manager instead of typing it. Invite the email that the tester's GitHub account exposes as its primary verified email, because that is what Supabase passes to the hook. Removing an invite does not delete an account that already signed up.
+Start the line with a space if your shell is set to skip such lines in history, or export the key from your password manager instead of typing it. Invite the email that the tester's GitHub account exposes as its primary verified email, because that is what Supabase passes to the hook. Removing an invite does not delete an account that already signed up. Deleting an account on the account page removes its invite, so a tester who deletes their account needs a new invite to come back.
 
 ## 5. Create the Vercel project
 

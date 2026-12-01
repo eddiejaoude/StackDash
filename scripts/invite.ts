@@ -7,7 +7,8 @@
  * Sign-in is GitHub only. When an invited person first signs in, the before-user-created auth hook
  * finds their GitHub email in `public.access_invites` and lets Supabase create the user; anyone
  * else is refused. Removing an invite stops new sign-ups with that email; it does not delete an
- * account that already exists.
+ * account that already exists. Deleting an account on the account page removes its invite (#359),
+ * so coming back needs a new one.
  *
  * Reads `.env.local` when present; otherwise NEXT_PUBLIC_SUPABASE_URL and
  * SUPABASE_SERVICE_ROLE_KEY must already be in the environment (hosted: run it where the

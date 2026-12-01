@@ -172,6 +172,13 @@ async function userExists(admin: Admin, userId: string): Promise<boolean> {
   return error === null && data.user !== null;
 }
 
+/** Invite rows for `email`: the app deletes the account's own when it deletes the account (#359). */
+async function inviteCount(admin: Admin, email: string): Promise<number | null> {
+  const { count, error } = await admin.from("access_invites").select("email", { count: "exact", head: true }).eq("email", email);
+  if (error) throw new Error(`Counting invites failed (code ${error.code}).`);
+  return count;
+}
+
 test.describe("the account header", () => {
   test("fits a phone without horizontal overflow, and offers the workspace link from sm up", async ({ browser }) => {
     const user = await createSyntheticUser("header");
@@ -413,7 +420,7 @@ test.describe("an account with no workspace", () => {
 });
 
 test.describe("deleting an account", () => {
-  test("lists what goes, needs the email, then deletes the user, every row of their workspace, and their support images", async ({ browser }) => {
+  test("lists what goes, needs the email, then deletes the user, their invite, every row of their workspace, and their support images", async ({ browser }) => {
     const admin = adminClient();
     const member = await createSupportMember("delete");
     const { user } = member;
@@ -433,8 +440,10 @@ test.describe("deleting an account", () => {
       await page.goto("/account");
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Account");
 
-      // The confirmation lists exactly what is deleted.
+      // The confirmation lists exactly what is deleted, the invite included, and says what that means.
       const deleted = page.getByRole("list", { name: "What is deleted" });
+      await expect(deleted).toContainText("your email address on the invite list");
+      await expect(page.getByText("While sign-up is invite only, coming back needs a new invite.")).toBeVisible();
       await expect(deleted).toContainText("The Personal workspace (personal), with:");
       for (const line of [
         "1 Example provider connection and their stored credentials",
@@ -477,6 +486,7 @@ test.describe("deleting an account", () => {
       await expect(page).toHaveURL(/\/sign-in\?next=%2Faccount$/);
 
       expect(await userExists(admin, user.id)).toBe(false);
+      expect(await inviteCount(admin, user.email)).toBe(0);
       expect(await rowsReferencingWorkspace(admin, workspaceId)).toEqual({
         workspaces: 0,
         workspace_members: 0,
@@ -548,8 +558,9 @@ test.describe("deleting an account", () => {
       await expect(page.getByRole("button", { name: "Delete my account" })).toHaveCount(0);
       await expect(page.getByText("Nothing has been deleted.")).toBeVisible();
 
-      // Nothing was deleted: the user, both workspaces, and the personal workspace's data remain.
+      // Nothing was deleted: the user, their invite, both workspaces, and the personal workspace's data remain.
       expect(await userExists(admin, owner.id)).toBe(true);
+      expect(await inviteCount(admin, owner.email)).toBe(1);
       const shared = await rowsReferencingWorkspace(admin, sharedId);
       expect(shared.workspaces).toBe(1);
       expect(shared.workspace_members).toBe(2);
