@@ -7,6 +7,7 @@ import { adminClient, CONNECTION_URL, createTestWorkspace, deleteTestWorkspace, 
 import { fakeEmails } from "./fixtures/fake-resend";
 import { expectHydrated } from "./fixtures/hydration";
 import { tabTo } from "./fixtures/keyboard";
+import { clearUserAttempts, clientAddress } from "./fixtures/rate-limit";
 import { startReceiver, stopReceiver } from "./fixtures/webhook-receiver";
 
 /*
@@ -21,6 +22,7 @@ const UNUSUAL_DAY_ON =
   "Unusual day detection is already on: StackDash flags a day of spend or usage far above the 14 days before it, once there are 7 days to compare.";
 // The three suggested rules are added together, so whichever is listed first names the cover.
 const RESEND_COVERED = /^Covered by an existing alert rule: Alert at (75|90|100)% of every allowance, for Resend\.$/;
+const RESEND_COVERED_PAUSED = /^Covered by an existing alert rule: Alert at (75|90|100)% of every allowance, for Resend \(paused\)\.$/;
 
 function offer(page: Page, provider: string): Locator {
   return page.getByRole("region", { name: `Get alerts for ${provider}` });
@@ -96,6 +98,12 @@ ownerTest.describe("alerts offered at connect", () => {
       await expect(section.getByRole("heading", { name: "Where should alerts go?" })).toBeVisible();
       expect(await rulesOf(workspace)).toHaveLength(3);
 
+      // A paused rule still covers the provider, and the offer says it is paused.
+      const { error: pauseError } = await adminClient().from("alert_rules").update({ paused: true }).eq("workspace_id", workspace.id);
+      if (pauseError) throw new Error(`Pausing the rules failed (code ${pauseError.code}).`);
+      await page.reload();
+      await expect(section.getByText(RESEND_COVERED_PAUSED)).toBeVisible();
+
       // Alert settings lists what was added.
       await page.goto(`/w/${workspace.slug}/alerts/settings`);
       await expect(page.getByRole("list", { name: "Alert rules" }).getByRole("listitem")).toHaveCount(3);
@@ -129,6 +137,10 @@ ownerTest.describe("alerts offered at connect", () => {
         { kind: "spend_amount", scope: "provider", provider: "vercel", threshold_percent: null, threshold_amount_minor: 1000, currency: "USD" },
       ]);
 
+      // The test email counts against the e2e owner, whom every run shares, and the client address:
+      // a fresh count for each, so earlier runs within the limit's window never refuse this one.
+      await clearUserAttempts("alert-email-test", workspace.ownerId);
+      await page.setExtraHTTPHeaders({ "x-forwarded-for": clientAddress() });
       const emailMe = section.getByRole("radio", { name: "Email me" });
       await tabTo(page, emailMe, 1);
       await page.keyboard.press("Space");
@@ -200,6 +212,11 @@ ownerTest.describe("alerts offered at connect", () => {
       await expect(form.getByRole("status")).toContainText("Channel added. Send a test message to check it.");
       // The page now has a channel, and the offer stays until it is left: the secret is shown once.
       await expect(form.getByText(/^whsec_/)).toBeVisible();
+      // Choosing Email me hides the channel form without removing it, so the secret survives the switch.
+      await section.getByRole("radio", { name: "Email me" }).check();
+      await expect(form).toBeHidden();
+      await section.getByRole("radio", { name: "Post to a channel" }).check();
+      await expect(form.getByText(/^whsec_/)).toBeVisible();
 
       const added = section.getByRole("list", { name: "Channels added" }).getByRole("listitem").filter({ hasText: "Ops webhook" });
       await added.getByRole("button", { name: /^Send test message/ }).click();
@@ -235,6 +252,45 @@ ownerTest.describe("alerts offered at connect", () => {
       await expect(section.getByRole("heading", { name: "Where should alerts go?" })).toBeFocused();
       await expect(section.getByText("No alerts added. You can add them any time on Alert settings.")).toBeVisible();
       expect(await rulesOf(workspace)).toEqual([]);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("says where alerts already go, and offers the choice when nothing reaches the member", async ({ page }) => {
+    const workspace = await createTestWorkspace("Alerts at connect found");
+    try {
+      const admin = adminClient();
+      const { error: preferenceError } = await admin
+        .from("notification_preferences")
+        .insert({ workspace_id: workspace.id, user_id: workspace.ownerId, email_frequency: "off" });
+      if (preferenceError) throw new Error(`Seeding the email setting failed (code ${preferenceError.code}).`);
+      await connect(page, workspace, "Resend");
+      const section = offer(page, "Resend");
+      await section.getByRole("button", { name: "Skip alerts for now" }).click();
+      await expect(section.getByText("Your alert emails are off, and this workspace has no channel.")).toBeVisible();
+      await expect(section.getByRole("radio", { name: "Email me" })).toBeVisible();
+      await expect(section.getByRole("radio", { name: "Post to a channel" })).toBeVisible();
+
+      // A channel that receives only the rules chosen for it, and needs attention: said as found.
+      const { error: channelError } = await admin.from("notification_destinations").insert({
+        workspace_id: workspace.id,
+        kind: "webhook",
+        name: "Ops webhook",
+        url_host: "hooks.example.com",
+        all_rules: false,
+        status: "needs_attention",
+      });
+      if (channelError) throw new Error(`Seeding the channel failed (code ${channelError.code}).`);
+      await page.reload();
+      await section.getByRole("button", { name: "Skip alerts for now" }).click();
+      await expect(section.getByText("Your alert emails are off.", { exact: true })).toBeVisible();
+      await expect(
+        section.getByText("This workspace has a channel that receives only the rules chosen for it. Check that it receives the rules you need."),
+      ).toBeVisible();
+      await expect(section.getByText("It needs attention, and gets nothing until a test message succeeds again.")).toBeVisible();
+      await expect(section.getByRole("radio")).toHaveCount(0);
+      await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
     }

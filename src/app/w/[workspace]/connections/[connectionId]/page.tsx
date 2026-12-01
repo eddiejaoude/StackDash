@@ -53,7 +53,7 @@ import { listAlertRuleChoices, listAllowanceMetrics, listScopeTargets } from "@/
 import { getAnomalyControls } from "@/lib/data/anomalies";
 import { listBudgetOptions, listSnapshotCurrencies } from "@/lib/data/budgets";
 import { getConnection, listExternalAccounts, listProjectOptions, type ConnectionSummary } from "@/lib/data/connections";
-import { hasDestination } from "@/lib/data/notification-destinations";
+import { countDestinations } from "@/lib/data/notification-destinations";
 import { getSavedEmailFrequency } from "@/lib/data/notification-preferences";
 import {
   countWorkspaceWebhookEndpoints,
@@ -242,7 +242,7 @@ async function ConnectionContent({
         )
       ) : null}
 
-      {alertsOffer === null ? null : <AlertsOffer {...alertsOffer} />}
+      {alertsOffer === null ? null : <AlertsOffer key={connection.id} {...alertsOffer} />}
 
       {webhookResult === null ? null : (
         <FeedbackBanner tone={webhookResult.tone} title={webhookResult.title}>
@@ -486,9 +486,10 @@ const SPEND_NOUN: Partial<Record<ProviderId, "fees">> = { stripe: "fees" };
 
 /**
  * The alerts offered on an active connection to an owner or admin (#702): the rule its adapter
- * declares, whether a rule already covers it, unusual day detection, and where alerts go. Read in
- * one round, beside the page's other reads. Always returned, with `done` when nothing is left, so
- * an offer already on screen stays there when an action in it finishes the offer.
+ * declares, whether a rule already covers it, unusual day detection, and where alerts go. What
+ * decides whether anything is left to offer is read first, beside the page's other reads; once
+ * nothing is, only `{ done: true }` is returned and the rest is never read, so an offer already on
+ * screen stays there (it keeps the last props that were not done) when an action in it finishes it.
  */
 async function alertsOfferView(
   workspaceId: string,
@@ -500,31 +501,35 @@ async function alertsOfferView(
   const { provider } = connection;
   const capabilities = declaredCapabilities(provider);
   const spendCurrency = declaredSpendCurrency(provider);
-  const [rules, anomaly, channel, savedFrequency, snapshotCurrencies, targets, metrics, budgets] = await Promise.all([
+  const [rules, budgets, channels, savedFrequency] = await Promise.all([
     listAlertRuleChoices(workspaceId),
-    getAnomalyControls(workspaceId),
-    hasDestination(workspaceId),
+    listBudgetOptions(workspaceId),
+    countDestinations(workspaceId),
     getSavedEmailFrequency(workspaceId, user.id),
+  ]);
+  const offer = connectAlertOffer({ provider, connectionId: connection.id, capabilities, spendCurrency, rules, budgets });
+  // The step rule the setup checklist uses too: a channel, or an alert email setting chosen.
+  if ((offer.rule === "none" || offer.coveredBy !== null) && (channels.total > 0 || savedFrequency !== null)) return { done: true };
+
+  const [anomaly, snapshotCurrencies, targets, metrics] = await Promise.all([
+    getAnomalyControls(workspaceId),
     capabilities.spending && spendCurrency === null ? listSnapshotCurrencies(workspaceId) : Promise.resolve([]),
     // Names for the rules a channel can pick, and for the rule that covers the offer.
     listScopeTargets(workspaceId),
     listAllowanceMetrics(workspaceId),
-    listBudgetOptions(workspaceId),
   ]);
-  const offer = connectAlertOffer({ provider, connectionId: connection.id, capabilities, spendCurrency, rules, budgets });
   const lookups: RuleLookups = {
     projectNames: new Map(targets.projects.map((project) => [project.id, project.name])),
     connectionLabels: new Map(targets.connections.map((target) => [target.id, `${target.display_name} (${PROVIDER_NAMES[target.provider]})`])),
     metricLabels: new Map(metrics.map((metric) => [metric.metricKey, metric.label])),
     budgetNames: new Map(budgets.map((budget) => [budget.id, budget.name])),
   };
-  const destinationChosen = channel || savedFrequency !== null;
   const email = emailStatus();
   return {
+    done: false,
     workspaceSlug,
     connectionId: connection.id,
     providerName,
-    done: (offer.rule === "none" || offer.coveredBy !== null) && destinationChosen,
     rule:
       offer.rule === "spend"
         ? {
@@ -535,10 +540,16 @@ async function alertsOfferView(
             defaultCurrency: snapshotCurrencies[0] ?? FALLBACK_CURRENCY,
           }
         : { kind: offer.rule },
-    coveredBy: offer.coveredBy === null ? null : ruleChoiceLabel(offer.coveredBy, lookups),
+    // A paused rule never fires (`evaluateAlerts`), so the member is told why nothing will arrive.
+    coveredBy:
+      offer.coveredBy === null ? null : `${ruleChoiceLabel(offer.coveredBy, lookups)}${offer.coveredBy.paused ? " (paused)" : ""}`,
     unusualDayLine: anomaly.enabled ? UNUSUAL_DAY_ON : null,
     unusualSettingsHref: alertSettingsPath(workspaceSlug, ALERT_SETTINGS_IDS.unusual),
-    destinationChosen,
+    // Nothing reaches the member with no channel and alert emails never chosen or off: offer the choice.
+    destination:
+      channels.total === 0 && (savedFrequency === null || savedFrequency === "off")
+        ? { kind: "choose", emailsOff: savedFrequency === "off" }
+        : { kind: "found", emailFrequency: savedFrequency, channels },
     email:
       email.kind !== "ready"
         ? email

@@ -17,6 +17,8 @@ import { GuardedButton } from "@/components/guarded-button";
 import { buttonClass } from "@/components/ui/button";
 import { LiveRegion, OutcomeAnnouncement, outcomeOf, ReferenceNote } from "@/components/ui/live-region";
 import { AMOUNT_PRESETS, CUSTOM_CHOICE, SUGGESTED_PERCENTS } from "@/lib/alerts/rule-schema";
+import type { ChannelCounts } from "@/lib/data/notification-destinations";
+import type { EmailFrequency } from "@/lib/notifications/model";
 import { ALERTS_OFFER_ID } from "@/lib/workspaces/paths";
 
 /*
@@ -24,10 +26,11 @@ import { ALERTS_OFFER_ID } from "@/lib/workspaces/paths";
  * adapter declares it can be watched with, ticked, added only when the member confirms it, then
  * "Where should alerts go?" with a test message. Nothing is created without a click (#36).
  *
- * The page renders this until the rule is covered and the workspace has somewhere to send alerts.
- * What it showed when it mounted stays on screen until the page is left, even once an action here
- * finishes the offer and the page refreshes: a channel's signing secret, which is shown once, and a
- * test's result must not disappear the moment they arrive.
+ * The page offers this until the rule is covered and the workspace has somewhere to send alerts,
+ * then sends only `{ done: true }`. What the offer showed stays on screen until the page is left,
+ * even once an action here finishes it and the page refreshes: the last props with something left
+ * to offer are kept, so a channel's signing secret, which is shown once, and a test's result never
+ * disappear the moment they arrive.
  */
 
 export type OfferedRuleView =
@@ -42,40 +45,60 @@ export type EmailChoiceView =
   | Readonly<{ kind: "broken"; referenceId: string }>
   | Readonly<{ kind: "no_address" }>;
 
-export type AlertsOfferProps = Readonly<{
+/**
+ * Where the workspace's alerts go, as the page found it. `choose` when nothing reaches the member:
+ * no channel, and alert emails never chosen or turned off. Otherwise what was found, said as it is.
+ */
+export type DestinationView =
+  | Readonly<{ kind: "choose"; emailsOff: boolean }>
+  | Readonly<{ kind: "found"; emailFrequency: EmailFrequency | null; channels: ChannelCounts }>;
+
+export type OpenOfferProps = Readonly<{
+  done: false;
   workspaceSlug: string;
   connectionId: string;
   providerName: string;
-  /** Nothing left to do when the page rendered: the offer is not shown. */
-  done: boolean;
   rule: OfferedRuleView;
   /** The existing rule that already covers the offered one, in words, or null. */
   coveredBy: string | null;
   /** The unusual day detection line while it is on; null when it is off for the workspace. */
   unusualDayLine: string | null;
   unusualSettingsHref: string;
-  /** The workspace has a channel, or the member chose an alert email setting. */
-  destinationChosen: boolean;
+  destination: DestinationView;
   email: EmailChoiceView;
   ruleOptions: Option[];
   settingsHref: string;
 }>;
 
+/** `done`: the rule is covered and alerts have somewhere to go, so nothing is left to offer. */
+export type AlertsOfferProps = Readonly<{ done: true }> | OpenOfferProps;
+
 type Step = "rules" | "destination";
 
 const PERCENT_LIST = new Intl.ListFormat("en-US", { type: "conjunction" }).format(SUGGESTED_PERCENTS.map((percent) => `${percent}%`));
 
+const EMAIL_FOUND: Readonly<Record<EmailFrequency, string>> = {
+  immediate: "Your alert emails arrive as each alert happens.",
+  daily: "Your alert emails arrive in a daily digest.",
+  weekly: "Your alert emails arrive in a weekly digest.",
+  off: "Your alert emails are off.",
+};
+
 export function AlertsOffer(props: AlertsOfferProps) {
-  // Read once, on mount: see the file comment.
-  const [visible] = useState(!props.done);
-  const [destinationChosen] = useState(props.destinationChosen);
-  const [step, setStep] = useState<Step>(props.rule.kind === "none" || props.coveredBy !== null ? "destination" : "rules");
+  // The last props with something left to offer: see the file comment.
+  const [open, setOpen] = useState(props.done ? null : props);
+  if (!props.done && props !== open) setOpen(props);
+  return open === null ? null : <Offer offer={open} />;
+}
+
+function Offer({ offer }: { offer: OpenOfferProps }) {
+  // Read once, on mount, so a channel added here keeps its form, secret, and test on screen.
+  const [destination] = useState(offer.destination);
+  const [step, setStep] = useState<Step>(offer.rule.kind === "none" || offer.coveredBy !== null ? "destination" : "rules");
   const [added, setAdded] = useState(0);
   // Set when the rules part hands over, so the destination heading takes focus as it mounts.
   const focusDestination = useRef(false);
   const destinationHeadingId = useId();
-
-  if (!visible) return null;
 
   function moveOn(count: number) {
     setAdded(count);
@@ -86,31 +109,31 @@ export function AlertsOffer(props: AlertsOfferProps) {
   return (
     <section aria-labelledby={ALERTS_OFFER_ID} className="mt-6 rounded-xl border border-accent/40 bg-panel">
       <div className="border-b border-line px-6 py-4">
-        <FragmentHeading id={ALERTS_OFFER_ID}>Get alerts for {props.providerName}</FragmentHeading>
+        <FragmentHeading id={ALERTS_OFFER_ID}>Get alerts for {offer.providerName}</FragmentHeading>
         <p className="mt-1 max-w-3xl text-sm text-muted">
-          {props.rule.kind === "none"
-            ? `${props.providerName} reports no allowances or spend, so there is no rule to suggest.`
+          {offer.rule.kind === "none"
+            ? `${offer.providerName} reports no allowances or spend, so there is no rule to suggest.`
             : "A suggested alert for this provider. Nothing is turned on until you add it."}
         </p>
       </div>
 
       <div className="px-6 py-5 text-sm">
-        {props.rule.kind === "none" ? null : props.coveredBy !== null ? (
+        {offer.rule.kind === "none" ? null : offer.coveredBy !== null ? (
           <p>
-            <span className="font-medium">Covered by an existing alert rule:</span> {props.coveredBy}.
+            <span className="font-medium">Covered by an existing alert rule:</span> {offer.coveredBy}.
           </p>
         ) : step === "rules" ? (
-          <RulesForm offer={props} rule={props.rule} onAdded={moveOn} onSkip={() => moveOn(0)} />
+          <RulesForm offer={offer} rule={offer.rule} onAdded={moveOn} onSkip={() => moveOn(0)} />
         ) : (
           <p>
             No alerts added. You can add them any time on{" "}
-            <Link href={props.settingsHref} className="font-medium text-foreground underline underline-offset-4">
+            <Link href={offer.settingsHref} className="font-medium text-foreground underline underline-offset-4">
               Alert settings
             </Link>
             .
           </p>
         )}
-        <UnusualDayLine line={props.unusualDayLine} settingsHref={props.unusualSettingsHref} />
+        <UnusualDayLine line={offer.unusualDayLine} settingsHref={offer.unusualSettingsHref} />
         {/* Always mounted: the form above is replaced once its rules exist, and this says so. */}
         <LiveRegion tone="status">
           {added === 0 ? null : (
@@ -135,19 +158,51 @@ export function AlertsOffer(props: AlertsOfferProps) {
           >
             Where should alerts go?
           </h3>
-          {destinationChosen ? (
-            <p className="mt-2 text-muted">This workspace already sends alerts to a channel or to your email.</p>
+          {destination.kind === "found" ? (
+            <DestinationFound emailFrequency={destination.emailFrequency} channels={destination.channels} />
           ) : (
-            <DestinationChoice offer={props} headingId={destinationHeadingId} />
+            <>
+              {destination.emailsOff ? <p className="mt-2 text-muted">Your alert emails are off, and this workspace has no channel.</p> : null}
+              <DestinationChoice offer={offer} headingId={destinationHeadingId} />
+            </>
           )}
           <p className="mt-4">
-            <Link href={props.settingsHref} className="font-medium text-foreground underline underline-offset-4">
+            <Link href={offer.settingsHref} className="font-medium text-foreground underline underline-offset-4">
               Change alert settings
             </Link>
           </p>
         </div>
       ) : null}
     </section>
+  );
+}
+
+/** What the page found: the member's alert emails, and the workspace's channels, said as they are. */
+function DestinationFound({ emailFrequency, channels }: { emailFrequency: EmailFrequency | null; channels: ChannelCounts }) {
+  const { total, allRules, needsAttention } = channels;
+  const one = total === 1;
+  const receiving =
+    allRules === total
+      ? one
+        ? "This workspace has a channel, and it receives every alert rule."
+        : `This workspace has ${total} channels, and each receives every alert rule.`
+      : allRules === 0
+        ? one
+          ? "This workspace has a channel that receives only the rules chosen for it. Check that it receives the rules you need."
+          : `This workspace has ${total} channels that receive only the rules chosen for them. Check that they receive the rules you need.`
+        : `This workspace has ${total} channels: ${allRules} ${allRules === 1 ? "receives" : "receive"} every alert rule, and the others only the rules chosen for them.`;
+  const attention =
+    needsAttention === 0
+      ? null
+      : one
+        ? "It needs attention, and gets nothing until a test message succeeds again."
+        : `${needsAttention} of them ${needsAttention === 1 ? "needs" : "need"} attention, and ${needsAttention === 1 ? "gets" : "get"} nothing until a test message succeeds again.`;
+  return (
+    <div className="mt-2 space-y-1 text-muted">
+      {emailFrequency === null ? null : <p>{EMAIL_FOUND[emailFrequency]}</p>}
+      {total === 0 ? null : <p>{receiving}</p>}
+      {attention === null ? null : <p className="text-danger">{attention}</p>}
+    </div>
   );
 }
 
@@ -171,7 +226,7 @@ function RulesForm({
   onAdded,
   onSkip,
 }: {
-  offer: AlertsOfferProps;
+  offer: OpenOfferProps;
   rule: Exclude<OfferedRuleView, { kind: "none" }>;
   onAdded: (count: number) => void;
   onSkip: () => void;
@@ -270,7 +325,7 @@ function RulesForm({
   );
 }
 
-function DestinationChoice({ offer, headingId }: { offer: AlertsOfferProps; headingId: string }) {
+function DestinationChoice({ offer, headingId }: { offer: OpenOfferProps; headingId: string }) {
   const { email } = offer;
   const [choice, setChoice] = useState<"email" | "channel" | null>(email.kind === "ready" ? null : "channel");
   const [channels, setChannels] = useState<ReadonlyArray<{ id: string; name: string }>>([]);
@@ -319,29 +374,33 @@ function DestinationChoice({ offer, headingId }: { offer: AlertsOfferProps; head
         <EmailUnavailable email={email} />
       )}
 
-      {choice === "email" && email.kind === "ready" ? <EmailTest workspaceSlug={offer.workspaceSlug} address={email.address} /> : null}
-
-      {choice === "channel" ? (
-        <>
-          <ChannelForm
-            workspaceSlug={offer.workspaceSlug}
-            ruleOptions={offer.ruleOptions}
-            initial={defaultChannelValues()}
-            title="Add a channel"
-            onAdded={(channel) => setChannels((current) => [...current, channel])}
-          />
-          {channels.length === 0 ? null : (
-            <ul aria-label="Channels added" className="space-y-2">
-              {channels.map((channel) => (
-                <li key={channel.id} className="flex flex-wrap items-center gap-3">
-                  <span className="font-medium">{channel.name}</span>
-                  <TestButton workspaceSlug={offer.workspaceSlug} destinationId={channel.id} name={channel.name} />
-                </li>
-              ))}
-            </ul>
-          )}
-        </>
+      {/* Both stay mounted and only the chosen one shows, so switching back and forth never loses a
+          channel's signing secret, shown once, or a test's result. */}
+      {email.kind === "ready" ? (
+        <div hidden={choice !== "email"}>
+          <EmailTest workspaceSlug={offer.workspaceSlug} address={email.address} />
+        </div>
       ) : null}
+
+      <div hidden={choice !== "channel"} className="space-y-4">
+        <ChannelForm
+          workspaceSlug={offer.workspaceSlug}
+          ruleOptions={offer.ruleOptions}
+          initial={defaultChannelValues()}
+          title="Add a channel"
+          onAdded={(channel) => setChannels((current) => [...current, channel])}
+        />
+        {channels.length === 0 ? null : (
+          <ul aria-label="Channels added" className="space-y-2">
+            {channels.map((channel) => (
+              <li key={channel.id} className="flex flex-wrap items-center gap-3">
+                <span className="font-medium">{channel.name}</span>
+                <TestButton workspaceSlug={offer.workspaceSlug} destinationId={channel.id} name={channel.name} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   );
 }

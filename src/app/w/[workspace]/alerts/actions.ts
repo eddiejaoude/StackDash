@@ -493,9 +493,9 @@ const EMAIL_TEST_LIMIT: AttemptLimit = { perUser: 5, perIp: 20, windowSeconds: 3
 
 /**
  * Sends one test alert email to the signed-in owner or admin's own address, never anyone else's,
- * with the footer every alert email has. The first test records their alert emails as
- * "As each alert happens" (`DEFAULT_EMAIL_FREQUENCY`) when they never chose a setting, so choosing
- * email where alerts go is kept; a setting they chose is left alone.
+ * with the footer every alert email has. A test records their alert emails as "As each alert
+ * happens" (`DEFAULT_EMAIL_FREQUENCY`), as **Email me** says, when they never chose a setting or
+ * turned alert emails off, so choosing email where alerts go is kept; a digest they chose is left alone.
  */
 export async function sendAlertEmailTest(_previous: AlertActionResult | null, formData: FormData): Promise<AlertActionResult> {
   const parsed = emailTestSchema.safeParse(pickFormFields(formData, ["workspace"]));
@@ -535,7 +535,8 @@ export async function sendAlertEmailTest(_previous: AlertActionResult | null, fo
         referenceId,
       };
     }
-    if ((await getSavedEmailFrequency(workspace.id, user.id)) === null) {
+    const saved = await getSavedEmailFrequency(workspace.id, user.id);
+    if (saved === null || saved === "off") {
       if (!(await saveEmailFrequency(workspace.id, user.id, DEFAULT_EMAIL_FREQUENCY))) {
         throw new ForbiddenError("admin", actionDeniedReason("receive_alert_email"));
       }

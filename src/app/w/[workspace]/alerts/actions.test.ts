@@ -357,10 +357,16 @@ describe("sendAlertEmailTest", () => {
     expect(mocks.saveFrequency).toHaveBeenCalledWith(ACCESS.workspace.id, ACCESS.user.id, "immediate");
   });
 
-  it("leaves a setting the member already chose alone", async () => {
+  it("leaves a digest the member already chose alone", async () => {
     mocks.savedFrequency.mockResolvedValue("weekly");
     expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
     expect(mocks.saveFrequency).not.toHaveBeenCalled();
+  });
+
+  it("turns alert emails the member had off on as each alert happens, as Email me says", async () => {
+    mocks.savedFrequency.mockResolvedValue("off");
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(mocks.saveFrequency).toHaveBeenCalledWith(ACCESS.workspace.id, ACCESS.user.id, "immediate");
   });
 
   it("says email is not set up, and sends and records nothing, when the instance has no email (boundary: null transport)", async () => {
