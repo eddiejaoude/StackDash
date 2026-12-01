@@ -122,7 +122,7 @@ ORDER BY day
 LIMIT <days>
 ```
 
-A "signup" is a person profile PostHog created that day. With PostHog's default `person_profiles: 'identified_only'` a person is created when someone is first identified, which is the signup signal; a project that creates profiles for anonymous visitors too counts those as well. Date literals name UTC explicitly, because HogQL parses them in the project's timezone otherwise. The limit is the number of days asked for (62 on a first sync, at most 7 after that), one row each at most, so no day with signups is cut off. Only counts leave PostHog: no names, emails, properties, or person ids.
+A "signup" is a person profile PostHog created that day. With PostHog's default `person_profiles: 'identified_only'` a person is created when someone is first identified, which is the signup signal; a project that creates profiles for anonymous visitors too counts those as well. Date literals name UTC explicitly, because HogQL parses them in the project's timezone otherwise. The limit is the number of days asked for (62 on a first sync, or 63 when it crosses 00:00 UTC, at most 7 after that), one row each at most, so no day with signups is cut off. Only counts leave PostHog: no names, emails, properties, or person ids.
 
 ### Units, freshness, retention
 

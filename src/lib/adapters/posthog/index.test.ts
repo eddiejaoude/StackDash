@@ -605,9 +605,9 @@ describe("sync on an account's first sync (backfillFrom)", () => {
         }),
       [`POST ${US}/api/projects/10002/query/`]: () => json({ ...querySignupsFixture, results: [["2026-09-20", 3]] }),
     });
-  const firstSync = async () => {
+  const firstSync = async (from = FROM) => {
     const { ctx, calls } = harness(routes());
-    const result = await postHogAdapter.sync({ credential, externalAccountId: ORG_ID, backfillFrom: FROM }, ctx);
+    const result = await postHogAdapter.sync({ credential, externalAccountId: ORG_ID, backfillFrom: from }, ctx);
     return { result, calls };
   };
   const signupReadings = (metrics: readonly AdapterMetric[]) => metrics.filter((metric) => metric.metricKey === "posthog.signups.daily");
@@ -646,6 +646,26 @@ describe("sync on an account's first sync (backfillFrom)", () => {
     expect(byDay.get("2026-11-04")).toMatchObject({ value: 9 });
     expect(byDay.get("2026-11-04")).not.toHaveProperty("forDate");
     expect(result.cursor).toBe(JSON.stringify({ v: 1, through: "2026-11-04" }));
+  });
+
+  it("reads 63 days in one query on a first sync that crosses 00:00 UTC (boundary: backfillFrom a day further back)", async () => {
+    // The runner's clock read 2026-11-04 before the adapter's read 2026-11-05.
+    const crossing = backfillFrom(new Date("2026-11-04T23:59:59.999Z"));
+    expect(crossing).toBe("2026-09-03");
+    const { result, calls } = await firstSync(crossing);
+    expect(checkSyncResult(postHogAdapter, ORG_ID, result, { backfillFrom: crossing })).toEqual([]);
+
+    const queries = calls.filter((call) => call.url.pathname.endsWith("/query/"));
+    expect(queries).toHaveLength(2);
+    const hogql: string = JSON.parse(queries[0]?.body ?? "{}").query.query;
+    expect(hogql).toContain("toDateTime('2026-09-03 00:00:00', 'UTC')");
+    expect(hogql).toMatch(/\nLIMIT 63$/);
+    const readings = signupReadings(result.metrics);
+    expect(readings).toHaveLength(63);
+    expect(readings.find((metric) => metric.forDate === "2026-09-04")).toMatchObject({
+      value: 0,
+      timeframe: { type: "period", start: new Date("2026-09-03T00:00:00.000Z"), end: new Date("2026-09-04T00:00:00.000Z") },
+    });
   });
 
   it("writes signup events for the last 7 days only (boundary: 2026-10-29 in, 2026-10-27 out)", async () => {

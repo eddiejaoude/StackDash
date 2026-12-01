@@ -765,10 +765,10 @@ describe("sync on an account's first sync (backfillFrom)", () => {
       [LIVE]: () => page(steady("2026-11-02", "2026-11-04")),
       ...overrides,
     });
-  const firstSync = async (api: Readonly<{ fetch: FetchLike }>) => {
+  const firstSync = async (api: Readonly<{ fetch: FetchLike }>, from = FROM) => {
     const { ctx, logger } = makeCtx(api.fetch);
-    const result = await digitaloceanAdapter.sync({ ...syncInput, backfillFrom: FROM }, ctx);
-    expect(checkSyncResult(digitaloceanAdapter, TEAM, result, { backfillFrom: FROM })).toEqual([]);
+    const result = await digitaloceanAdapter.sync({ ...syncInput, backfillFrom: from }, ctx);
+    expect(checkSyncResult(digitaloceanAdapter, TEAM, result, { backfillFrom: from })).toEqual([]);
     return { result, logger };
   };
   /** One SKU's readings by the day each covers: [amountMinor, forDate]. */
@@ -806,6 +806,16 @@ describe("sync on an account's first sync (backfillFrom)", () => {
       timeframe: { type: "period", start: new Date("2026-09-04T00:00:00Z"), end: new Date("2026-09-05T00:00:00Z") },
       provenance: { source: "derived" },
     });
+  });
+
+  it("reads two ranges on a first sync that crosses 00:00 UTC (boundary: backfillFrom a day further back)", async () => {
+    // The runner's clock read 2026-11-04 before the adapter's read 2026-11-05.
+    const crossing = backfillFrom(new Date("2026-11-04T23:59:59.999Z"));
+    expect(crossing).toBe("2026-09-03");
+    const api = routes();
+    const { result } = await firstSync(api, crossing);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER]);
+    expect([...skuDays(result.metrics, DROPLET).keys()].sort()).toEqual(days("2026-09-04", "2026-11-04"));
   });
 
   it("leaves the spend card on the verified month to date only", async () => {

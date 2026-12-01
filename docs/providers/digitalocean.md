@@ -179,7 +179,7 @@ The deployment ladder is the same on Vercel, Railway, and GitLab. It counts `dig
 
 Per OAuth token: 5,000 requests an hour and 250 a minute. Each request counts for one hour after it is made. Headers: `ratelimit-limit`, `ratelimit-remaining`, `ratelimit-reset`; a rate limited response adds `retry-after`, which the shared fetch helper honors.
 
-Budget per hourly sync, worst case: 1 balance, 1 invoice list, up to 15 invoice item pages (3 new invoices), up to 5 Billing Insights pages, up to 5 action pages, up to 5 Droplet pages, up to 5 app pages, and up to 25 deployment lists: about 60 requests. A typical sync is 6 or 7. A team's first sync reads up to 10 Billing Insights pages instead (two ranges), or up to 15 when the newest range stops at the cap and the last three days are read again: about 70 requests at most. Requests run one after another.
+Budget per hourly sync, worst case: 1 balance, 1 invoice list, up to 15 invoice item pages (3 new invoices), up to 5 Billing Insights pages, up to 5 action pages, up to 5 Droplet pages, up to 5 app pages, and up to 25 deployment lists: about 60 requests. A typical sync is 6 or 7. A team's first sync reads up to 10 Billing Insights pages instead (two ranges, also when the sync crosses 00:00 UTC), or up to 15 when the newest range stops at the cap or answers `404` and the last three days are read again: about 70 requests at most. Requests run one after another.
 
 ## Webhooks
 

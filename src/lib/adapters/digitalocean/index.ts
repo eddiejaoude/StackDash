@@ -3,6 +3,7 @@ import { formatMoney } from "@/lib/format";
 import { addDecimals, InvalidDecimalError, toMinorUnits, type Decimal } from "@/lib/money";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
+import { BACKFILL_DAYS } from "../backfill";
 import { AuthRevokedError, fetchJson, InvalidResponseError, PermissionMissingError, readOAuthErrorCode } from "../errors";
 import { titleWithAmount, type ActivityEvent, type EventSeverity, type EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
@@ -738,7 +739,19 @@ async function syncInsights(
   const urn = `do:team:${teamUuid}`;
   const end = startOfUtcDay(now.getTime()) - DAY_MS;
   const liveStart = end - (INSIGHTS_LOOKBACK_DAYS - 1) * DAY_MS;
-  const past = backfillFrom === undefined ? undefined : await readPastInsights(ctx, credential, urn, Date.parse(`${backfillFrom}T00:00:00Z`), end);
+  // The sync runner reads its clock before this adapter does, so a first sync that crosses
+  // 00:00 UTC hands in a `backfillFrom` BACKFILL_DAYS + 1 days before this adapter's today.
+  // Clamped to BACKFILL_DAYS, which two ranges of INSIGHTS_MAX_RANGE_DAYS always cover.
+  const past =
+    backfillFrom === undefined
+      ? undefined
+      : await readPastInsights(
+          ctx,
+          credential,
+          urn,
+          Math.max(Date.parse(`${backfillFrom}T00:00:00Z`), startOfUtcDay(now.getTime()) - BACKFILL_DAYS * DAY_MS),
+          end,
+        );
   // The newest range already holds the live window; read it on its own when there is no such
   // range, or when that range stopped at the page cap or answered 404.
   const live =
