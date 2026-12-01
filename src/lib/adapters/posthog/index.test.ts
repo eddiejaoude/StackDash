@@ -1,6 +1,11 @@
 import { generateKeyPairSync, verify, type KeyObject } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { evaluateAchievements } from "@/lib/achievements/evaluate";
+import type { ConnectionInput } from "@/lib/dashboard/aggregate";
+import { buildHeadline, headlineEventTypes, headlineWindows, type HeadlineWindowKind } from "@/lib/dashboard/headline";
+import { toSnapshotRow } from "@/lib/jobs/ingest";
 import { achievementRuleMetricKey } from "../achievements";
+import { backfillFrom } from "../backfill";
 import { AuthRevokedError, InvalidResponseError, PermissionMissingError, ProviderUnavailableError } from "../errors";
 import { validateAdapterEvents } from "../events";
 import { checkSyncResult, dashboardSpendAfterSync } from "../harness";
@@ -491,14 +496,18 @@ describe("sync", () => {
   });
 
   it.each([
-    ["one day behind", "2026-11-03", "2026-11-04"],
+    ["one day behind", "2026-11-03", "2026-11-04", 1],
     // SIGNUP_BACKFILL_DAYS (7) complete days before 2026-11-05.
-    ["far behind, capped to the backfill window", "2026-09-01", "2026-10-29"],
-  ])("queries from the day after the cursor when it is %s", async (_title, through, from) => {
+    ["far behind, capped to the backfill window", "2026-09-01", "2026-10-29", 7],
+  ])("queries from the day after the cursor when it is %s, limited to the days asked for", async (_title, through, from, days) => {
     const { ctx, calls } = harness(syncRoutes());
-    await postHogAdapter.sync({ credential, externalAccountId: ORG_ID, cursor: JSON.stringify({ v: 1, through }) }, ctx);
+    const result = await postHogAdapter.sync({ credential, externalAccountId: ORG_ID, cursor: JSON.stringify({ v: 1, through }) }, ctx);
     const query = calls.find((call) => call.url.pathname.endsWith("/query/"));
-    expect(JSON.parse(query?.body ?? "{}").query.query).toContain(`toDateTime('${from} 00:00:00', 'UTC')`);
+    const hogql: string = JSON.parse(query?.body ?? "{}").query.query;
+    expect(hogql).toContain(`toDateTime('${from} 00:00:00', 'UTC')`);
+    expect(hogql).toMatch(new RegExp(`\\nLIMIT ${days}$`));
+    // A later sync states yesterday only, as a live reading.
+    expect(result.metrics.filter((metric) => metric.metricKey === "posthog.signups.daily").map((metric) => metric.forDate)).toEqual([undefined]);
   });
 
   it("starts again from the backfill window when the cursor is unreadable", async () => {
@@ -573,6 +582,158 @@ describe("sync", () => {
     const { ctx, calls } = harness(eu);
     await postHogAdapter.sync({ credential: { ...credential, metadata: { region: "eu" } }, externalAccountId: ORG_ID }, ctx);
     expect(new Set(calls.map((call) => call.url.origin))).toEqual(new Set([EU]));
+  });
+});
+
+describe("sync on an account's first sync (backfillFrom)", () => {
+  // 62 days before 2026-11-05: 2026-09-04 (src/lib/adapters/backfill.ts).
+  const FROM = backfillFrom(NOW);
+  const routes = () =>
+    syncRoutes({
+      [`POST ${US}/api/projects/10001/query/`]: () =>
+        json({
+          ...querySignupsFixture,
+          results: [
+            ["2026-09-04", 2],
+            ["2026-09-20", 1],
+            ["2026-10-02", 4],
+            ["2026-10-27", 6],
+            ["2026-10-29", 5],
+            ["2026-11-03", 14],
+            ["2026-11-04", 9],
+          ],
+        }),
+      [`POST ${US}/api/projects/10002/query/`]: () => json({ ...querySignupsFixture, results: [["2026-09-20", 3]] }),
+    });
+  const firstSync = async () => {
+    const { ctx, calls } = harness(routes());
+    const result = await postHogAdapter.sync({ credential, externalAccountId: ORG_ID, backfillFrom: FROM }, ctx);
+    return { result, calls };
+  };
+  const signupReadings = (metrics: readonly AdapterMetric[]) => metrics.filter((metric) => metric.metricKey === "posthog.signups.daily");
+
+  it("stores a daily signups reading for each of the 62 days before today, 0 for a day with none", async () => {
+    const { result, calls } = await firstSync();
+    expect(FROM).toBe("2026-09-04");
+    expect(checkSyncResult(postHogAdapter, ORG_ID, result, { backfillFrom: FROM })).toEqual([]);
+
+    // One query per project, as on any sync, over the 62 days and limited to them.
+    const queries = calls.filter((call) => call.url.pathname.endsWith("/query/"));
+    expect(queries).toHaveLength(2);
+    const hogql: string = JSON.parse(queries[0]?.body ?? "{}").query.query;
+    expect(hogql).toContain("toDateTime('2026-09-04 00:00:00', 'UTC')");
+    expect(hogql).toContain("toDateTime('2026-11-05 00:00:00', 'UTC')");
+    expect(hogql).toMatch(/\nLIMIT 62$/);
+
+    const readings = signupReadings(result.metrics);
+    expect(readings).toHaveLength(62);
+    const byDay = new Map(
+      readings.map((metric) => [metric.timeframe.type === "period" ? metric.timeframe.start.toISOString().slice(0, 10) : "", metric]),
+    );
+    expect(byDay.size).toBe(62);
+    // A finished day: its period is the day, stated for the day after it, as the live sync then.
+    expect(byDay.get("2026-09-04")).toMatchObject({
+      value: 2,
+      forDate: "2026-09-05",
+      retrievedAt: NOW,
+      timeframe: { type: "period", start: new Date("2026-09-04T00:00:00.000Z"), end: new Date("2026-09-05T00:00:00.000Z") },
+    });
+    expect(byDay.get("2026-09-05")).toMatchObject({ value: 0, forDate: "2026-09-06" });
+    // Summed across the projects.
+    expect(byDay.get("2026-09-20")).toMatchObject({ value: 4, forDate: "2026-09-21" });
+    expect(byDay.get("2026-11-03")).toMatchObject({ value: 14, forDate: "2026-11-04" });
+    // Yesterday stays the live reading, stored today.
+    expect(byDay.get("2026-11-04")).toMatchObject({ value: 9 });
+    expect(byDay.get("2026-11-04")).not.toHaveProperty("forDate");
+    expect(result.cursor).toBe(JSON.stringify({ v: 1, through: "2026-11-04" }));
+  });
+
+  it("writes signup events for the last 7 days only (boundary: 2026-10-29 in, 2026-10-27 out)", async () => {
+    const { result } = await firstSync();
+    const events = result.events.filter((event) => event.typeId === "posthog.signups.daily");
+    expect(events.map((event) => event.dedupeKey)).toEqual([
+      "posthog.signups:10001:2026-10-29",
+      "posthog.signups:10001:2026-11-03",
+      "posthog.signups:10001:2026-11-04",
+    ]);
+  });
+
+  it("stores no signup readings when a project's query is refused", async () => {
+    const { ctx } = harness({ ...routes(), [`POST ${US}/api/projects/10002/query/`]: () => json({ detail: "forbidden" }, 403) });
+    const result = await postHogAdapter.sync({ credential, externalAccountId: ORG_ID, backfillFrom: FROM }, ctx);
+    expect(result.partialErrors?.map((error) => error.missingScopes)).toEqual([["query:read"]]);
+    expect(signupReadings(result.metrics)).toEqual([]);
+    expect(result.events.some((event) => event.typeId === "posthog.signups.daily")).toBe(false);
+    expect(result.cursor).toBeUndefined();
+  });
+
+  // Stored as the sync runner stores them and read back as the dashboard and achievements do.
+  const rowsOf = (metrics: readonly AdapterMetric[]) =>
+    metrics.map((metric) => toSnapshotRow(metric, { id: "c-posthog", workspace_id: "w1" }, { id: "org-account" }));
+  const connection: ConnectionInput = {
+    id: "c-posthog",
+    provider: "posthog",
+    display_name: "PostHog",
+    status: "active",
+    last_synced_at: NOW.toISOString(),
+    last_sync_requested_at: null,
+    poll_interval_seconds: 3_600,
+    granted_scopes: [...SCOPES],
+  };
+  const signupsCard = (metrics: readonly AdapterMetric[], kind: HeadlineWindowKind) =>
+    buildHeadline({
+      snapshots: rowsOf(metrics),
+      connections: [connection],
+      // The connection's first live reading is today: past days never move it.
+      events: { current: [], previous: [], firstReadings: new Map([[connection.id, "2026-11-05"]]) },
+      eventTypes: headlineEventTypes(postHogAdapter.eventTypes, postHogAdapter.signupDailyTotals ?? []),
+      projectedSpend: postHogAdapter.projectedSpend ?? [],
+      revenueProviders: [],
+      spendProviders: ["posthog"],
+      windows: headlineWindows(kind, NOW),
+    }).signups;
+
+  it.each<[HeadlineWindowKind, number, number]>([
+    // 2026-11-02 to 2026-11-04 against 2026-10-26 to 2026-10-28.
+    ["week", 23, 6],
+    // 2026-11-01 to 2026-11-04 against 2026-10-01 to 2026-10-04.
+    ["month", 23, 4],
+  ])("compares the %s so far's signups on the day PostHog connects", async (kind, value, previous) => {
+    const { result } = await firstSync();
+    expect(signupsCard(result.metrics, kind)).toMatchObject({
+      value: { value, comparison: { status: "change", direction: "up", previous } },
+      included: ["PostHog"],
+      unavailable: [],
+      comparisonGap: null,
+    });
+  });
+
+  it("has no comparison on connecting without backfillFrom, since only yesterday is read (boundary: status quo)", async () => {
+    const result = await postHogAdapter.sync({ credential, externalAccountId: ORG_ID }, harness(routes()).ctx);
+    expect(signupReadings(result.metrics).map((metric) => metric.forDate)).toEqual([undefined]);
+    expect(signupsCard(result.metrics, "week")).toMatchObject({ value: null, unavailable: ["PostHog"] });
+  });
+
+  it("dates signup achievements to the day the signups happened, not the day of the first sync", async () => {
+    const { result } = await firstSync();
+    const earned = evaluateAchievements({
+      achievements: postHogAdapter.achievements ?? [],
+      earnedIds: new Set(),
+      events: [],
+      readings: rowsOf(result.metrics).map((row) => ({
+        accountId: row.external_account_id,
+        metricKey: row.metric_key,
+        snapshotDate: row.snapshot_date,
+        value: row.value ?? 0,
+        observedAt: new Date(row.retrieved_at),
+        periodStart: row.period_start === null ? null : new Date(row.period_start),
+      })),
+    });
+    // 2 signups on 2026-09-04, 6 by 2026-09-20, and the 10th on 2026-10-02; 44 in all.
+    expect(earned.map((achievement) => [achievement.achievementId, achievement.earnedAt.toISOString(), achievement.earnedPrecision])).toEqual([
+      ["posthog.signups.first", "2026-09-04T00:00:00.000Z", "day"],
+      ["posthog.signups.10", "2026-10-02T00:00:00.000Z", "day"],
+    ]);
   });
 });
 

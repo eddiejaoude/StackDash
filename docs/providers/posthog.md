@@ -119,10 +119,10 @@ FROM persons
 WHERE created_at >= toDateTime('<from> 00:00:00', 'UTC') AND created_at < toDateTime('<to> 00:00:00', 'UTC')
 GROUP BY day
 ORDER BY day
-LIMIT 7
+LIMIT <days>
 ```
 
-A "signup" is a person profile PostHog created that day. With PostHog's default `person_profiles: 'identified_only'` a person is created when someone is first identified, which is the signup signal; a project that creates profiles for anonymous visitors too counts those as well. Date literals name UTC explicitly, because HogQL parses them in the project's timezone otherwise. Only counts leave PostHog: no names, emails, properties, or person ids.
+A "signup" is a person profile PostHog created that day. With PostHog's default `person_profiles: 'identified_only'` a person is created when someone is first identified, which is the signup signal; a project that creates profiles for anonymous visitors too counts those as well. Date literals name UTC explicitly, because HogQL parses them in the project's timezone otherwise. The limit is the number of days asked for (62 on a first sync, at most 7 after that), one row each at most, so no day with signups is cut off. Only counts leave PostHog: no names, emails, properties, or person ids.
 
 ### Units, freshness, retention
 
@@ -130,14 +130,15 @@ A "signup" is a person profile PostHog created that day. With PostHog's default 
 - Quantities: the product's own `unit` (`event`, `recording`, `survey response`), or `units` when PostHog sends none or one the metric model cannot store.
 - Billing period: `current_period_start` and `current_period_end` are read as ISO 8601 timestamps with `Z`, an offset, or no zone, which is read as UTC. Anything else fails the sync as an unexpected shape.
 - Freshness: billing usage is not real time; PostHog's billing page and the API read the same billing service. Signups are counted once a UTC day has ended.
-- The first sync reports the last 7 complete UTC days of signups; later syncs report only days that ended since the last one, at most 7 back after a long pause.
-- The organization's signups for the latest whole UTC day are also a `usage` metric, `posthog.signups.daily`, over exactly that day. The adapter declares it as its daily signup total (`signupDailyTotals`), so the dashboard headline counts PostHog's signups by summing these daily readings. Each sync stores only the latest day as a reading, so a day no sync reported in time (a pause of more than a day) has no reading, and the headline names PostHog unavailable for a window that includes that day; the timeline events still cover it.
+- The first sync reads the 62 complete UTC days before today (from `backfillFrom`, see [Past days on the first sync](../adapters.md#past-days-on-the-first-sync)) in the same one query per project. Later syncs report only days that ended since the last one, at most 7 back after a long pause.
+- The organization's signups for the latest whole UTC day are also a `usage` metric, `posthog.signups.daily`, over exactly that day. The adapter declares it as its daily signup total (`signupDailyTotals`), so the dashboard headline counts PostHog's signups by summing these daily readings. The first sync also stores each earlier day of the 62 as a reading, 0 for a day with none, stated for the day after it as a sync that day would have stored it. So the "This week so far" and "This month so far" Signups cards compare PostHog's signups on the day it connects. After that, each sync stores only the latest day as a reading, so a day no sync reported in time (a pause of more than a day) has no reading, and the headline names PostHog unavailable for a window that includes that day; the timeline events still cover it.
+- If any project's signup query is refused, the sync stores no signup readings and no signup events at all, so the organization's total is never a part of its projects.
 
 ### Timeline events (by polling)
 
 | Event | Type id | Source | Rule |
 |---|---|---|---|
-| Daily signups | `posthog.signups.daily` | Signup query | One event per project and UTC day with at least one signup, dated when the day ended. Dedupe key: project id and date |
+| Daily signups | `posthog.signups.daily` | Signup query | One event per project and UTC day with at least one signup, dated when the day ended. Dedupe key: project id and date. A first sync writes events for the last 7 complete days only, however far back its readings go, so the timeline does not fill with two months of history |
 | Usage near billing limit | `posthog.usage_limit.near` | Billing overview | `current_usage` at 80 percent or more of `usage_limit`. Warning |
 | Billing limit reached | `posthog.usage_limit.reached` | Billing overview | `current_usage` at or over `usage_limit`, or `has_exceeded_limit`. Critical, because PostHog then drops new data for that product |
 
@@ -147,7 +148,7 @@ A "signup" is a person profile PostHog created that day. With PostHog's default 
 
 StackDash evaluates these for each project the PostHog accounts are assigned to, from the PostHog data it has stored, after each sync (see [Achievements](../adapters.md#achievements)). A project earns each one once, and it stays private until an owner or admin publishes it.
 
-The signup ladder is the same on Supabase, but PostHog reports signups as one total per UTC day (`posthog.signups.daily`), so these add up the daily totals, are dated to the day they were reached rather than to a time, and none is based on the hour. Big day needs one day's total of 100 or more.
+The signup ladder is the same on Supabase, but PostHog reports signups as one total per UTC day (`posthog.signups.daily`), so these add up the daily totals, are dated to the day they were reached rather than to a time, and none is based on the hour. Big day needs one day's total of 100 or more. The days a first sync reads back count too: an organization that had its 10th signup three weeks before connecting earns that achievement dated to that day, not to the day it connected.
 
 | Id | Title | How it is earned |
 |---|---|---|
@@ -173,7 +174,7 @@ The signup ladder is the same on Supabase, but PostHog reports signups as one to
 ## Rate limits
 
 - Analytics endpoints: 240 per minute and 1,200 per hour; the query endpoint: 2,400 per hour per project, at most 3 queries running at once per project, 10 seconds of execution each. Other private endpoints are rate limited too (API overview, Rate limiting).
-- Budget per organization: an hourly sync makes 1 billing call. Once a day it also makes 1 project list call and 1 query per project (at most 20), one after another. A first connection adds 2 calls for the region check.
+- Budget per organization: an hourly sync makes 1 billing call. Once a day it also makes 1 project list call and 1 query per project (at most 20), one after another. A first connection adds 2 calls for the region check, and its queries count 62 days instead of at most 7, still one query per project.
 - A 429 carries `Retry-After`, which the shared fetch helper passes to the sync runner's backoff.
 
 ## Webhooks
@@ -293,6 +294,7 @@ Confirm with a real PostHog account before relying on the adapter:
 11. That the revoke endpoint answers 200 with an empty body for a refresh token.
 12. Whether `GET /api/organizations/` is already narrowed to `scoped_organizations` for an organization-level grant, and whether `scoped_organizations` is empty or null for a grant that covers every organization. The adapter filters by the list when it names any organization.
 13. The exact `billing_period` timestamp format (no sample shows one). The adapter accepts `Z`, an offset, or no zone.
+14. That a first sync's 62 day count fits inside the query endpoint's 10 seconds of execution on a large project. It has not been measured. The query reads the same `persons` table whatever the range, so a longer range is expected to cost little more; a query PostHog stops fails the sync, as a 7 day one would.
 
 ## Sources
 
