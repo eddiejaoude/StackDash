@@ -12,6 +12,7 @@ import {
   utcDate,
 } from "./ingest";
 import { MemoryJobStore } from "./memory-store";
+import type { EventRow } from "./store";
 
 const connection = { id: "conn-1", workspace_id: "ws-1" };
 const account = { id: "acct-row-1", display_name: "Example team" };
@@ -258,5 +259,44 @@ describe("ingestSyncResult events", () => {
       ["ws-1", "Error code: BUILD_FAILED"],
       ["ws-2", null],
     ]);
+  });
+
+  it("writes extra rows in the adapter's batch, once however often the sync is retried (boundary: retry)", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const batches: string[][] = [];
+    const insert = store.insertEvents.bind(store);
+    store.insertEvents = (rows) => {
+      batches.push(rows.map((row) => row.dedupe_key));
+      return insert(rows);
+    };
+    const summary: EventRow = {
+      workspace_id: connection.workspace_id,
+      connection_id: connection.id,
+      external_account_id: account.id,
+      provider: null,
+      type_id: "stackdash.first_sync_summary",
+      severity: "info",
+      title: "Fake first sync summary for Example team",
+      body: "1 deploy since 2026-11-01 (1 failed).",
+      url: null,
+      occurred_at: retrievedAt.toISOString(),
+      dedupe_key: "first_sync_summary:acct-row-1",
+    };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await ingestSyncResult({
+        store,
+        provider: "fake",
+        connection,
+        account: syncAccount,
+        metrics: [],
+        events: [failure(undefined)],
+        extraEvents: [summary],
+        cursor: undefined,
+      });
+    }
+
+    const keys = ["fake:deployment:1:failed", "first_sync_summary:acct-row-1"];
+    expect(batches).toEqual([keys, keys]);
+    expect(store.events.map((event) => event.dedupe_key)).toEqual(keys);
   });
 });

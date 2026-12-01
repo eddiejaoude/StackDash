@@ -156,6 +156,9 @@ export type IngestInput = Readonly<{
   // this account.
   metrics: readonly AdapterMetric[];
   events: readonly ActivityEvent[];
+  // Rows StackDash writes for this sync itself, such as the account's first sync summary (#677):
+  // stored in the same batch as the adapter's events, each protected by its own dedupe key.
+  extraEvents?: readonly EventRow[];
   cursor: string | undefined;
 }>;
 
@@ -177,6 +180,7 @@ export async function ingestSyncResult(input: IngestInput): Promise<void> {
   await store.insertEvents([
     ...input.events.map((event) => toEventRow(event, provider, connection, account)),
     ...resetRows,
+    ...(input.extraEvents ?? []),
   ]);
   await store.upsertSnapshots(lastPerConflictKey(input.metrics.map((metric) => toSnapshotRow(metric, connection, account))));
 
