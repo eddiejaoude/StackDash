@@ -20,6 +20,9 @@ import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncCo
  *   first sync can restate a daily amount or a point, and one on a later UTC day may replace the
  *   first attempt's live row of a day with that day's past value.
  *   A daily amount or a point is never the latest row: its key has a live reading in the same batch.
+ *   The batch is stored newest `snapshot_date` first (newestFirst), in requests that commit on their
+ *   own, so a failed request leaves only the newest rows stored: the live rows, then past days back
+ *   from the newest without a gap.
  * - Events insert on (workspace_id, dedupe_key). An event already stored only gains a body it was
  *   stored without (#499): a webhook delivery that lacks a detail the poll reads, such as Vercel's
  *   error code, gets it from the next poll. Nothing else of a stored event ever changes.
@@ -155,6 +158,13 @@ function lastPerConflictKey(rows: readonly SnapshotRow[]): SnapshotRow[] {
   return [...byKey.values()];
 }
 
+// upsertSnapshots commits its rows in requests, in order, so a failed request leaves the rows before
+// it stored until the retry. Newest `snapshot_date` first (a stable sort, live rows before past
+// days) means what is stored is always every key's newest rows, whatever order an adapter states.
+function newestFirst(rows: SnapshotRow[]): SnapshotRow[] {
+  return rows.sort((a, b) => (a.snapshot_date < b.snapshot_date ? 1 : a.snapshot_date > b.snapshot_date ? -1 : 0));
+}
+
 export type IngestInput = Readonly<{
   store: JobStore;
   provider: ProviderId;
@@ -193,7 +203,7 @@ export async function ingestSyncResult(input: IngestInput): Promise<void> {
     ...resetRows,
     ...(input.extraEvents ?? []),
   ]);
-  await store.upsertSnapshots(lastPerConflictKey(input.metrics.map((metric) => toSnapshotRow(metric, connection, account))));
+  await store.upsertSnapshots(newestFirst(lastPerConflictKey(input.metrics.map((metric) => toSnapshotRow(metric, connection, account)))));
 
   // Last, so an account is marked synced only once its events and snapshots are stored: a sync
   // that fails before this point is retried as the account's first sync again.

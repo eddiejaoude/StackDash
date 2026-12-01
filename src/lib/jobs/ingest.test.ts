@@ -12,7 +12,7 @@ import {
   utcDate,
 } from "./ingest";
 import { MemoryJobStore } from "./memory-store";
-import type { EventRow } from "./store";
+import type { EventRow, SnapshotRow } from "./store";
 
 const connection = { id: "conn-1", workspace_id: "ws-1" };
 const account = { id: "acct-row-1", display_name: "Example team" };
@@ -460,6 +460,47 @@ describe("ingestSyncResult: finished days on every sync", () => {
     expect(stored(store)).toEqual([
       ["2026-10-31", "2026-10-30T00:00:00.000Z", 320, nextDay.toISOString()],
       ["2026-11-01", "2026-10-31T00:00:00.000Z", 50, nextDay.toISOString()],
+    ]);
+  });
+});
+
+describe("ingestSyncResult: snapshot order (#711)", () => {
+  const firstSync = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null, first_synced_at: null };
+
+  function stars(value: number, forDate?: string): AdapterMetric {
+    return {
+      kind: "usage",
+      metricKey: "fake.stars",
+      label: "Stars",
+      timeframe: { type: "point", at: retrievedAt },
+      value,
+      unit: "stars",
+      externalAccountId: "fake-acct-1",
+      retrievedAt,
+      provenance: { source: "provider_api" },
+      ...(forDate === undefined ? {} : { forDate }),
+    };
+  }
+
+  // Commits a first request of two rows, as the Supabase store does with larger ones, then fails request 2.
+  class FailingSecondRequest extends MemoryJobStore {
+    override async upsertSnapshots(rows: readonly SnapshotRow[]): Promise<void> {
+      await super.upsertSnapshots(rows.slice(0, 2));
+      throw new Error("canceling statement due to statement timeout");
+    }
+  }
+
+  it("leaves the live row and the newest past day stored when request 2 fails, whatever order the adapter states", async () => {
+    const store = new FailingSecondRequest(() => retrievedAt);
+    const metrics = [stars(7, "2026-10-28"), stars(8, "2026-10-29"), stars(9, "2026-10-30"), stars(10, "2026-10-31"), stars(12)];
+
+    await expect(
+      ingestSyncResult({ store, provider: "fake", connection, account: firstSync, metrics, events: [], cursor: undefined, syncedAt: retrievedAt }),
+    ).rejects.toThrow();
+
+    expect(store.snapshots.map((row) => [row.snapshot_date, row.value]).sort()).toEqual([
+      ["2026-10-31", 10],
+      ["2026-11-01", 12],
     ]);
   });
 });

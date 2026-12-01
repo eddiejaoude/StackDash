@@ -1153,7 +1153,10 @@ describe("sync: a first sync's past days of spend", () => {
       cursor: undefined,
       syncedAt: at,
     });
-    const stored = store.snapshots.filter((row) => row.metric_key === "github.spend.actions");
+    // Sorted by date: ingestSyncResult stores the batch newest day first.
+    const stored = store.snapshots
+      .filter((row) => row.metric_key === "github.spend.actions")
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
     expect(stored.filter((row) => row.snapshot_date < "2026-11-02").map((row) => [row.snapshot_date, row.amount_minor])).toEqual(
       datesUntil(from, "2026-11-02").map((date) => [date, 100]),
     );

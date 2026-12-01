@@ -80,7 +80,9 @@ export type EventRow = TablesInsert<"activity_events">;
 // the 6,426 rows of that sync took 123 to 154 ms in Postgres as one statement, and each request of
 // 1,000 about 20 ms and 671 kB, so the requests take the same time and none passes about 700 kB.
 // Each request commits on its own: one failing part way leaves the rows before it stored, the sync
-// fails, and its retry upserts the same keys again.
+// fails, and its retry upserts the same keys again. Requests go in the order of `rows`, which
+// ingestSyncResult sorts newest `snapshot_date` first, so the rows a failure leaves are the live
+// rows and the newest past days.
 const SNAPSHOT_UPSERT_CHUNK_ROWS = 1000;
 
 export type ManualSyncResult = "queued" | "already_queued" | "cooldown" | "not_found";
