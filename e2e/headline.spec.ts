@@ -169,6 +169,77 @@ async function seedHeadline(workspace: TestWorkspace): Promise<Seeded> {
   return { days: (today - weekStart) / DAY_MS + 1 };
 }
 
+/**
+ * A workspace whose one connection, an Example provider (fake), first reported on this week's
+ * first day: signups and deploys this week, and nothing from before it, so the same days last week
+ * are before it connected (#678). Returns the Monday a week on, when it can first be compared.
+ */
+async function seedFreshConnection(workspace: TestWorkspace): Promise<string> {
+  const admin = adminClient();
+  const now = Date.now();
+  const today = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  const weekStart = today - ((new Date(now).getUTCDay() + 6) % 7) * DAY_MS;
+  const syncedAt = new Date(Math.max(today + 1000, now - 60_000)).toISOString();
+
+  const { data: connection, error: connectionError } = await admin
+    .from("connections")
+    .insert({
+      workspace_id: workspace.id,
+      provider: "fake",
+      status: "active",
+      granted_at: new Date(weekStart).toISOString(),
+      display_name: "fake fresh connection",
+      poll_interval_seconds: 3_600,
+      last_synced_at: syncedAt,
+      next_sync_at: notDueForAMonth(),
+    })
+    .select("id")
+    .single();
+  if (connectionError) throw new Error(`Seeding the connection failed (code ${connectionError.code}).`);
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .insert({ workspace_id: workspace.id, connection_id: connection.id, external_id: "acct_fresh", display_name: "fresh account", kind: "account" })
+    .select("id")
+    .single();
+  if (accountError) throw new Error(`Seeding the account failed (code ${accountError.code}).`);
+  const ids = { connection_id: connection.id, external_account_id: account.id };
+
+  // Its first reading, on the day it connected.
+  const readAt = new Date(Math.min(weekStart + 12 * 3_600_000, now)).toISOString();
+  const { error: snapshotError } = await admin.from("usage_snapshots").insert({
+    workspace_id: workspace.id,
+    ...ids,
+    metric_key: "fake.requests.included",
+    kind: "included_allowance",
+    label: "Included requests",
+    snapshot_date: isoDate(weekStart),
+    value: 100_000,
+    unit: "requests",
+    point_at: readAt,
+    retrieved_at: readAt,
+    provenance_source: "provider_api",
+  });
+  if (snapshotError) throw new Error(`Seeding the snapshot failed (code ${snapshotError.code}).`);
+
+  const occurredAt = new Date(Math.max(weekStart, now - 60_000)).toISOString();
+  const event = (typeId: string, title: string, index: number): EventInsert => ({
+    workspace_id: workspace.id,
+    ...ids,
+    provider: "fake",
+    type_id: typeId,
+    severity: "success",
+    title,
+    occurred_at: occurredAt,
+    dedupe_key: `${typeId}:fresh:${index}`,
+  });
+  const { error: eventsError } = await admin.from("activity_events").insert([
+    ...[0, 1, 2].map((index) => event("fake.signup", "New signup", index)),
+    ...[0, 1].map((index) => event("fake.deploy.succeeded", "Deployment succeeded", index)),
+  ]);
+  if (eventsError) throw new Error(`Seeding events failed (code ${eventsError.code}).`);
+  return isoDate(weekStart + 7 * DAY_MS);
+}
+
 ownerTest.describe("dashboard headline strip", () => {
   ownerTest("puts revenue against spend, signups, cost per signup, and deploys over one window", async ({ page }) => {
     const workspace = await createTestWorkspace("Dashboard headline");
@@ -257,6 +328,34 @@ ownerTest.describe("dashboard headline strip", () => {
       await expect(scoped.getByRole("definition").first()).toContainText("No provider in this view reports revenue.");
       await expect(scoped.getByRole("definition").nth(1)).toContainText("From Example provider.");
       await expect(scoped.getByRole("definition").nth(1)).not.toContainText("Unavailable from");
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("says when a newly connected provider's figures can first be compared", async ({ page }) => {
+    const workspace = await createTestWorkspace("Dashboard headline fresh");
+    try {
+      const comparesFrom = await seedFreshConnection(workspace);
+      await page.setViewportSize({ width: 1366, height: 900 });
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+      const strip = page.getByRole("region", { name: "This week so far" });
+      const labels = ["Revenue", "Spend", "Revenue minus spend", "Signups", "Cost per signup", "Deploys"];
+      await expect(strip.getByRole("term")).toHaveText(labels, { useInnerText: true });
+      const figure = (label: string) => strip.getByRole("definition").nth(labels.indexOf(label));
+      await expect(figure("Signups")).toContainText("3 signups");
+      if (process.env.PW_PR_EVIDENCE === "1") await strip.screenshot({ path: "pr-evidence/after/headline-fresh-connection.png", animations: "disabled" });
+
+      // Last week is before it connected: the date it compares from, not a provider that failed.
+      const fresh = `Comparison from ${comparesFrom}, once a full week has passed since connecting.`;
+      await expect(figure("Signups")).toContainText(fresh);
+      await expect(figure("Deploys")).toContainText("2 deploys");
+      await expect(figure("Deploys")).toContainText(fresh);
+      await expect(strip).not.toContainText("could not report the same days last week");
+
+      await waitForTrends(page);
+      const scan = await new AxeBuilder({ page }).analyze();
+      expect(scan.violations).toEqual([]);
     } finally {
       await deleteTestWorkspace(workspace);
     }
