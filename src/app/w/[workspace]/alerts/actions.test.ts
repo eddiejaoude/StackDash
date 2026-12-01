@@ -294,7 +294,7 @@ describe("sendAlertEmailTest", () => {
   });
 
   it("sends one test email to the member's own address only, whatever the form posts", async () => {
-    expect(await sendAlertEmailTest(null, form({ workspace: "acme", to: "someone-else@example.com" }))).toEqual({ ok: true });
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme", to: "someone-else@example.com" }))).toEqual({ ok: true, turnedOn: false });
     expect(mocks.requireWorkspaceAction).toHaveBeenCalledWith("acme", "receive_alert_email");
     expect(sent).toHaveLength(1);
     const [message] = sent;
@@ -311,7 +311,7 @@ describe("sendAlertEmailTest", () => {
       expect(sent).toHaveLength(0);
       return { allowed: true };
     });
-    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true, turnedOn: false });
     expect(mocks.countAttempt).toHaveBeenCalledTimes(1);
     const [scope, , userId, headers] = mocks.countAttempt.mock.calls[0] ?? [];
     expect([scope, userId, headers?.get("x-forwarded-for")]).toEqual(["alert-email-test", ACCESS.user.id, "203.0.113.7"]);
@@ -320,7 +320,7 @@ describe("sendAlertEmailTest", () => {
 
   it("sends a second test the limit allows as a send of its own, never folded into the first by its key", async () => {
     await sendAlertEmailTest(null, form({ workspace: "acme" }));
-    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true, turnedOn: false });
     expect(sent).toHaveLength(2);
     expect(sent[0]?.idempotencyKey).not.toBe(sent[1]?.idempotencyKey);
   });
@@ -351,20 +351,20 @@ describe("sendAlertEmailTest", () => {
     expect(sent).toHaveLength(0);
   });
 
-  it("records As each alert happens when the member never chose a setting", async () => {
-    await sendAlertEmailTest(null, form({ workspace: "acme" }));
+  it("records As each alert happens when the member never chose a setting, without saying it turned anything on", async () => {
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true, turnedOn: false });
     expect(mocks.saveFrequency).toHaveBeenCalledWith(ACCESS.workspace.id, ACCESS.user.id, "immediate");
   });
 
   it("leaves a digest the member already chose alone", async () => {
     mocks.savedFrequency.mockResolvedValue("weekly");
-    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true, turnedOn: false });
     expect(mocks.saveFrequency).not.toHaveBeenCalled();
   });
 
-  it("turns alert emails the member had off on as each alert happens, as Email me says", async () => {
+  it("turns alert emails the member had off on as each alert happens, and says it did", async () => {
     mocks.savedFrequency.mockResolvedValue("off");
-    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true, turnedOn: true });
     expect(mocks.saveFrequency).toHaveBeenCalledWith(ACCESS.workspace.id, ACCESS.user.id, "immediate");
   });
 

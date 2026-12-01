@@ -269,8 +269,35 @@ ownerTest.describe("alerts offered at connect", () => {
       const section = offer(page, "Resend");
       await section.getByRole("button", { name: "Skip alerts for now" }).click();
       await expect(section.getByText("Your alert emails are off, and this workspace has no channel.")).toBeVisible();
-      await expect(section.getByRole("radio", { name: "Email me" })).toBeVisible();
       await expect(section.getByRole("radio", { name: "Post to a channel" })).toBeVisible();
+
+      // Emails the member turned off: the test says before and after that it turns them back on.
+      await clearUserAttempts("alert-email-test", workspace.ownerId);
+      await page.setExtraHTTPHeaders({ "x-forwarded-for": clientAddress() });
+      await section.getByRole("radio", { name: "Email me" }).check();
+      const emailTest = section.getByRole("form", { name: "Test alert email" });
+      await expect(
+        emailTest.getByText(`Your alert emails are off. Sending a test turns them on, as each alert happens, to ${E2E_USERS.owner.email}.`),
+      ).toBeVisible();
+      await emailTest.getByRole("button", { name: "Turn on alert emails and send a test" }).click();
+      await expect(
+        emailTest
+          .getByRole("status")
+          .filter({ hasText: `Test email sent to ${E2E_USERS.owner.email}. Your alert emails are now on, as each alert happens.` }),
+      ).toBeVisible();
+      expect(await emailFrequencyOf(workspace)).toBe("immediate");
+      // Nothing on screen still says they are off.
+      await expect(section.getByText("Your alert emails are off, and this workspace has no channel.")).toHaveCount(0);
+      await expect(emailTest.getByText(`Alert emails go to ${E2E_USERS.owner.email} as each alert happens.`)).toBeVisible();
+      await expect(emailTest.getByRole("button", { name: "Send a test email" })).toBeVisible();
+      await expectNoAxeViolations(page);
+
+      const { error: offError } = await admin
+        .from("notification_preferences")
+        .update({ email_frequency: "off" })
+        .eq("workspace_id", workspace.id)
+        .eq("user_id", workspace.ownerId);
+      if (offError) throw new Error(`Turning the email setting off failed (code ${offError.code}).`);
 
       // A channel that receives only the rules chosen for it, and needs attention: said as found.
       const { error: channelError } = await admin.from("notification_destinations").insert({

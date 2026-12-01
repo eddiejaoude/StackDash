@@ -90,6 +90,9 @@ export type AlertActionFailure = { ok: false; fieldErrors?: Record<string, strin
 /** How many rules the alerts offer at connect added: 0 when it was unticked, or they already existed. */
 export type ConnectAlertsResult = { ok: true; added: number } | AlertActionFailure;
 
+/** `turnedOn`: the test turned the member's alert emails from off to "As each alert happens". */
+export type EmailTestResult = { ok: true; turnedOn: boolean } | AlertActionFailure;
+
 /** How many alerts "Acknowledge all" acknowledged, and how many are still unacknowledged after it. */
 export type AcknowledgeAllResult = { ok: true; acknowledged: number; remaining: number } | AlertActionFailure;
 
@@ -494,14 +497,15 @@ const EMAIL_TEST_LIMIT: AttemptLimit = { perUser: 5, perIp: 20, windowSeconds: 3
 /**
  * Sends one test alert email to the signed-in owner or admin's own address, never anyone else's,
  * with the footer every alert email has. A test records their alert emails as "As each alert
- * happens" (`DEFAULT_EMAIL_FREQUENCY`), as **Email me** says, when they never chose a setting or
- * turned alert emails off, so choosing email where alerts go is kept; a digest they chose is left alone.
+ * happens" (`DEFAULT_EMAIL_FREQUENCY`) when they never chose a setting, which changes nothing they
+ * would notice, or turned alert emails off, which the offer says before the click and `turnedOn`
+ * lets it say after; a digest they chose is left alone.
  */
-export async function sendAlertEmailTest(_previous: AlertActionResult | null, formData: FormData): Promise<AlertActionResult> {
+export async function sendAlertEmailTest(_previous: EmailTestResult | null, formData: FormData): Promise<EmailTestResult> {
   const parsed = emailTestSchema.safeParse(pickFormFields(formData, ["workspace"]));
   if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
 
-  return guarded("alerts.email_test_failed", "The test email could not be sent. Try again in a moment.", async () => {
+  return guarded<{ ok: true; turnedOn: boolean }>("alerts.email_test_failed", "The test email could not be sent. Try again in a moment.", async () => {
     const { workspace, user } = await requireWorkspaceAction(parsed.data.workspace, "receive_alert_email");
     const transport = emailTransportFromEnv();
     if (transport === null) return { ok: false, message: EMAIL_OFF };
@@ -541,7 +545,7 @@ export async function sendAlertEmailTest(_previous: AlertActionResult | null, fo
         throw new ForbiddenError("admin", actionDeniedReason("receive_alert_email"));
       }
     }
-    return { ok: true };
+    return { ok: true, turnedOn: saved === "off" };
   });
 }
 

@@ -6,8 +6,8 @@ import { useActionState, useId, useRef, useState } from "react";
 import {
   addConnectAlerts,
   sendAlertEmailTest,
-  type AlertActionResult,
   type ConnectAlertsResult,
+  type EmailTestResult,
 } from "@/app/w/[workspace]/alerts/actions";
 import { ChannelForm, TestButton } from "@/components/alerts/alert-channels";
 import { ErrorSummary, SelectField, submitWithoutReset, TextField } from "@/components/alerts/form-controls";
@@ -96,6 +96,8 @@ function Offer({ offer }: { offer: OpenOfferProps }) {
   const [destination] = useState(offer.destination);
   const [step, setStep] = useState<Step>(offer.rule.kind === "none" || offer.coveredBy !== null ? "destination" : "rules");
   const [added, setAdded] = useState(0);
+  // Off until a test email here turns them on, so the line saying so never outlives the setting.
+  const [emailsOff, setEmailsOff] = useState(destination.kind === "choose" && destination.emailsOff);
   // Set when the rules part hands over, so the destination heading takes focus as it mounts.
   const focusDestination = useRef(false);
   const destinationHeadingId = useId();
@@ -162,8 +164,8 @@ function Offer({ offer }: { offer: OpenOfferProps }) {
             <DestinationFound emailFrequency={destination.emailFrequency} channels={destination.channels} />
           ) : (
             <>
-              {destination.emailsOff ? <p className="mt-2 text-muted">Your alert emails are off, and this workspace has no channel.</p> : null}
-              <DestinationChoice offer={offer} headingId={destinationHeadingId} />
+              {emailsOff ? <p className="mt-2 text-muted">Your alert emails are off, and this workspace has no channel.</p> : null}
+              <DestinationChoice offer={offer} headingId={destinationHeadingId} emailsOff={emailsOff} onEmailsOn={() => setEmailsOff(false)} />
             </>
           )}
           <p className="mt-4">
@@ -325,7 +327,17 @@ function RulesForm({
   );
 }
 
-function DestinationChoice({ offer, headingId }: { offer: OpenOfferProps; headingId: string }) {
+function DestinationChoice({
+  offer,
+  headingId,
+  emailsOff,
+  onEmailsOn,
+}: {
+  offer: OpenOfferProps;
+  headingId: string;
+  emailsOff: boolean;
+  onEmailsOn: () => void;
+}) {
   const { email } = offer;
   const [choice, setChoice] = useState<"email" | "channel" | null>(email.kind === "ready" ? null : "channel");
   const [channels, setChannels] = useState<ReadonlyArray<{ id: string; name: string }>>([]);
@@ -378,7 +390,7 @@ function DestinationChoice({ offer, headingId }: { offer: OpenOfferProps; headin
           channel's signing secret, shown once, or a test's result. */}
       {email.kind === "ready" ? (
         <div hidden={choice !== "email"}>
-          <EmailTest workspaceSlug={offer.workspaceSlug} address={email.address} />
+          <EmailTest workspaceSlug={offer.workspaceSlug} address={email.address} emailsOff={emailsOff} onEmailsOn={onEmailsOn} />
         </div>
       ) : null}
 
@@ -422,18 +434,39 @@ function EmailUnavailable({ email }: { email: Exclude<EmailChoiceView, { kind: "
   }
 }
 
-function EmailTest({ workspaceSlug, address }: { workspaceSlug: string; address: string }) {
-  const [state, formAction, pending] = useActionState<AlertActionResult | null, FormData>(sendAlertEmailTest, null);
+/** `emailsOff`: the member turned alert emails off, so the test turns them back on, and says so before and after. */
+function EmailTest({
+  workspaceSlug,
+  address,
+  emailsOff,
+  onEmailsOn,
+}: {
+  workspaceSlug: string;
+  address: string;
+  emailsOff: boolean;
+  onEmailsOn: () => void;
+}) {
+  const [state, formAction, pending] = useActionState<EmailTestResult | null, FormData>(async (previous, formData) => {
+    const result = await sendAlertEmailTest(previous, formData);
+    if (result.ok && result.turnedOn) onEmailsOn();
+    return result;
+  }, null);
+  const sent =
+    state?.ok === true && state.turnedOn
+      ? `Test email sent to ${address}. Your alert emails are now on, as each alert happens.`
+      : `Test email sent to ${address}.`;
   return (
     <form action={formAction} aria-label="Test alert email" className="space-y-2">
       <input type="hidden" name="workspace" value={workspaceSlug} />
       <p className="text-muted">
-        Alert emails go to {address} as each alert happens. Send a test to check that they arrive.
+        {emailsOff
+          ? `Your alert emails are off. Sending a test turns them on, as each alert happens, to ${address}.`
+          : `Alert emails go to ${address} as each alert happens. Send a test to check that they arrive.`}
       </p>
       <GuardedButton type="submit" unavailable={pending} className={buttonClass("raised")}>
-        {pending ? "Sending" : "Send a test email"}
+        {pending ? "Sending" : emailsOff ? "Turn on alert emails and send a test" : "Send a test email"}
       </GuardedButton>
-      <OutcomeAnnouncement outcome={outcomeOf(pending ? null : state, `Test email sent to ${address}.`)} className="text-sm" />
+      <OutcomeAnnouncement outcome={outcomeOf(pending ? null : state, sent)} className="text-sm" />
     </form>
   );
 }
