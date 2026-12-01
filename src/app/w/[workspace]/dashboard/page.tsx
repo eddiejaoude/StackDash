@@ -71,6 +71,7 @@ import { getActivityHeatmap } from "@/lib/data/heatmap";
 import { getHeadlineEvents, getHeadlineSnapshots } from "@/lib/data/headline";
 import { getTrendData, getTrendEventCounts, type TrendData } from "@/lib/data/trends";
 import { getUnacknowledgedSummary } from "@/lib/data/triggered-alerts";
+import { hasYearData } from "@/lib/data/year-review";
 import {
   appendScopeParams,
   buildScopeOptions,
@@ -162,21 +163,46 @@ async function DashboardPageContent({ params, searchParams }: PageProps<"/w/[wor
   const now = new Date();
   const reviewYear = latestCardYear(now);
 
+  // The year in review link waits on its own read behind its own boundary, so the header and the
+  // rest of the dashboard never wait for it (#704). It sits in the title's row, whose height is
+  // reserved for it (`min-h-10`, the link's height), so its arrival never moves the page: in
+  // `actions` it stacked as a row of its own below `sm` and pushed the dashboard down.
   return (
     <>
       <PageHeader
         title="Dashboard"
         description="Spend, usage, and allowances across every provider this workspace connects."
-        actions={
-          <Link href={yearInReviewPath(access.workspace.slug, reviewYear)} className={buttonClass("raised")}>
-            {isYearComplete(reviewYear, now) ? `Your ${reviewYear} in review` : `Your ${yearLabel(reviewYear, now)}`}
-          </Link>
+        titleAside={
+          <div className="flex min-h-10 items-center">
+            <Suspense fallback={null}>
+              <YearReviewLink
+                workspaceId={access.workspace.id}
+                href={yearInReviewPath(access.workspace.slug, reviewYear)}
+                year={reviewYear}
+                label={isYearComplete(reviewYear, now) ? `Your ${reviewYear} in review` : `Your ${yearLabel(reviewYear, now)}`}
+              />
+            </Suspense>
+          </div>
         }
       />
       <Suspense fallback={<DashboardSkeleton />}>
         <DashboardContent access={access} scope={scope} view={view} />
       </Suspense>
     </>
+  );
+}
+
+/**
+ * The link to the year in review, shown once the workspace stores an event or a snapshot dated in
+ * that year (#704): before then the page would have nothing on it. The year page itself stays
+ * reachable by its address and from the command palette.
+ */
+async function YearReviewLink({ workspaceId, href, year, label }: { workspaceId: string; href: string; year: number; label: string }) {
+  if (!(await hasYearData(workspaceId, year))) return null;
+  return (
+    <Link href={href} className={buttonClass("raised")}>
+      {label}
+    </Link>
   );
 }
 
