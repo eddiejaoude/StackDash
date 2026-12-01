@@ -445,6 +445,8 @@ export type SyncInput = Readonly<{
   cursor?: string;
   // Set only on the account's first sync: the first UTC date (`YYYY-MM-DD`) the adapter may
   // state a past day for (`AdapterMetric.forDate`), 62 days back (src/lib/adapters/backfill.ts).
+  // A later sync gets none, and may still restate a finished day over the same 62 days: validation
+  // applies that bound when this is absent (`pastDayIssues`, src/lib/adapters/metrics.ts).
   // Optional to use: an adapter that cannot read past days ignores it.
   backfillFrom?: string;
 }>;

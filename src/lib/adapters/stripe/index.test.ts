@@ -5,9 +5,10 @@ import {
   PermissionMissingError,
   RateLimitedError,
 } from "@/lib/adapters/errors";
+import { backfillFrom } from "@/lib/adapters/backfill";
 import { validateAdapterEvents } from "@/lib/adapters/events";
-import { checkAdapterDeclaration, checkWebhookOutcome, dashboardSpendAfterSync } from "@/lib/adapters/harness";
-import { validateAdapterMetrics } from "@/lib/adapters/metrics";
+import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "@/lib/adapters/harness";
+import { validateAdapterMetrics, type AdapterMetric } from "@/lib/adapters/metrics";
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential, type WebhookDescriptor, type WebhookRequest } from "@/lib/adapters/types";
 import { signStripeWebhook, STRIPE_SIGNATURE_HEADER, STRIPE_WEBHOOK_TOLERANCE_SECONDS, stripeAdapter, toActivityEvent } from "./index";
 // Fixtures are from documentation, not recorded: shaped after the sample responses and object
@@ -463,6 +464,176 @@ describe("stripeAdapter.sync", () => {
     expect(result.events).toHaveLength(10);
     expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.any(Object));
     expect(logger.warn).toHaveBeenCalledWith("stripe.events.truncated", expect.any(Object));
+  });
+
+  describe("on an account's first sync (backfillFrom)", () => {
+    const backfill = backfillFrom(now);
+    const seconds = (iso: string) => Date.parse(iso) / 1000;
+    const charge = (id: string, iso: string, amount: number, currency = "usd", feeMinor = 0) => ({
+      id,
+      amount,
+      created: seconds(iso),
+      currency,
+      fee_details: feeMinor === 0 ? [] : [{ amount: feeMinor, currency, type: "stripe_fee" }],
+      type: "charge",
+    });
+    const list = (data: readonly unknown[]): Route => ok({ object: "list", data, has_more: false });
+    // Each UTC date from `first` to `last`, both included.
+    const utcDates = (first: string, last: string) => {
+      const dates: string[] = [];
+      for (let at = Date.parse(`${first}T00:00:00Z`); at <= Date.parse(`${last}T00:00:00Z`); at += 86_400_000) {
+        dates.push(new Date(at).toISOString().slice(0, 10));
+      }
+      return dates;
+    };
+    const live = (metrics: readonly AdapterMetric[]) => metrics.filter((metric) => metric.forDate === undefined);
+    const onDay = (metrics: readonly AdapterMetric[], forDate: string) => amounts(metrics.filter((metric) => metric.forDate === forDate));
+    // `later`: a sync after the first, which has no backfillFrom.
+    const firstSync = async (balanceTransactions: Route, later = false) => {
+      const { fetch, calls } = fakeFetch({ "/v1/balance_transactions": balanceTransactions, "/v1/events": emptyList });
+      const { ctx, logger } = context(fetch);
+      const result = await stripeAdapter.sync(
+        { credential: credential(), externalAccountId: accountId, ...(later ? {} : { backfillFrom: backfill }) },
+        ctx,
+      );
+      return { calls, logger, result };
+    };
+
+    it("reads from 62 days back and states each day's revenue and fees per currency, leaving the live readings unchanged", async () => {
+      const { calls, result } = await firstSync(ok(balanceTransactionsFixture));
+
+      expect(backfill).toBe("2026-09-09");
+      expect(checkSyncResult(stripeAdapter, accountId, result, { backfillFrom: backfill })).toEqual([]);
+      const balanceCall = calls.find((call) => call.url.pathname === "/v1/balance_transactions");
+      expect(balanceCall?.url.searchParams.get("created[gte]")).toBe(String(seconds("2026-09-09T00:00:00Z")));
+      expect(amounts(live(result.metrics))).toEqual({
+        "stripe.fees.month.eur": 122,
+        "stripe.fees.month.jpy": 54,
+        "stripe.fees.month.usd": 298,
+        "stripe.revenue.month.eur": 3000,
+        "stripe.revenue.month.jpy": 1500,
+        "stripe.revenue.month.usd": 1000,
+        "stripe.fees.last_30_days.eur": 122,
+        "stripe.fees.last_30_days.jpy": 54,
+        "stripe.fees.last_30_days.usd": 473,
+        "stripe.revenue.last_30_days.eur": 3000,
+        "stripe.revenue.last_30_days.jpy": 1500,
+        "stripe.revenue.last_30_days.usd": 6000,
+      });
+
+      // Every day from backfillFrom to yesterday, each currency's revenue and fees, zero on a quiet day.
+      const past = result.metrics.filter((metric) => metric.forDate !== undefined);
+      expect([...new Set(past.map((metric) => metric.forDate))]).toEqual(utcDates("2026-09-09", "2026-11-09"));
+      expect(past).toHaveLength(62 * 3 * 2);
+      const quiet = { usd: 0, eur: 0, jpy: 0 };
+      const day = (fees: Partial<typeof quiet>, revenue: Partial<typeof quiet>) =>
+        Object.fromEntries(
+          (["eur", "jpy", "usd"] as const).flatMap((currency) => [
+            [`stripe.fees.month.${currency}`, { ...quiet, ...fees }[currency]],
+            [`stripe.revenue.month.${currency}`, { ...quiet, ...revenue }[currency]],
+          ]),
+        );
+      expect(onDay(past, "2026-09-09")).toEqual(day({}, {}));
+      expect(onDay(past, "2026-10-20")).toEqual(day({ usd: 175 }, { usd: 5000 }));
+      expect(onDay(past, "2026-11-02")).toEqual(day({ eur: 122 }, { eur: 3000 }));
+      // A day of refunds is revenue below zero.
+      expect(onDay(past, "2026-11-05")).toEqual(day({}, { usd: -1000 }));
+      expect(onDay(past, "2026-11-08")).toEqual(day({ usd: 200 }, {}));
+      // The transfer the same day is neither revenue nor a fee.
+      expect(onDay(past, "2026-11-09")).toEqual(day({ jpy: 54 }, { jpy: 1500 }));
+      expect(past.find((metric) => metric.forDate === "2026-10-20" && metric.metricKey === "stripe.revenue.month.usd")).toMatchObject({
+        kind: "revenue",
+        currency: "USD",
+        label: "Revenue net of refunds, 2026-10-20 (USD)",
+        retrievedAt: now,
+        timeframe: { type: "period", start: new Date("2026-10-20T00:00:00Z"), end: new Date("2026-10-21T00:00:00Z") },
+        provenance: { source: "provider_api", endpoint: "https://api.stripe.com/v1/balance_transactions" },
+      });
+      // Past days are never spend of the current billing period.
+      expect(dashboardSpendAfterSync(stripeAdapter, result.metrics, now)).toEqual(dashboardSpendAfterSync(stripeAdapter, live(result.metrics), now));
+    });
+
+    it("gives a currency seen only on past days this month's and the last 30 days' readings at zero", async () => {
+      const { result } = await firstSync(list([charge("txn_gbp", "2026-10-01T09:00:00Z", 2500, "gbp", 90)]));
+
+      expect(checkSyncResult(stripeAdapter, accountId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(amounts(live(result.metrics))).toEqual({
+        "stripe.fees.month.gbp": 0,
+        "stripe.revenue.month.gbp": 0,
+        "stripe.fees.last_30_days.gbp": 0,
+        "stripe.revenue.last_30_days.gbp": 0,
+      });
+      expect(onDay(result.metrics, "2026-10-01")).toEqual({ "stripe.fees.month.gbp": 90, "stripe.revenue.month.gbp": 2500 });
+    });
+
+    const monthOnly = { "stripe.fees.month.usd": 0, "stripe.revenue.month.usd": 900 };
+    it.each([
+      { boundary: "the oldest read inside the previous month", oldest: "2026-10-21T12:00:00Z", firstDay: "2026-10-22", liveAmounts: monthOnly },
+      { boundary: "the oldest read one second before the month began", oldest: "2026-10-31T23:59:59Z", firstDay: "2026-11-01", liveAmounts: monthOnly },
+      // This month is not whole, and a past day needs this month's reading: nothing is stated.
+      { boundary: "the oldest read at the month's first second", oldest: "2026-11-01T00:00:00Z", firstDay: null, liveAmounts: {} },
+      {
+        boundary: "the oldest read before the last 30 days began",
+        oldest: "2026-09-20T12:00:00Z",
+        firstDay: "2026-09-21",
+        liveAmounts: { ...monthOnly, "stripe.fees.last_30_days.usd": 0, "stripe.revenue.last_30_days.usd": 900 },
+      },
+      {
+        // The last 30 days and that day are dropped, but the oldest's currency still gets this month's keys at zero.
+        boundary: "a currency read only in a window left out",
+        oldest: "2026-10-21T12:00:00Z",
+        currency: "eur",
+        firstDay: "2026-10-22",
+        liveAmounts: { ...monthOnly, "stripe.fees.month.eur": 0, "stripe.revenue.month.eur": 0 },
+      },
+      // A later sync, without backfillFrom: the same rule, with no past days.
+      { boundary: "a later sync", oldest: "2026-10-21T12:00:00Z", later: true, firstDay: null, liveAmounts: monthOnly },
+    ])(
+      "at the page cap states only the days after the oldest transaction read, and the windows it covers ($boundary)",
+      async ({ oldest, currency = "usd", later = false, firstDay, liveAmounts }) => {
+        const from = later ? undefined : backfill;
+        let page = 0;
+        // Nine pages of today's charges, then the oldest; every page says there is more.
+        const pages: Route = () => {
+          page += 1;
+          const item =
+            page < 10 ? charge(`txn_today_${page}`, new Date(now.getTime() - page * 60_000).toISOString(), 100) : charge("txn_oldest", oldest, 100, currency);
+          return Response.json({ object: "list", data: [item], has_more: true });
+        };
+        const { calls, logger, result } = await firstSync(pages, later);
+
+        expect(calls.filter((call) => call.url.pathname === "/v1/balance_transactions")).toHaveLength(10);
+        expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.objectContaining({ oldestCreatedSeconds: seconds(oldest) }));
+        expect(checkSyncResult(stripeAdapter, accountId, result, from === undefined ? {} : { backfillFrom: from })).toEqual([]);
+        expect(amounts(live(result.metrics))).toEqual(liveAmounts);
+        const past = result.metrics.filter((metric) => metric.forDate !== undefined);
+        const dates = firstDay === null ? [] : utcDates(firstDay, "2026-11-09");
+        expect([...new Set(past.map((metric) => metric.forDate))]).toEqual(dates);
+        // Each stated day has every currency of this month's reading, at zero: only the oldest was before today.
+        const quietDay = Object.fromEntries(Object.keys(liveAmounts).filter((key) => key.includes(".month.")).map((key) => [key, 0]));
+        for (const date of dates) expect(onDay(past, date)).toEqual(quietDay);
+      },
+    );
+
+    it("leaves out, and logs, the fees of a day whose fees net to a credit, keeping its revenue", async () => {
+      const credit = { id: "txn_fee_credit", amount: 300, created: seconds("2026-10-15T10:00:00Z"), currency: "usd", fee_details: [], type: "stripe_fee" };
+      const { logger, result } = await firstSync(list([charge("txn_nov", "2026-11-03T10:00:00Z", 1000, "usd", 50), credit]));
+
+      expect(checkSyncResult(stripeAdapter, accountId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(onDay(result.metrics, "2026-10-15")).toEqual({ "stripe.revenue.month.usd": 0 });
+      expect(onDay(result.metrics, "2026-10-14")).toEqual({ "stripe.fees.month.usd": 0, "stripe.revenue.month.usd": 0 });
+      expect(logger.warn).toHaveBeenCalledWith("stripe.fees.net_credit", { forDate: "2026-10-15", currency: "USD" });
+    });
+
+    it("states no past fees when this month's fees net to a credit, since they have no live reading", async () => {
+      const credit = { id: "txn_fee_credit", amount: 300, created: seconds("2026-11-03T10:00:00Z"), currency: "usd", fee_details: [], type: "stripe_fee" };
+      const { logger, result } = await firstSync(list([credit, charge("txn_oct", "2026-10-15T10:00:00Z", 1000, "usd", 50)]));
+
+      expect(checkSyncResult(stripeAdapter, accountId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(result.metrics.filter((metric) => metric.kind === "verified_spend")).toEqual([]);
+      expect(onDay(result.metrics, "2026-10-15")).toEqual({ "stripe.revenue.month.usd": 1000 });
+      expect(logger.warn).toHaveBeenCalledWith("stripe.fees.net_credit", { window: "month", currency: "USD" });
+    });
   });
 
   it("throws auth revoked on 401", async () => {

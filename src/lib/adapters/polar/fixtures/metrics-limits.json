@@ -1,0 +1,10 @@
+{
+  "min_date": "2023-01-01",
+  "intervals": {
+    "hour": { "min_days": 0, "max_days": 7 },
+    "day": { "min_days": 0, "max_days": 366 },
+    "week": { "min_days": 14, "max_days": 371 },
+    "month": { "min_days": 60, "max_days": 1460 },
+    "year": { "min_days": 366, "max_days": 3650 }
+  }
+}

@@ -420,6 +420,20 @@ function addTo(totals: Map<string, Totals>, currency: string, field: keyof Total
  * Per currency, never across currencies. Stripe amounts are already integers in the smallest
  * currency unit, so they are summed exactly as bigints and nothing is rounded.
  */
+function addTransaction(totals: Map<string, Totals>, transaction: BalanceTransaction): void {
+  for (const detail of transaction.fee_details) {
+    if (FEE_DETAIL_TYPES[detail.type] === true) {
+      addTo(totals, detail.currency, "feesMinor", BigInt(detail.amount));
+    }
+  }
+  if (FEE_TRANSACTION_TYPES[transaction.type] === true) {
+    addTo(totals, transaction.currency, "feesMinor", -BigInt(transaction.amount));
+  }
+  if (REVENUE_TRANSACTION_TYPES[transaction.type] === true) {
+    addTo(totals, transaction.currency, "revenueMinor", BigInt(transaction.amount));
+  }
+}
+
 function totalsByCurrency(transactions: readonly BalanceTransaction[], window: MetricWindow): Map<string, Totals> {
   const totals = new Map<string, Totals>();
   const startMs = window.start.getTime();
@@ -427,19 +441,31 @@ function totalsByCurrency(transactions: readonly BalanceTransaction[], window: M
   for (const transaction of transactions) {
     const createdMs = transaction.created * 1000;
     if (createdMs < startMs || createdMs > endMs) continue;
-    for (const detail of transaction.fee_details) {
-      if (FEE_DETAIL_TYPES[detail.type] === true) {
-        addTo(totals, detail.currency, "feesMinor", BigInt(detail.amount));
-      }
-    }
-    if (FEE_TRANSACTION_TYPES[transaction.type] === true) {
-      addTo(totals, transaction.currency, "feesMinor", -BigInt(transaction.amount));
-    }
-    if (REVENUE_TRANSACTION_TYPES[transaction.type] === true) {
-      addTo(totals, transaction.currency, "revenueMinor", BigInt(transaction.amount));
-    }
+    addTransaction(totals, transaction);
   }
   return totals;
+}
+
+type PastDay = { forDate: string; start: Date; end: Date; totals: Map<string, Totals> };
+
+/**
+ * Each whole UTC day from `firstDayMs` to the day before `now`, with its totals by the rules of
+ * `totalsByCurrency`, in one pass over the transactions. A day without transactions is still a
+ * day: its currencies are stated as zero, so the headline sees every day of the month covered.
+ */
+function pastDays(transactions: readonly BalanceTransaction[], firstDayMs: number, now: Date): PastDay[] {
+  const todayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const days = new Map<number, PastDay>();
+  for (let startMs = firstDayMs; startMs < todayMs; startMs += DAY_MS) {
+    const start = new Date(startMs);
+    days.set(startMs, { forDate: start.toISOString().slice(0, 10), start, end: new Date(startMs + DAY_MS), totals: new Map() });
+  }
+  for (const transaction of transactions) {
+    const createdMs = transaction.created * 1000;
+    const day = days.get(createdMs - (createdMs % DAY_MS));
+    if (day !== undefined) addTransaction(day.totals, transaction);
+  }
+  return [...days.values()];
 }
 
 function toSafeMinor(amountMinor: bigint): number {
@@ -451,50 +477,83 @@ function toSafeMinor(amountMinor: bigint): number {
   return Number(amountMinor);
 }
 
+/**
+ * What a balance transaction read covers, past `now`'s windows:
+ * - `backfillFrom`: an account's first sync (`SyncInput.backfillFrom`), which states each whole UTC
+ *   day from it to yesterday as a daily amount of this month's keys (docs/adapters.md, "Past days
+ *   on the first sync").
+ * - `stoppedAtMs`: the `created` time of the oldest transaction read, when the read stopped at the
+ *   page cap. Pages are newest first, so every transaction after it was read, and only a window or
+ *   day starting after it is complete; the rest are left out rather than understated.
+ */
+export type MoneyCoverage = Readonly<{ backfillFrom?: string | undefined; stoppedAtMs?: number | undefined }>;
+
 export function moneyMetrics(
   transactions: readonly BalanceTransaction[],
   now: Date,
   externalAccountId: string,
   ctx: AdapterContext,
+  { backfillFrom, stoppedAtMs }: MoneyCoverage = {},
 ): AdapterMetric[] {
-  const windows = metricWindows(now);
-  const perWindow = windows.map((window) => ({ window, totals: totalsByCurrency(transactions, window) }));
-  // A currency active in either window gets both windows, zero where nothing happened.
-  const currencies = [...new Set(perWindow.flatMap(({ totals }) => [...totals.keys()]))].sort();
+  const complete = (start: Date) => stoppedAtMs === undefined || start.getTime() > stoppedAtMs;
+  const allWindows = metricWindows(now).map((window) => ({ window, totals: totalsByCurrency(transactions, window) }));
+  // A past day is a daily amount of this month's keys, so it needs this month's reading.
+  const allDays =
+    backfillFrom === undefined || !allWindows.some(({ window }) => window.key === "month" && complete(window.start))
+      ? []
+      : pastDays(transactions, Date.parse(`${backfillFrom}T00:00:00.000Z`), now);
+  // A currency active in any window or past day gets every window, zero where nothing happened,
+  // so each past day has its key's live reading in the batch. A window or day the read stopped
+  // partway through still proves its currencies active, so they are taken before it is dropped:
+  // otherwise a currency's keys would come and go with where the page cap fell.
+  const currencies = [...new Set([...allWindows, ...allDays].flatMap(({ totals }) => [...totals.keys()]))].sort();
+  const perWindow = allWindows.filter(({ window }) => complete(window.start));
+  const days = allDays.filter((day) => complete(day.start));
   const provenance = { source: "provider_api", endpoint: BALANCE_TRANSACTIONS_URL } as const;
   const metrics: AdapterMetric[] = [];
 
-  for (const { window, totals } of perWindow) {
-    const timeframe = { type: "period", start: window.start, end: window.end } as const;
+  // Live readings first: a past day's fees are stated only when this month's are.
+  const spans = [
+    ...perWindow.map(({ window, totals }) => ({ ...window, totals, forDate: undefined })),
+    ...days.map((day) => ({ ...day, key: "month" as const, label: day.forDate })),
+  ];
+  const liveFees = new Set<string>();
+  for (const { key, label, start, end, totals, forDate } of spans) {
+    const timeframe = { type: "period", start, end } as const;
+    const past = forDate === undefined ? {} : { forDate };
     for (const currency of currencies) {
       const { feesMinor, revenueMinor } = totals.get(currency) ?? { feesMinor: 0n, revenueMinor: 0n };
-      const suffix = `${window.key}.${currency.toLowerCase()}`;
+      const suffix = `${key}.${currency.toLowerCase()}`;
+      const feesKey = `stripe.fees.${suffix}`;
       // Fee credits are netted into the total; a net credit cannot be shown as spend.
-      if (feesMinor >= 0n) {
+      if (feesMinor < 0n) {
+        ctx.logger.warn("stripe.fees.net_credit", forDate === undefined ? { window: key, currency } : { forDate, currency });
+      } else if (forDate === undefined || liveFees.has(feesKey)) {
+        if (forDate === undefined) liveFees.add(feesKey);
         metrics.push({
           kind: "verified_spend",
-          metricKey: `stripe.fees.${suffix}`,
-          label: `Stripe fees, ${window.label} (${currency})`,
+          metricKey: feesKey,
+          label: `Stripe fees, ${label} (${currency})`,
           timeframe,
           externalAccountId,
           retrievedAt: now,
           provenance,
           amountMinor: toSafeMinor(feesMinor),
           currency,
+          ...past,
         });
-      } else {
-        ctx.logger.warn("stripe.fees.net_credit", { window: window.key, currency });
       }
       metrics.push({
         kind: "revenue",
         metricKey: `stripe.revenue.${suffix}`,
-        label: `Revenue net of refunds, ${window.label} (${currency})`,
+        label: `Revenue net of refunds, ${label} (${currency})`,
         timeframe,
         externalAccountId,
         retrievedAt: now,
         provenance,
         amountMinor: toSafeMinor(revenueMinor),
         currency,
+        ...past,
       });
     }
   }
@@ -504,12 +563,15 @@ export function moneyMetrics(
 async function syncMoney(
   credential: OAuthCredential,
   externalAccountId: string,
+  backfillFrom: string | undefined,
   ctx: AdapterContext,
 ): Promise<AdapterMetric[]> {
   const now = ctx.now();
-  const windowStartMs = Math.min(...metricWindows(now).map((window) => window.start.getTime()));
+  const starts = metricWindows(now).map((window) => window.start.getTime());
+  // The first sync reads from 00:00 UTC on `backfillFrom` too, within the same page cap.
+  if (backfillFrom !== undefined) starts.push(Date.parse(`${backfillFrom}T00:00:00.000Z`));
   // Totals cover whole windows, so every sync reads the window again; no cursor here.
-  const params = new URLSearchParams({ "created[gte]": String(Math.floor(windowStartMs / 1000)) });
+  const params = new URLSearchParams({ "created[gte]": String(Math.floor(Math.min(...starts) / 1000)) });
   const { items, truncated } = await listPages(
     ctx,
     credential,
@@ -518,12 +580,20 @@ async function syncMoney(
     stripeListSchema(BalanceTransactionSchema),
     "balance_read",
   );
+  // "The transactions return in sorted order, with the most recent transactions appearing first"
+  // (API reference, List all balance transactions), so the last one read is the oldest.
+  const oldest = items.at(-1);
   if (truncated) {
-    // Partial totals would understate fees and revenue, so none are reported.
-    ctx.logger.warn("stripe.balance_transactions.truncated", { maxPages: MAX_PAGES, pageLimit: PAGE_LIMIT });
-    return [];
+    // Only the windows and days after the oldest transaction read are complete; partial totals
+    // would understate fees and revenue, so the others are not reported.
+    ctx.logger.warn("stripe.balance_transactions.truncated", {
+      maxPages: MAX_PAGES,
+      pageLimit: PAGE_LIMIT,
+      ...(oldest === undefined ? {} : { oldestCreatedSeconds: oldest.created }),
+    });
   }
-  return moneyMetrics(items, now, externalAccountId, ctx);
+  const stoppedAtMs = truncated ? (oldest?.created ?? Number.POSITIVE_INFINITY) * 1000 : undefined;
+  return moneyMetrics(items, now, externalAccountId, ctx, { backfillFrom, stoppedAtMs });
 }
 
 function parseObject<T>(schema: z.ZodType<T>, value: unknown, eventType: string): T {
@@ -953,7 +1023,7 @@ export const stripeAdapter: ProviderAdapter = {
       throw new Error("Stripe sync was asked for an account this credential does not belong to");
     }
     const [money, timeline] = await Promise.all([
-      settle(syncMoney(input.credential, input.externalAccountId, ctx)),
+      settle(syncMoney(input.credential, input.externalAccountId, input.backfillFrom, ctx)),
       settle(syncEvents(input.credential, input.externalAccountId, input.cursor, ctx)),
     ]);
 

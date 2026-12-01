@@ -74,7 +74,9 @@ const CODE_VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
 // One page each; the bounds keep a sync's request count fixed (docs/providers/posthog.md, Rate limits).
 const ORGANIZATION_PAGE_LIMIT = 100;
 export const MAX_SIGNUP_PROJECTS = 20;
-// The first sync reports this many completed UTC days; later syncs report only new ones.
+// Signup events, and the signup query when the sync runner passes no `backfillFrom`, reach back
+// this many completed UTC days; only yesterday is stored as a reading then. Later syncs report only
+// new days.
 export const SIGNUP_BACKFILL_DAYS = 7;
 // PostHog's own billing alert levels: emails at 80 and 100 percent (Billing limits and alerts).
 export const NEAR_LIMIT_RATIO = 0.8;
@@ -521,7 +523,10 @@ const achievements: readonly Achievement[] = [
   },
 ];
 
-/** The organization's signups on its latest reported day, summed across the queried projects. */
+/**
+ * The organization's signups on one reported UTC day, summed across the queried projects. Stored
+ * on the day after it, as a live sync then reads it.
+ */
 export function signupMetric(
   days: readonly SignupDay[],
   date: string,
@@ -548,17 +553,48 @@ export function signupMetric(
  * People created per UTC day in [from, to). Persons are created when PostHog first identifies
  * someone (the default `identified_only` person profiles), which is the signup signal. Date literals
  * name UTC explicitly: HogQL parses them in the project's timezone otherwise (SQL, Supported
- * ClickHouse functions). The dates are StackDash's own, never user input.
+ * ClickHouse functions). The dates are StackDash's own, never user input. The limit is the number
+ * of days asked for, one row each at most, so no day with signups is cut off.
  */
 function signupQuery(from: string, to: string): string {
+  const days = (Date.parse(`${to}T00:00:00.000Z`) - Date.parse(`${from}T00:00:00.000Z`)) / DAY_MS;
   return [
     "SELECT toDate(toTimeZone(created_at, 'UTC')) AS day, count() AS signups",
     "FROM persons",
     `WHERE created_at >= toDateTime('${from} 00:00:00', 'UTC') AND created_at < toDateTime('${to} 00:00:00', 'UTC')`,
     "GROUP BY day",
     "ORDER BY day",
-    `LIMIT ${SIGNUP_BACKFILL_DAYS}`,
+    `LIMIT ${days}`,
   ].join("\n");
+}
+
+/**
+ * The signups of each UTC day from `from` to the day before `latest`, each a finished day stated
+ * for the day after it (`forDate`), as the live sync on that day would have stored it
+ * (docs/adapters.md, "Past days on the first sync"). A day with no row is a reading of 0.
+ */
+function pastSignupMetrics(
+  days: readonly SignupDay[],
+  from: string,
+  latest: string,
+  externalAccountId: string,
+  retrievedAt: Date,
+  region: Region,
+): AdapterMetric[] {
+  const byDate = new Map<string, SignupDay[]>();
+  for (const day of days) {
+    const list = byDate.get(day.date);
+    if (list === undefined) byDate.set(day.date, [day]);
+    else list.push(day);
+  }
+  const metrics: AdapterMetric[] = [];
+  const latestStart = Date.parse(`${latest}T00:00:00.000Z`);
+  for (let start = Date.parse(`${from}T00:00:00.000Z`); start < latestStart; start += DAY_MS) {
+    const date = utcDate(start);
+    const metric = signupMetric(byDate.get(date) ?? [], date, externalAccountId, retrievedAt, region);
+    metrics.push({ ...metric, forDate: utcDate(start + DAY_MS) });
+  }
+  return metrics;
 }
 
 type SignupRead = { days: SignupDay[]; complete: boolean; gaps: PermissionMissingError[] };
@@ -784,7 +820,7 @@ export const postHogAdapter: ProviderAdapter = {
     return SCOPES.filter((scope) => !grant.scopes.includes(scope));
   },
 
-  async sync({ credential, externalAccountId, cursor }: SyncInput, ctx): Promise<SyncResult> {
+  async sync({ credential, externalAccountId, cursor, backfillFrom }: SyncInput, ctx): Promise<SyncResult> {
     const region = regionOf(credential);
     const origin = REGION_ORIGINS[region];
     const retrievedAt = ctx.now();
@@ -822,19 +858,27 @@ export const postHogAdapter: ProviderAdapter = {
       partialErrors.push(gap);
     }
 
-    // Signups for every completed UTC day not reported yet, at most SIGNUP_BACKFILL_DAYS back.
+    // Signups for every completed UTC day not reported yet: from `backfillFrom` on an account's
+    // first sync, else at most SIGNUP_BACKFILL_DAYS back.
     const todayStart = Math.floor(retrievedAt.getTime() / DAY_MS) * DAY_MS;
     const yesterday = utcDate(todayStart - DAY_MS);
+    const eventsFrom = utcDate(todayStart - SIGNUP_BACKFILL_DAYS * DAY_MS);
     const through = readCursor(cursor, ctx);
-    const earliest = todayStart - SIGNUP_BACKFILL_DAYS * DAY_MS;
+    const earliest = backfillFrom === undefined ? todayStart - SIGNUP_BACKFILL_DAYS * DAY_MS : Date.parse(`${backfillFrom}T00:00:00.000Z`);
     const fromMs = through === undefined ? earliest : Math.max(earliest, Date.parse(`${through}T00:00:00.000Z`) + DAY_MS);
     let nextCursor = cursor;
     if (fromMs < todayStart) {
-      const signups = await readSignups(ctx, credential, origin, externalAccountId, utcDate(fromMs), utcDate(todayStart));
+      const from = utcDate(fromMs);
+      const signups = await readSignups(ctx, credential, origin, externalAccountId, from, utcDate(todayStart));
       partialErrors.push(...signups.gaps);
       if (signups.complete) {
-        events.push(...signupEvents(signups.days, externalAccountId, region));
+        // Events keep their 7 day window whatever the readings reach back to: the 62 days decided
+        // for first syncs cover readings, not the timeline (#710, event lookback is #724).
+        events.push(...signupEvents(signups.days.filter((day) => day.date >= eventsFrom), externalAccountId, region));
         metrics.push(signupMetric(signups.days, yesterday, externalAccountId, retrievedAt, region));
+        if (backfillFrom !== undefined) {
+          metrics.push(...pastSignupMetrics(signups.days, from, yesterday, externalAccountId, retrievedAt, region));
+        }
         nextCursor = JSON.stringify({ v: 1, through: yesterday });
       }
     }

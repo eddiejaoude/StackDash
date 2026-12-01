@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { backfillFrom as backfillStart } from "./backfill";
 import {
   AdapterScopedKeySchema,
   issuesFromZod,
@@ -70,9 +71,10 @@ const baseShape = {
   retrievedAt: z.date(),
   provenance: ProvenanceSchema,
   resetsAt: z.date().optional(),
-  // The UTC day a past reading is for, stated only on an account's first sync (#706): stored as
-  // that day's snapshot instead of the day it was read. The shapes it may take are checked by
-  // `validateAdapterMetrics` and documented in docs/adapters.md, "Past days on the first sync".
+  // The UTC day a past reading is for (#706): stored as that day's snapshot instead of the day it
+  // was read. Stated on an account's first sync, and a finished day on any sync. The shapes it may
+  // take are checked by `validateAdapterMetrics` and documented in docs/adapters.md, "Past days on
+  // the first sync".
   forDate: z.iso.date().optional(),
 };
 
@@ -157,8 +159,9 @@ export type Provenance = z.infer<typeof ProvenanceSchema>;
 export type MetricValidationOptions = Readonly<{
   /**
    * The first UTC date (`YYYY-MM-DD`) a past day may be stated for (`backfillFrom`,
-   * src/lib/adapters/backfill.ts). Set only on an account's first sync: without it, a metric with
-   * `forDate` fails the batch.
+   * src/lib/adapters/backfill.ts). Set only on an account's first sync: without it, only a finished
+   * day may set `forDate`, from the same 62 days before its `retrievedAt`, and any other past day
+   * fails the batch.
    */
   backfillFrom?: string | undefined;
 }>;
@@ -221,6 +224,12 @@ function utcDay(at: Date): string {
 /**
  * The rules a past day (`forDate`) must keep, so every reader of the history can tell it from a
  * live reading (docs/adapters.md, "Past days on the first sync"):
+ * - Only a first sync states a daily amount or a point. A finished day is the reading its live form
+ *   stores on `forDate`, so any sync may state one again, as a correction of that day (GitHub's
+ *   daily spend, which late usage changes). On a later sync, when the batch holds a live reading of
+ *   the same account and key, that reading must be a finished day of the same kind and currency or
+ *   unit too: a later sync's past day replaces a stored row, and this keeps that row of its own
+ *   shape, never a running total's day replaced by one day's amount.
  * - It is stored on its own day (`toSnapshotRow`), so no live reading of its account and key is
  *   stored on that day, and no other past day of the batch states the same account, key, and day:
  *   either would replace the other without a word.
@@ -244,12 +253,14 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
   for (const { index, metric } of entries) {
     const { forDate } = metric;
     if (forDate === undefined) continue;
-    if (backfillFrom === undefined) {
-      issues.push({ index, path: "forDate", message: "a past day is stated only on an account's first sync" });
+    const shape = pastDayShape(metric, forDate);
+    if (backfillFrom === undefined && shape !== "finished_day") {
+      issues.push({ index, path: "forDate", message: "only a finished day is stated after an account's first sync" });
       continue;
     }
-    if (forDate < backfillFrom || forDate >= utcDay(metric.retrievedAt)) {
-      issues.push({ index, path: "forDate", message: `must fall from ${backfillFrom} to the UTC day before retrievedAt` });
+    const from = backfillFrom ?? backfillStart(metric.retrievedAt);
+    if (forDate < from || forDate >= utcDay(metric.retrievedAt)) {
+      issues.push({ index, path: "forDate", message: `must fall from ${from} to the UTC day before retrievedAt` });
     }
     const stored = storedOn(metric, forDate);
     if (liveDays.has(stored)) {
@@ -261,7 +272,6 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
     if (metric.kind === "included_allowance" || metric.kind === "remaining_allowance") {
       issues.push({ index, path: "kind", message: "an allowance is never stated for a past day" });
     }
-    const shape = pastDayShape(metric, forDate);
     if (shape === null) {
       issues.push({
         index,
@@ -270,7 +280,19 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
       });
       continue;
     }
-    if (shape === "finished_day") continue;
+    if (shape === "finished_day") {
+      if (backfillFrom === undefined) {
+        const reading = live.find((other) => other.externalAccountId === metric.externalAccountId && other.metricKey === metric.metricKey);
+        if (reading !== undefined && (measureOf(reading) !== measureOf(metric) || pastDayShape(reading, utcDay(reading.retrievedAt)) !== "finished_day")) {
+          issues.push({
+            index,
+            path: "timeframe",
+            message: "after an account's first sync, a finished day's live reading must be a finished day of the same kind and currency or unit",
+          });
+        }
+      }
+      continue;
+    }
     const counterpart = live.find(
       (other) => other.externalAccountId === metric.externalAccountId && other.metricKey === metric.metricKey && measureOf(other) === measureOf(metric),
     );

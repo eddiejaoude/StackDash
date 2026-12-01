@@ -2,9 +2,12 @@ import { createVerify, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { evaluateAchievements } from "@/lib/achievements/evaluate";
-import { toSnapshotRow } from "@/lib/jobs/ingest";
+import { checkedRows } from "@/lib/alerts/anomaly";
+import { ingestSyncResult, toSnapshotRow } from "@/lib/jobs/ingest";
+import { MemoryJobStore } from "@/lib/jobs/memory-store";
 import { TICK_BUDGET_MS, TICK_LEASE_SECONDS } from "@/lib/jobs/runner";
 import { achievementRuleMetricKey } from "../achievements";
+import { backfillFrom } from "../backfill";
 import { AuthRevokedError, InvalidResponseError, PermissionMissingError, ProviderUnavailableError, RateLimitedError } from "../errors";
 import { validateAdapterEvents } from "../events";
 import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "../harness";
@@ -559,10 +562,9 @@ describe("sync", () => {
   });
 
   it("counts GitHub spend once on the dashboard: each product's month, not its SKU rows and daily spend again", async () => {
-    // billing-usage.json's one day, read while that day is still open, so the dashboard would count
-    // the day's spend beside the month if nothing dropped it as part of the month.
-    const openDay = new Date("2026-10-30T12:00:00Z");
-    const result = await githubAdapter.sync(syncInput(), harness({}, { now: openDay }).ctx);
+    // billing-usage.json's one day, read the day after it: the live daily spend row, which the
+    // dashboard must not count beside the month it lies in.
+    const result = await githubAdapter.sync(syncInput(), harness().ctx);
     // Every level GitHub reports the same money at: the product month, each SKU, and the day.
     const spend = result.metrics.filter((item) => item.kind === "verified_spend");
     expect(Object.fromEntries(spend.map((item) => [item.metricKey, "amountMinor" in item ? item.amountMinor : null]))).toEqual({
@@ -583,7 +585,7 @@ describe("sync", () => {
     // add 1.00 USD: 902. The SKU rows (800) and the day (96) again would show 1798.
     const MONTH_MINOR = 802 + 100;
     const once = [{ currency: "USD", verifiedMinor: MONTH_MINOR, estimatedMinor: null }];
-    expect(dashboardSpendAfterSync(githubAdapter, result.metrics, openDay)).toEqual({ provider: once, totals: once });
+    expect(dashboardSpendAfterSync(githubAdapter, result.metrics, NOW)).toEqual({ provider: once, totals: once });
   });
 
   it("emits daily stars, milestones, and new forks after the first sync, with no fork owner data", async () => {
@@ -830,12 +832,139 @@ describe("sync", () => {
       { year: 2027, month: 1 },
     ]);
 
-    const { ctx, callsTo } = harness({}, { now: new Date("2026-11-02T08:00:00Z") });
+    // `/usage` answers with the requested month's days only.
+    const { ctx, callsTo } = harness(
+      { [`GET ${api(`${orgBilling}/usage`)}`]: (call) => Response.json(call.url.searchParams.get("month") === "10" ? billingUsage : { usageItems: [] }) },
+      { now: new Date("2026-11-02T08:00:00Z") },
+    );
     const result = await githubAdapter.sync(syncInput(), ctx);
     expect(
       callsTo("GET", api(`${orgBilling}/usage/summary`)).map((call) => call.url.searchParams.get("month")),
     ).toEqual(["10", "11"]);
     expect(validateAdapterMetrics("github", result.metrics).ok).toBe(true);
+  });
+});
+
+describe("sync: daily spend, one row per UTC day", () => {
+  const DAILY = "github.daily_spend.actions";
+  const usageRoute = `GET ${api(`${orgBilling}/usage`)}`;
+  // A `/usage` line item as GitHub's reference shapes it (billing-usage.json), with a synthetic date and amount.
+  const item = (date: string, netAmount: number) => ({
+    ...billingUsage.usageItems[0],
+    date,
+    grossAmount: netAmount,
+    discountAmount: 0,
+    netAmount,
+  });
+  const usage = (...items: readonly unknown[]) => json({ usageItems: items });
+  // NOW is 2026-10-31T12:00Z: three finished days of October, the 28th in two items, and today still open.
+  const october = [item("2026-10-28", 0.5), item("2026-10-28", 0.25), item("2026-10-29", 1.2), item("2026-10-30", 0.96), item("2026-10-31", 0.3)];
+  const dailyOf = (metrics: readonly AdapterMetric[]) =>
+    metrics.flatMap((entry) =>
+      entry.metricKey === DAILY && entry.kind === "verified_spend" && entry.timeframe.type === "period"
+        ? [{ day: entry.timeframe.start.toISOString().slice(0, 10), forDate: entry.forDate, amountMinor: entry.amountMinor }]
+        : [],
+    );
+
+  it("states each finished day on the day after it, yesterday as the live reading, and leaves today out", async () => {
+    const { ctx } = harness({ [usageRoute]: usage(...october) });
+    const result = await githubAdapter.sync(syncInput(), ctx);
+
+    expect(dailyOf(result.metrics)).toEqual([
+      { day: "2026-10-28", forDate: "2026-10-29", amountMinor: 75 },
+      { day: "2026-10-29", forDate: "2026-10-30", amountMinor: 120 },
+      { day: "2026-10-30", forDate: undefined, amountMinor: 96 },
+    ]);
+    // Every sync states them, not only the first: no backfillFrom.
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result)).toEqual([]);
+  });
+
+  it("states the previous month's last day live on the 1st (boundary: month rollover)", async () => {
+    const rollover = new Date("2026-11-01T00:10:00Z");
+    const { ctx } = harness({
+      [usageRoute]: (call) =>
+        call.url.searchParams.get("month") === "10"
+          ? Response.json({ usageItems: [item("2026-10-30", 0.96), item("2026-10-31", 0.4)] })
+          : Response.json({ usageItems: [item("2026-11-01", 0.1)] }),
+    }, { now: rollover });
+    const result = await githubAdapter.sync(syncInput(), ctx);
+
+    expect(dailyOf(result.metrics)).toEqual([
+      { day: "2026-10-30", forDate: "2026-10-31", amountMinor: 96 },
+      { day: "2026-10-31", forDate: undefined, amountMinor: 40 },
+    ]);
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result)).toEqual([]);
+  });
+
+  it("stores one row per day across daily syncs, and unusual day checks read only the days no month to date holds", async () => {
+    const store = new MemoryJobStore(() => NOW);
+    const connection = { id: "conn-1", workspace_id: "ws-1" };
+    const account = { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null };
+    const firstSyncAt = new Date("2026-10-29T12:00:00Z");
+    // What `/usage` holds so far, today's open day included: each sync reads its months' items up to its own day.
+    const items = [item("2026-10-27", 0.4), ...october.slice(0, 4), item("2026-10-31", 0.4), item("2026-11-01", 0.1)];
+    const syncAndStore = async (at: Date) => {
+      const today = at.toISOString().slice(0, 10);
+      const route = (call: Call) =>
+        Response.json({ usageItems: items.filter((entry) => Number(entry.date.slice(5, 7)) === Number(call.url.searchParams.get("month")) && entry.date <= today) });
+      const result = await githubAdapter.sync(syncInput(), harness({ [usageRoute]: route }, { now: at }).ctx);
+      // Validated as the sync runner does: backfillFrom on the account's first sync only.
+      const firstSync = at === firstSyncAt;
+      const validated = validateAdapterMetrics("github", result.metrics, firstSync ? { backfillFrom: backfillFrom(at) } : {});
+      if (!validated.ok) throw new Error(JSON.stringify(validated.issues));
+      const synced = { ...account, first_synced_at: firstSync ? null : firstSyncAt.toISOString() };
+      await ingestSyncResult({ store, provider: "github", connection, account: synced, metrics: validated.items, events: [], cursor: undefined, syncedAt: at });
+    };
+    const stored = (key: string) =>
+      store.snapshots
+        .filter((row) => row.metric_key === key)
+        .map((row) => [row.snapshot_date, row.period_start, row.amount_minor])
+        .sort();
+
+    // The first sync on the 29th, then one a day through the 1st.
+    await syncAndStore(firstSyncAt);
+    await syncAndStore(new Date("2026-10-30T12:00:00Z"));
+    await syncAndStore(new Date("2026-10-31T12:00:00Z"));
+    expect(stored(DAILY)).toEqual([
+      ["2026-10-28", "2026-10-27T00:00:00.000Z", 40],
+      ["2026-10-29", "2026-10-28T00:00:00.000Z", 75],
+      ["2026-10-30", "2026-10-29T00:00:00.000Z", 120],
+      ["2026-10-31", "2026-10-30T00:00:00.000Z", 96],
+    ]);
+
+    // An hour later GitHub has late usage for the 29th: a second sync of the day replaces its row.
+    items.push(item("2026-10-29", 0.3));
+    await syncAndStore(new Date("2026-10-31T13:00:00Z"));
+    await syncAndStore(new Date("2026-11-01T00:10:00Z"));
+    expect(stored(DAILY)).toEqual([
+      ["2026-10-28", "2026-10-27T00:00:00.000Z", 40],
+      ["2026-10-29", "2026-10-28T00:00:00.000Z", 75],
+      ["2026-10-30", "2026-10-29T00:00:00.000Z", 150],
+      ["2026-10-31", "2026-10-30T00:00:00.000Z", 96],
+      ["2026-11-01", "2026-10-31T00:00:00.000Z", 40],
+    ]);
+    // Each sync stores its month to date, so a day row from the 29th to the 31st lies inside the
+    // month row beside it. On the 1st only November's month row is stored: October's, read for late
+    // usage on the same key and day, is lost (#732).
+    expect(stored("github.spend.actions").map(([date, start]) => [date, start])).toEqual([
+      ["2026-10-29", "2026-10-01T00:00:00.000Z"],
+      ["2026-10-30", "2026-10-01T00:00:00.000Z"],
+      ["2026-10-31", "2026-10-01T00:00:00.000Z"],
+      ["2026-11-01", "2026-11-01T00:00:00.000Z"],
+    ]);
+
+    // Unusual day checks read a day row only where no month to date of its month is stored beside
+    // it: the 27th, from before the first sync, and the 31st, stored on the 1st beside November's
+    // month (month rollover). The 28th to the 30th are read through the month to date, as a day
+    // inside the month always was, so this is not every stored day.
+    const checked = checkedRows(await store.listAnomalySnapshots("ws-1", "2026-10-01", "2026-11-01"), [], githubAdapter.dailyTotals ?? []);
+    expect(checked.filter((row) => row.metric_key === DAILY).map((row) => row.snapshot_date)).toEqual(["2026-10-28", "2026-11-01"]);
+    expect(checked.filter((row) => row.metric_key === "github.spend.actions").map((row) => row.snapshot_date)).toEqual([
+      "2026-10-29",
+      "2026-10-30",
+      "2026-10-31",
+      "2026-11-01",
+    ]);
   });
 });
 

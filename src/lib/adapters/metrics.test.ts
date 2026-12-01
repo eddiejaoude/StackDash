@@ -203,12 +203,63 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
   });
 
   it.each([
+    // The live reading of a sync on 2026-10-31 is the 30th, so the finished day it restates is the 29th.
+    { name: "a finished day on a later sync, beside its live reading", metrics: [{ ...liveSignups, timeframe: dayOf("2026-10-30") }, finishedDay] },
+    { name: "a finished day on a later sync, 62 days back (boundary)", metrics: [{ ...finishedDay, forDate: "2026-08-30", timeframe: dayOf("2026-08-29") }] },
+    { name: "a finished day on a later sync, the day before it was read (boundary)", metrics: [finishedDay] },
+  ])("accepts $name, with no backfillFrom", ({ metrics }) => {
+    expect(validateAdapterMetrics("resend", metrics)).toEqual({ ok: true, items: metrics });
+  });
+
+  it.each([
     {
-      name: "a past day when backfillFrom is unset (not the account's first sync)",
+      name: "a daily amount when backfillFrom is unset (not the account's first sync)",
       metrics: [verifiedSpend, dailyAmount],
       options: {},
       path: "forDate",
-      message: "a past day is stated only on an account's first sync",
+      message: "only a finished day is stated after an account's first sync",
+    },
+    {
+      name: "a point when backfillFrom is unset (not the account's first sync)",
+      metrics: [liveStars, pastStars],
+      options: {},
+      path: "forDate",
+      message: "only a finished day is stated after an account's first sync",
+    },
+    {
+      name: "a finished day on a later sync, 63 days back (boundary)",
+      metrics: [{ ...finishedDay, forDate: "2026-08-29", timeframe: dayOf("2026-08-28") }],
+      options: {},
+      path: "forDate",
+      message: "must fall from 2026-08-30 to the UTC day before retrievedAt",
+    },
+    {
+      name: "a finished day on a later sync, for the day it was read (boundary: not a past day)",
+      metrics: [{ ...finishedDay, forDate: "2026-10-31", timeframe: dayOf("2026-10-30") }],
+      options: {},
+      path: "forDate",
+      message: "must fall from 2026-08-30 to the UTC day before retrievedAt",
+    },
+    {
+      name: "a finished day on a later sync, beside a live running total of its key",
+      metrics: [verifiedSpend, { ...verifiedSpend, forDate: "2026-10-29", timeframe: dayOf("2026-10-28") }],
+      options: {},
+      path: "timeframe",
+      message: "after an account's first sync, a finished day's live reading must be a finished day of the same kind and currency or unit",
+    },
+    {
+      name: "a finished day on a later sync, beside a live reading of its key that is not the day before it was read",
+      metrics: [liveSignups, { ...finishedDay, forDate: "2026-10-29", timeframe: dayOf("2026-10-28") }],
+      options: {},
+      path: "timeframe",
+      message: "after an account's first sync, a finished day's live reading must be a finished day of the same kind and currency or unit",
+    },
+    {
+      name: "a finished day on a later sync, beside a live finished day of its key in another unit",
+      metrics: [{ ...liveSignups, timeframe: dayOf("2026-10-30"), unit: "users" }, finishedDay],
+      options: {},
+      path: "timeframe",
+      message: "after an account's first sync, a finished day's live reading must be a finished day of the same kind and currency or unit",
     },
     {
       name: "a day before backfillFrom (boundary: 63 days back)",

@@ -90,11 +90,20 @@ Invoices are generated on the 1st of each month. The list has `invoice_uuid`, `a
 
 ### Daily spend by SKU: `GET /v2/billing/{account_urn}/insights/{start_date}/{end_date}`
 
-`account_urn` is `do:team:<team uuid>`. Dates are `YYYY-MM-DD`, at most 31 days apart. Each data point has `usage_team_urn`, `start_date`, `total_amount`, `region`, `sku`, `description`, and `group_description`. DigitalOcean builds them from nightly invoice item estimates and says they may not add up to the month's invoice.
+`account_urn` is `do:team:<team uuid>`. Dates are `YYYY-MM-DD`, and `end_date` must be within 31 days of `start_date`, so StackDash asks for at most 31 days, both ends included. Each data point has `usage_team_urn`, `start_date`, `total_amount`, `region`, `sku`, `description`, and `group_description`. DigitalOcean builds them from nightly invoice item estimates and says they may not add up to the month's invoice.
 
 Each sync reads the last three whole UTC days and keeps the latest day present. Points for another team are skipped.
 
-- `digitalocean.daily_spend.sku_<sku>`: **estimated** spend per SKU for that day (the SKU lowercased, other characters as `_`). The provenance names Billing Insights as the source of the estimate. At most 50 SKUs per sync, largest first; a SKU that nets below zero (a credit) has no metric. A SKU's day is read after it ends, so it never counts as current spend: the card, alerts, and the daily summary leave it out (`isCurrentPeriod` in `src/lib/dashboard/aggregate.ts`). It feeds the trend charts and the unusual spend and usage checks, which check a SKU's day on the day before (`docs/operations/jobs.md`).
+- `digitalocean.daily_spend.sku_<sku>`: **estimated** spend per SKU for that day (the SKU lowercased, other characters as `_`). The provenance names Billing Insights as the source of the estimate. At most 50 SKUs per day, largest first; a SKU that nets below zero (a credit) has no metric. A SKU's day is read after it ends, so it never counts as current spend: the card, alerts, and the daily summary leave it out (`isCurrentPeriod` in `src/lib/dashboard/aggregate.ts`). It feeds the trend charts and the unusual spend and usage checks, which check a SKU's day on the day before (`docs/operations/jobs.md`).
+
+A team's first sync also reads the 62 whole UTC days before today (see [Past days on the first sync](../adapters.md#past-days-on-the-first-sync)), so the SKU trend charts and the unusual spend checks have history from the day the team connects:
+
+- It reads two ranges of up to 31 days, the newest first, each up to 5 pages of 200 data points as on any sync. The newest range also holds the last three days, so the latest day present there is the live reading, as on any sync.
+- Every earlier day is stored as that day's reading, stated for the day after it as a sync that day would have stored it, with at most 50 SKUs a day, largest first. A day that has more logs `digitalocean.insights.backfill_skus_skipped` with the number of days cut.
+- A range whose pages stop at the cap stores none of its days, because the order of data points is not documented and any day of it may be missing SKUs. It logs `digitalocean.insights.page_cap_reached` and `digitalocean.insights.backfill_range_skipped`, and the rest of the sync goes on. When that is the newest range, the last three days are read again on their own for the live reading. Five pages hold 1,000 data points; the documented example has one per resource and day, which makes about 32 resources a day over 31 days.
+- A `404` on either range loses only that range's days, and logs `digitalocean.insights.backfill_range_skipped`. When it is the newest range, the last three days are read again on their own, and a `404` there is the gap below. Whether DigitalOcean answers `404` for a range that starts before the team existed is not documented, so the newest range's `404` is not taken as the gap: a team younger than 31 days still gets its live reading.
+
+The spend card does not change: it counts verified spend only, the month to date from the balance, and the balance has no history. Billing Insights are DigitalOcean's estimates, and an estimate never stands in for verified spend, so the card keeps "Comparison from <date>" until its own daily readings of the month to date cover both windows. Invoices are monthly and cannot fill a week either.
 
 Billing Insights only hold spend from 2025-12-01 onward. A `404` from this endpoint is recorded as a gap on the connection, not a failed sync.
 
@@ -128,7 +137,7 @@ Only apps whose `last_deployment_created_at` falls in the sync window are read, 
 
 ### Polling windows and the cursor
 
-The first sync looks back 7 days for actions and deployments. Later syncs start an hour before the latest `started_at` and `created_at` seen, so an action or deployment still running at the last poll is seen again once it finishes; dedupe keys make the overlap harmless. The cursor also stores the latest invoice month seen. A part of the sync the grant cannot reach keeps its old cursor value.
+The first sync looks back 7 days for actions and deployments, and 62 days for Billing Insights (above). Later syncs start an hour before the latest `started_at` and `created_at` seen, so an action or deployment still running at the last poll is seen again once it finishes; dedupe keys make the overlap harmless. The cursor also stores the latest invoice month seen. A part of the sync the grant cannot reach keeps its old cursor value.
 
 ### Units, freshness, retention
 
@@ -170,7 +179,7 @@ The deployment ladder is the same on Vercel, Railway, and GitLab. It counts `dig
 
 Per OAuth token: 5,000 requests an hour and 250 a minute. Each request counts for one hour after it is made. Headers: `ratelimit-limit`, `ratelimit-remaining`, `ratelimit-reset`; a rate limited response adds `retry-after`, which the shared fetch helper honors.
 
-Budget per hourly sync, worst case: 1 balance, 1 invoice list, up to 15 invoice item pages (3 new invoices), up to 5 Billing Insights pages, up to 5 action pages, up to 5 Droplet pages, up to 5 app pages, and up to 25 deployment lists: about 60 requests. A typical sync is 6 or 7. Requests run one after another.
+Budget per hourly sync, worst case: 1 balance, 1 invoice list, up to 15 invoice item pages (3 new invoices), up to 5 Billing Insights pages, up to 5 action pages, up to 5 Droplet pages, up to 5 app pages, and up to 25 deployment lists: about 60 requests. A typical sync is 6 or 7. A team's first sync reads up to 10 Billing Insights pages instead (two ranges, also when the sync crosses 00:00 UTC), or up to 15 when the newest range stops at the cap or answers `404` and the last three days are read again: about 70 requests at most. Requests run one after another.
 
 ## Webhooks
 
@@ -190,7 +199,7 @@ Disclosed on the connect screen before redirecting:
 ## Limitations
 
 - No spend allowance or free tier data.
-- Billing Insights are estimates and start on 2025-12-01.
+- Billing Insights are estimates and start on 2025-12-01. A first sync stores none of the days of a 31 day range with more than 1,000 data points (see Daily spend by SKU).
 - The action list's order is not documented. StackDash assumes newest first and stops reading once a page reaches back past the sync window, so an oldest-first list would hide recent actions.
 - The Droplet list skips GPU Droplets unless asked for them, so a GPU Droplet's events show its id.
 - An action or deployment that runs for more than an hour past a newer one may be missed when it finishes.
@@ -344,6 +353,8 @@ Confirm with a test team before the adapter is offered to users:
 13. Whether revoking the access token also invalidates its refresh token, and the control panel path for removing an authorized app.
 14. The control panel field names in Self-hosted registration.
 15. Which team roles can read billing (a `403` is recorded as a `billing:read` gap either way).
+16. How many Billing Insights data points a team has per day. One per resource is read from the documented example; it decides how often a first sync's 31 day range stops at the page cap and stores none of its days.
+17. Whether a Billing Insights range answers `404` for days before a team existed, or an empty page. Either way that range stores nothing and the rest of the first sync is kept, the live reading included.
 
 ## Sources
 
@@ -352,7 +363,7 @@ All checked 2026-11-05.
 - [DigitalOcean OAuth API](https://docs.digitalocean.com/reference/api/oauth/)
 - [I'm getting an error when using the DigitalOcean OAuth API](https://docs.digitalocean.com/support/im-getting-an-error-when-using-the-digitalocean-oauth-api./) (token error bodies)
 - [Scopes for API tokens](https://docs.digitalocean.com/reference/api/scopes/)
-- [DigitalOcean OpenAPI specification](https://github.com/digitalocean/openapi), commit `ace42c4`: `specification/resources/billing`, `actions`, `apps`, `droplets`, `account`, and `specification/description.yml` (rate limits, pagination)
+- [DigitalOcean OpenAPI specification](https://github.com/digitalocean/openapi), commit `ace42c4`: `specification/resources/billing`, `actions`, `apps`, `droplets`, `account`, and `specification/description.yml` (rate limits, pagination). `specification/resources/billing/parameters.yml` on `main`, checked 2026-12-01, for Billing Insights' `end_date` "must be within 31 days of start_date"
 - [Billing API reference](https://docs.digitalocean.com/reference/api/reference/billing/)
 - [Billing Insights](https://docs.digitalocean.com/platform/billing/insights/)
 - [Invoices](https://docs.digitalocean.com/platform/billing/invoices/)
