@@ -3,7 +3,7 @@ import { toSnapshotRow } from "@/lib/jobs/ingest";
 import type { LogFields } from "@/lib/log/logger";
 import { AchievementSchema, achievementRuleMetricKey, achievementRuleTypeIds } from "./achievements";
 import { EventTypeSchema, validateAdapterEvents } from "./events";
-import { validateAdapterMetrics, type AdapterMetric, type MetricValidationOptions } from "./metrics";
+import { CurrencySchema, validateAdapterMetrics, type AdapterMetric, type MetricValidationOptions } from "./metrics";
 import {
   connectionModes,
   Secret,
@@ -214,6 +214,12 @@ export function checkAdapterDeclaration(adapter: ProviderAdapter<string>): strin
   if ((adapter.projectedSpend ?? []).length > 0 && !adapter.capabilities.spending) {
     problems.push("projectedSpend is declared but capabilities.spending is false");
   }
+  if (adapter.spendCurrency !== undefined) {
+    if (!adapter.capabilities.spending) problems.push("spendCurrency is declared but capabilities.spending is false");
+    if (!CurrencySchema.safeParse(adapter.spendCurrency).success) {
+      problems.push(`spendCurrency ${adapter.spendCurrency} must be an ISO 4217 code of three uppercase letters`);
+    }
+  }
   for (const [field, keys] of [
     ["signupDailyTotals", adapter.signupDailyTotals ?? []],
     ["dailyTotals", adapter.dailyTotals ?? []],
@@ -416,6 +422,15 @@ export function checkSyncResult(
     }
     if (projected.has(metric.metricKey) && metric.kind !== "estimated_spend") {
       problems.push(`metrics[${index}] ${metric.metricKey} is declared in projectedSpend but is ${metric.kind}`);
+    }
+    // The alert offered at connect sizes its spend rule in the declared currency, and a rule counts
+    // spend in its own currency only, so spend in any other would never reach it.
+    if (
+      adapter.spendCurrency !== undefined &&
+      (metric.kind === "verified_spend" || metric.kind === "estimated_spend") &&
+      metric.currency !== adapter.spendCurrency
+    ) {
+      problems.push(`metrics[${index}] is ${metric.kind} in ${metric.currency} but spendCurrency is ${adapter.spendCurrency}`);
     }
     for (const [field, keys] of dailyTotals) {
       if (!keys.has(metric.metricKey)) continue;

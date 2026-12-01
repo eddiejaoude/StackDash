@@ -958,6 +958,7 @@ const BILLING_REFUSED =
 export const digitaloceanAdapter: ProviderAdapter = {
   id: "digitalocean",
   displayName: PROVIDER_NAMES.digitalocean,
+  spendCurrency: CURRENCY,
   capabilities: {
     oauth: true,
     polling: true,

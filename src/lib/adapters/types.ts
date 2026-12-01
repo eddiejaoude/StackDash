@@ -494,6 +494,12 @@ export interface ProviderAdapter<Id extends string = ProviderId> {
   // whatever their period looks like on the day they are read (`isDeclaredProjection`, #223).
   // Omitted when none.
   readonly projectedSpend?: readonly string[];
+  // The one ISO 4217 currency every spend metric of the adapter is reported in, for a provider
+  // whose spend has a fixed currency (Vercel, GitHub, DigitalOcean, and Polar report USD). The alert
+  // offered when a provider connects (#702) sizes its spend rule in it before the first sync has
+  // stored any spend. Omitted when the currency is known only from synced data (Stripe reports fees
+  // in each balance transaction's currency) or the adapter reports no spend.
+  readonly spendCurrency?: string;
   // Set while the adapter is in beta: the connections catalog shows a "Beta" badge on its card with
   // this reason beside it (#242), so a member knows before connecting. The reason is one sentence in
   // plain language, read by members: no internal ids or standards numbers. Omitted when not in beta.

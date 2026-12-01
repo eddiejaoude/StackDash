@@ -60,6 +60,7 @@ An adapter is one object implementing `ProviderAdapter` (`src/lib/adapters/types
 | `eventTypes` | Every event type the adapter can emit (see [Events](#events)) |
 | `achievements` | The permanent outcomes the provider's data can prove for a project (see [Achievements](#achievements)). Omit when none |
 | `projectedSpend` | Estimated spend metric keys that are a projection for the whole billing period. Every reading of spend leaves them out. Omit when none |
+| `spendCurrency` | The ISO 4217 code every spend metric is reported in, for a provider whose spend has one fixed currency (Vercel's `USD`). The alert offered when the provider connects sets its spend rule in it before the first sync. The test harness rejects spend in any other currency. Omit when the currency is only known from synced data (Stripe) or the adapter reports no spend |
 | `signupDailyTotals` | Usage metric keys that hold one UTC day's signups, for a provider that reports a daily total instead of one event per signup. Omit when none |
 | `dailyTotals` | Usage metric keys that hold the total of one whole UTC day and are not signups (GitHub's `github.stars.gained.daily`). The reading's timeframe is that day. Such a key feeds achievements, not usage to watch: the unusual spend and usage checks never read it, and alert settings does not offer it to mute. Omit when none |
 | `beta` | A one sentence reason shown beside a "Beta" badge on the provider's card. Omit when not in beta |

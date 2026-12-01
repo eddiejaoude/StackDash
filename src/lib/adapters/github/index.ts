@@ -294,6 +294,7 @@ const achievements: readonly Achievement[] = [
 export const githubAdapter: ProviderAdapter = {
   id: "github",
   displayName: PROVIDER_NAMES.github,
+  spendCurrency: "USD", // The currency billing.ts states for every amount (its CURRENCY); GitHub's billing API names none.
   capabilities: {
     oauth: true,
     polling: true,
