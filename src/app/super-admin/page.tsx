@@ -229,7 +229,7 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
       <Panel
         id="activation"
         title="Activation"
-        description={`People who signed up in the last ${activationDays} days, and how long they took to connect a provider and to have an alert rule. Super admins, simulated providers, and sample data are not counted, and nor are connections and rules deleted since. Someone who signed up recently may still get there.`}
+        description={`People who signed up in the last ${activationDays} days, and how long they took to connect a provider and to have an alert rule. Super admins, simulated providers, sample data, and connections or rules deleted since are not counted. Someone who signed up recently may still get there.`}
       >
         <nav aria-label="Activation period" className="flex flex-wrap gap-3 border-b border-line px-6 py-4">
           {ACTIVATION_PERIOD_DAYS.map((days) => {
