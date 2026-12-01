@@ -4,6 +4,7 @@ import { fakeAdapter } from "./fake";
 import { githubAdapter } from "./github";
 import {
   availableProviders,
+  catalogGroups,
   createAdapterContext,
   createOAuthContext,
   declaredCapabilities,
@@ -140,6 +141,32 @@ describe("availableProviders", () => {
   it("adds the fake provider last when the flag is 1", () => {
     vi.stubEnv("STACKDASH_ENABLE_FAKE_PROVIDER", "1");
     expect(availableProviders().map((adapter) => adapter.id)).toEqual([...liveProviderIds, "fake"]);
+  });
+});
+
+describe("catalogGroups", () => {
+  const rest = ["resend", "supabase", "digitalocean", "posthog", "polar", "sentry", "railway", "gitlab"];
+
+  it("starts with Vercel, GitHub, and Stripe and keeps the rest in catalog order when the fake flag is unset", () => {
+    vi.stubEnv("STACKDASH_ENABLE_FAKE_PROVIDER", "");
+    const { startHere, others } = catalogGroups();
+    expect(startHere.map((adapter) => adapter.id)).toEqual(["vercel", "github", "stripe"]);
+    expect(others.map((adapter) => adapter.id)).toEqual(rest);
+  });
+
+  it("puts the fake provider last among the others, never in Start here, when the flag is 1", () => {
+    vi.stubEnv("STACKDASH_ENABLE_FAKE_PROVIDER", "1");
+    const { startHere, others } = catalogGroups();
+    expect(startHere.map((adapter) => adapter.id)).toEqual(["vercel", "github", "stripe"]);
+    expect(others.map((adapter) => adapter.id)).toEqual([...rest, "fake"]);
+  });
+
+  it("groups the simulated twins the same way while simulation is on", () => {
+    vi.stubEnv("STACKDASH_SIMULATE_PROVIDERS", "1");
+    vi.stubEnv("STACKDASH_ENABLE_FAKE_PROVIDER", "");
+    const { startHere, others } = catalogGroups();
+    expect(startHere).toEqual([simulatedAdapters.vercel, simulatedAdapters.github, simulatedAdapters.stripe]);
+    expect(others.map((adapter) => adapter.id)).toEqual(rest);
   });
 });
 

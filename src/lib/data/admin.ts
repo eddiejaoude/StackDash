@@ -21,6 +21,11 @@ export type ProviderUsage = Functions["admin_provider_usage"]["Returns"][number]
 // Rows per page of the workspace table. The function caps a page at 100.
 export const WORKSPACE_PAGE_SIZE = 25;
 
+// The periods the activation figures offer, in days; the function itself accepts 1 to 366.
+export const ACTIVATION_PERIOD_DAYS = [7, 30, 90] as const;
+export type ActivationPeriodDays = (typeof ACTIVATION_PERIOD_DAYS)[number];
+export const DEFAULT_ACTIVATION_PERIOD_DAYS: ActivationPeriodDays = 30;
+
 // The generated types cannot say which columns of a returned table may be null, so the rows with
 // nullable timestamps are parsed here rather than trusted.
 const jobKind = z.enum(Constants.public.Enums.sync_job_kind);
@@ -43,8 +48,21 @@ const jobFailureRow = z.object({
   last_failed_at: z.string(),
 });
 
+// A percentile is null when nobody in the period reached the milestone.
+const activationRow = z.object({
+  milestone: z.enum(["first_connection", "first_alert_rule"]),
+  signed_up: z.number(),
+  reached: z.number(),
+  reached_within_day: z.number(),
+  p50_seconds: z.number().nullable(),
+  p75_seconds: z.number().nullable(),
+  p90_seconds: z.number().nullable(),
+});
+
 export type JobHealth = z.infer<typeof jobHealthRow>;
 export type JobFailure = z.infer<typeof jobFailureRow>;
+export type Activation = z.infer<typeof activationRow>;
+export type ActivationMilestone = Activation["milestone"];
 
 export async function loadInstanceTotals(): Promise<InstanceTotals> {
   const { data, error } = await createAdminClient().rpc("admin_instance_totals").single();
@@ -84,6 +102,16 @@ export async function loadJobFailures(): Promise<JobFailure[]> {
   const { data, error } = await createAdminClient().rpc("admin_job_failures");
   if (error) throw new Error("Loading the job failures failed.", { cause: error });
   return z.array(jobFailureRow).parse(data);
+}
+
+/**
+ * Time to first connection and to first alert rule for the people who signed up in the last `days`
+ * days: one row per milestone, first connection first, even when nobody signed up.
+ */
+export async function loadActivation(days: ActivationPeriodDays): Promise<Activation[]> {
+  const { data, error } = await createAdminClient().rpc("admin_activation", { p_days: days });
+  if (error) throw new Error("Loading the activation figures failed.", { cause: error });
+  return z.array(activationRow).parse(data);
 }
 
 /** The newest migration the database recorded, or null when it was not migrated by the Supabase CLI. */

@@ -23,10 +23,10 @@ export function StatusPill({ status, children }: { status: CheckStatus; children
   );
 }
 
-/** A titled panel, like the settings and account sections. */
+/** A titled panel, like the settings and account sections. `#<id>` in a link scrolls to it. */
 export function Panel({ id, title, description, children }: { id: string; title: string; description?: string; children: ReactNode }) {
   return (
-    <section aria-labelledby={`${id}-title`} className="mt-8 rounded-xl border border-line bg-panel">
+    <section id={id} aria-labelledby={`${id}-title`} className="mt-8 rounded-xl border border-line bg-panel">
       <div className="border-b border-line px-6 py-4">
         <h2 id={`${id}-title`} className="text-sm font-semibold">
           {title}

@@ -20,16 +20,22 @@ import {
 import { compareMigrations, deploymentInfo, expectedMigrationVersion, type MigrationState } from "@/lib/admin/deployment";
 import { ADMIN_PATH, requireSuperAdmin } from "@/lib/auth/super-admin";
 import {
+  ACTIVATION_PERIOD_DAYS,
+  DEFAULT_ACTIVATION_PERIOD_DAYS,
+  loadActivation,
   loadInstanceTotals,
   loadJobFailures,
   loadJobHealth,
   loadLatestMigration,
   loadProviderUsage,
   loadWorkspaceStats,
+  type Activation,
+  type ActivationMilestone,
+  type ActivationPeriodDays,
   type JobHealth,
   type ProviderUsage,
 } from "@/lib/data/admin";
-import { formatDateTime, formatList, formatRelative } from "@/lib/format";
+import { formatDateTime, formatDuration, formatList, formatPercent, formatRelative } from "@/lib/format";
 import { log } from "@/lib/log/logger";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Database } from "@/lib/supabase/database.types";
@@ -82,10 +88,26 @@ const MIGRATION_STATES: Record<MigrationState, Readonly<{ status: CheckStatus; s
   },
 };
 
-// A malformed or repeated `after` is ignored, which means the first page.
+const MILESTONE_LABELS: Record<ActivationMilestone, string> = {
+  first_connection: "First connection",
+  first_alert_rule: "First alert rule",
+};
+
+// A malformed or repeated `after` is ignored, which means the first page; a `period` other than an
+// offered one means the default period.
 const searchSchema = z.object({
   after: z.string().max(200).optional().catch(undefined),
+  period: z.coerce.number().pipe(z.literal(ACTIVATION_PERIOD_DAYS)).optional().catch(undefined),
 });
+
+/** This page's address with the workspace page and activation period kept, either one optional. */
+function adminHref({ after, period }: { after: string | null; period: ActivationPeriodDays | null }, hash = ""): string {
+  const query = new URLSearchParams();
+  if (period !== null) query.set("period", String(period));
+  if (after !== null) query.set("after", after);
+  const search = query.toString();
+  return `${ADMIN_PATH}${search === "" ? "" : `?${search}`}${hash}`;
+}
 
 /**
  * The super admin page (#250): how this instance is configured and how it is used. Addressed as
@@ -145,17 +167,21 @@ function LoadingOverview() {
 }
 
 async function AdminContent({ userId, searchParams }: { userId: string } & Pick<PageProps<"/super-admin">, "searchParams">) {
-  const after = searchSchema.parse(await searchParams).after ?? null;
+  const search = searchSchema.parse(await searchParams);
+  const after = search.after ?? null;
+  const period = search.period ?? null;
+  const activationDays = period ?? DEFAULT_ACTIVATION_PERIOD_DAYS;
   // Admin views are logged: who looked at instance-wide data, and when (the log line's time).
   log.info("admin.viewed", { userId });
 
-  const [totals, workspaces, providerUsage, jobHealth, jobFailures, appliedMigration] = await Promise.all([
+  const [totals, workspaces, providerUsage, jobHealth, jobFailures, appliedMigration, activation] = await Promise.all([
     loadInstanceTotals(),
     loadWorkspaceStats(after),
     loadProviderUsage(),
     loadJobHealth(),
     loadJobFailures(),
     loadLatestMigration(),
+    loadActivation(activationDays),
   ]);
   // Read after the request data above, so the clock never runs during prerendering.
   const now = new Date();
@@ -198,6 +224,31 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
           <Stat label="Connections" value={totals.connections} note="Not counting disconnected ones" />
           <Stat label="Timeline events" value={totals.events} note="Kept for 13 months" />
         </dl>
+      </Panel>
+
+      <Panel
+        id="activation"
+        title="Activation"
+        description={`People who signed up in the last ${activationDays} days, and how long they took to connect a provider and to have an alert rule. Super admins, simulated providers, sample data, and connections or rules deleted since are not counted. Someone who signed up recently may still get there.`}
+      >
+        <nav aria-label="Activation period" className="flex flex-wrap gap-3 border-b border-line px-6 py-4">
+          {ACTIVATION_PERIOD_DAYS.map((days) => {
+            const current = days === activationDays;
+            return (
+              <Link
+                key={days}
+                href={adminHref({ after, period: days }, "#activation")}
+                aria-current={current ? "true" : undefined}
+                className={`inline-flex min-h-10 items-center rounded-md border px-4 py-2 text-sm transition-colors ${
+                  current ? "border-accent font-semibold text-foreground ring-1 ring-inset ring-accent" : "border-line-strong text-muted hover:text-foreground"
+                }`}
+              >
+                {`Last ${days} days`}
+              </Link>
+            );
+          })}
+        </nav>
+        <ActivationTable rows={activation} days={activationDays} />
       </Panel>
 
       <Panel id="configuration" title="Configuration" description="Environment variables this server reads. Set them in the host's settings and restart.">
@@ -301,13 +352,13 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
         {after === null && workspaces.nextCursor === null ? null : (
           <nav aria-label="Workspace pages" className="flex flex-wrap gap-3 border-t border-line px-6 py-4">
             {after === null ? null : (
-              <Link href={ADMIN_PATH} className="inline-flex min-h-10 items-center rounded-md border border-line-strong px-4 py-2 text-sm">
+              <Link href={adminHref({ after: null, period })} className="inline-flex min-h-10 items-center rounded-md border border-line-strong px-4 py-2 text-sm">
                 Show the newest workspaces
               </Link>
             )}
             {workspaces.nextCursor === null ? null : (
               <Link
-                href={`${ADMIN_PATH}?${new URLSearchParams({ after: workspaces.nextCursor }).toString()}`}
+                href={adminHref({ after: workspaces.nextCursor, period })}
                 className="inline-flex min-h-10 items-center rounded-md border border-line-strong px-4 py-2 text-sm"
               >
                 Show older workspaces
@@ -347,6 +398,46 @@ function Stat({ label, value, note }: { label: string; value: number; note?: str
       {note === undefined ? null : <dd className="mt-1 text-xs text-muted">{note}</dd>}
     </div>
   );
+}
+
+/** Time to first value per milestone, or why there is none: nobody signed up in the period. */
+function ActivationTable({ rows, days }: { rows: readonly Activation[]; days: ActivationPeriodDays }) {
+  // Every row counts the same people, so any row says how many signed up.
+  const signedUp = rows[0]?.signed_up ?? 0;
+  if (signedUp === 0) return <p className="px-6 py-4 text-sm text-muted">{`No one signed up in the last ${days} days.`}</p>;
+  return (
+    <ScrollTable label="Time to first value">
+      <thead>
+        <tr>
+          <HeaderCell>Step</HeaderCell>
+          <HeaderCell numeric>Reached</HeaderCell>
+          <HeaderCell numeric>Within 24 hours</HeaderCell>
+          <HeaderCell numeric>Median</HeaderCell>
+          <HeaderCell numeric>75th percentile</HeaderCell>
+          <HeaderCell numeric>90th percentile</HeaderCell>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.milestone} className="border-b border-line last:border-b-0">
+            <RowHeader>{MILESTONE_LABELS[row.milestone]}</RowHeader>
+            <Cell numeric>
+              {`${numberFormat.format(row.reached)} of ${numberFormat.format(row.signed_up)} (${formatPercent((row.reached / row.signed_up) * 100)})`}
+            </Cell>
+            <Cell numeric>{numberFormat.format(row.reached_within_day)}</Cell>
+            <Cell numeric>{durationText(row.p50_seconds)}</Cell>
+            <Cell numeric>{durationText(row.p75_seconds)}</Cell>
+            <Cell numeric>{durationText(row.p90_seconds)}</Cell>
+          </tr>
+        ))}
+      </tbody>
+    </ScrollTable>
+  );
+}
+
+/** A percentile's duration, or "None yet" when nobody in the period reached the step. */
+function durationText(seconds: number | null): string {
+  return seconds === null ? "None yet" : formatDuration(seconds);
 }
 
 function Fact({ label, children }: { label: string; children: ReactNode }) {

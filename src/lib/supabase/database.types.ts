@@ -1031,6 +1031,11 @@ isOneToOne: false
               "events": number,"hour": number,"isodow": number
             }[]
                            },
+"admin_activation":
+{ Args: { "p_days": number }; Returns: {
+              "milestone": string,"p50_seconds": number,"p75_seconds": number,"p90_seconds": number,"reached": number,"reached_within_day": number,"signed_up": number
+            }[]
+                           },
 "admin_instance_totals":
 { Args: Record<PropertyKey, never>; Returns: {
               "connections": number,"events": number,"memberships": number,"users": number,"users_new_30d": number,"users_new_7d": number,"users_signed_in_30d": number,"workspaces": number,"workspaces_new_30d": number,"workspaces_new_7d": number
