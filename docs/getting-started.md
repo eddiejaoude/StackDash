@@ -61,11 +61,11 @@ The quickest way to a badge for your README is the **Add a badge to your README*
 
 - the badge exactly as your README will show it, with its value and where it comes from, for example "GitHub stars: 1,204 stars. Verified by StackDash";
 - **Metric**, **Rounding**, and **Timing**, which redraw the badge as you change them;
-- what becomes public (the badge, a card of the same value, and the project's public data) and what stays private (the project name while its project page is off, account and repository names, spend, budgets, and alerts);
+- what becomes public (the badge, a card of the same value, and the project's public data; when the project's page is on, the metric with its history of the last 90 days and its milestones on that page; and any value the project already publishes that the added accounts change) and what stays private (the project name while its project page is off, account and repository names, spend, budgets, and alerts);
 - the project the badge goes in: the one named after your workspace, or a new one with that name;
 - the accounts it counts, none of which are shown publicly. Accounts that belong to other projects are never moved or counted.
 
-Select **Publish badge** to create the project if needed, add the counted accounts that have no project yet, and publish the metric, all at once. The page then shows the badge's Markdown with **Copy badge Markdown**, and the badge, card, and public data addresses. **Unpublish badge** takes it down again; the project and its accounts stay, private. A count over 30 days needs 30 days of stored history, so until then the page says when it **Can show from**, and a metric whose provider is not connected links to **Connections**. If something changed between the preview and your select, for example a new connection, nothing is published and the page asks you to review the new preview.
+Select **Publish badge** to create the project if needed, add the counted accounts that have no project yet, and publish the metric, all at once. The page then shows the badge's Markdown with **Copy badge Markdown**, and the badge, card, and public data addresses. **Unpublish badge** takes it down again; the project and its accounts stay, private. A count over 30 days needs 30 days of stored history, so until then the page says when it **Can show from**, and a metric whose provider is not connected links to **Connections**. If something changed after the preview loaded, for example a new connection, nothing is published and the page asks you to review the new preview.
 
 To publish any other metric, or to choose the project and its accounts yourself:
 
