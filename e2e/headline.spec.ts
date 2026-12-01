@@ -3,7 +3,7 @@ import AxeBuilder from "@axe-core/playwright";
 import type { Database } from "../src/lib/supabase/database.types";
 
 import { expect, ownerTest } from "./fixtures/auth";
-import { waitForTrends } from "./fixtures/axe";
+import { expectNoAxeViolations, waitForTrends } from "./fixtures/axe";
 import { adminClient, createTestWorkspace, deleteTestWorkspace, notDueForAMonth, type TestWorkspace } from "./fixtures/db";
 
 // Seeds its own workspace with synthetic data: an Example provider (fake) connection with spend,
@@ -240,6 +240,57 @@ async function seedFreshConnection(workspace: TestWorkspace): Promise<string> {
   return isoDate(weekStart + 7 * DAY_MS);
 }
 
+/**
+ * The fresh connection of `seedFreshConnection`, whose first sync also stored past days (#706):
+ * what its month to date spend gained on each of the 62 days before this week's first day, all read
+ * on that sync, then a live month to date reading every day since. $1.00 a day before this week and
+ * $2.00 a day in it. Returns the Monday deploys and signups compare from, and the dates of the
+ * first sync and of the first stored day.
+ */
+async function seedBackfilledConnection(workspace: TestWorkspace): Promise<Readonly<{ comparesFrom: string; firstSync: string; backfillFrom: string }>> {
+  const comparesFrom = await seedFreshConnection(workspace);
+  const admin = adminClient();
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .select("id, connection_id")
+    .eq("workspace_id", workspace.id)
+    .single();
+  if (accountError) throw new Error(`Reading the seeded account failed (code ${accountError.code}).`);
+  const now = Date.now();
+  const today = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  const weekStart = today - ((new Date(now).getUTCDay() + 6) % 7) * DAY_MS;
+  const rate = (day: number) => (day >= weekStart ? 200 : 100);
+  // The first sync ran on this week's first day, as its first reading says.
+  const syncedAt = new Date(Math.min(weekStart + 12 * 3_600_000, now)).toISOString();
+  const spend = (day: number, fields: Pick<SnapshotInsert, "amount_minor" | "period_start" | "period_end" | "retrieved_at">): SnapshotInsert => ({
+    workspace_id: workspace.id,
+    connection_id: account.connection_id,
+    external_account_id: account.id,
+    metric_key: "fake.spend.month",
+    kind: "verified_spend",
+    label: "Spend this month",
+    snapshot_date: isoDate(day),
+    currency: "USD",
+    provenance_source: "provider_api",
+    ...fields,
+  });
+  const rows: SnapshotInsert[] = [];
+  for (let day = weekStart - 62 * DAY_MS; day < weekStart; day += DAY_MS) {
+    rows.push(spend(day, { amount_minor: rate(day), period_start: new Date(day).toISOString(), period_end: new Date(day + DAY_MS).toISOString(), retrieved_at: syncedAt }));
+  }
+  for (let day = weekStart; day <= today; day += DAY_MS) {
+    const monthStart = Date.UTC(new Date(day).getUTCFullYear(), new Date(day).getUTCMonth(), 1);
+    let amount = 0;
+    for (let earlier = monthStart; earlier <= day; earlier += DAY_MS) amount += rate(earlier);
+    // Read on its own day: the first sync's own reading, then midday or just now.
+    const readAt = new Date(day === weekStart ? Date.parse(syncedAt) : Math.min(day + 12 * 3_600_000, Math.max(day, now - 60_000))).toISOString();
+    rows.push(spend(day, { amount_minor: amount, period_start: new Date(monthStart).toISOString(), period_end: readAt, retrieved_at: readAt }));
+  }
+  const { error } = await admin.from("usage_snapshots").insert(rows);
+  if (error) throw new Error(`Seeding the backfilled spend failed (code ${error.code}).`);
+  return { comparesFrom, firstSync: isoDate(weekStart), backfillFrom: isoDate(weekStart - 62 * DAY_MS) };
+}
+
 ownerTest.describe("dashboard headline strip", () => {
   ownerTest("puts revenue against spend, signups, cost per signup, and deploys over one window", async ({ page }) => {
     const workspace = await createTestWorkspace("Dashboard headline");
@@ -356,6 +407,47 @@ ownerTest.describe("dashboard headline strip", () => {
       await waitForTrends(page);
       const scan = await new AxeBuilder({ page }).analyze();
       expect(scan.violations).toEqual([]);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+  ownerTest("compares a backfilled connection's spend on the day it connects, while its deploys wait (#706)", async ({ page }) => {
+    const workspace = await createTestWorkspace("Dashboard headline backfilled");
+    try {
+      const { comparesFrom } = await seedBackfilledConnection(workspace);
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+      const labels = ["Revenue", "Spend", "Revenue minus spend", "Signups", "Cost per signup", "Deploys"];
+      const week = page.getByRole("region", { name: "This week so far" });
+      await expect(week.getByRole("term")).toHaveText(labels, { useInnerText: true });
+      const figure = (strip: typeof week, label: string) => strip.getByRole("definition").nth(labels.indexOf(label));
+      if (process.env.PW_PR_EVIDENCE === "1") await week.screenshot({ path: "pr-evidence/after/headline-backfilled-week.png", animations: "disabled" });
+
+      // $2.00 a day this week against $1.00 a day on the same days last week, from the past days.
+      await expect(figure(week, "Spend")).toContainText("Up 100 percent from");
+      await expect(figure(week, "Spend")).toContainText("on the same days last week");
+      await expect(figure(week, "Spend")).not.toContainText("Comparison from");
+      // Deploys are counted from the first live day, so they still say when they compare from.
+      await expect(figure(week, "Deploys")).toContainText("2 deploys");
+      await expect(figure(week, "Deploys")).toContainText(`Comparison from ${comparesFrom}, once a full week has passed since connecting.`);
+
+      // Keyboard only: from the window choice, Tab reaches the explanation of spend over signups.
+      await week.getByRole("link", { name: "This month" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(week.getByRole("button", { name: "How cost per signup is worked out" })).toBeFocused();
+      await page.keyboard.press("Escape");
+
+      await waitForTrends(page);
+      await expectNoAxeViolations(page);
+
+      await week.getByRole("link", { name: "This month" }).click();
+      const month = page.getByRole("region", { name: "This month so far" });
+      await expect(month.getByRole("link", { name: "This month" })).toHaveAttribute("aria-current", "page");
+      if (process.env.PW_PR_EVIDENCE === "1") await month.screenshot({ path: "pr-evidence/after/headline-backfilled-month.png", animations: "disabled" });
+      await expect(figure(month, "Spend")).toContainText(/(Up|Down) \d+ percent from|No change from/);
+      await expect(figure(month, "Spend")).toContainText("on the same days last month");
+      await expect(figure(month, "Spend")).not.toContainText("Comparison from");
+      await waitForTrends(page);
+      await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
     }
