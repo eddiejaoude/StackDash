@@ -505,6 +505,29 @@ export function percentUsed(included: QuantityValue | null, used: QuantityValue 
   return (used.value / included.value) * 100;
 }
 
+/**
+ * One allowance with the provider it comes from and whether the simulator made its connection, for
+ * a list that mixes connections (#675). `Allowance.key` already tells connections apart.
+ */
+export type AllowanceToWatch = Readonly<{ provider: ProviderId; simulated: boolean; allowance: Allowance }>;
+
+/**
+ * The `limit` allowances closest to their limit across every connection in view, highest percent
+ * used first (#675). An allowance without a percent used cannot be ranked honestly, so it is left
+ * out rather than read as 0. Equal percentages keep the order of `byProvider`.
+ */
+export function allowancesToWatch(byProvider: readonly ProviderSummary[], limit = 3): AllowanceToWatch[] {
+  return byProvider
+    .flatMap(({ provider, simulated, allowances }) =>
+      allowances.flatMap((allowance) =>
+        allowance.percentUsed === null ? [] : [{ percent: allowance.percentUsed, entry: { provider, simulated, allowance } }],
+      ),
+    )
+    .sort((a, b) => b.percent - a.percent)
+    .slice(0, limit)
+    .map(({ entry }) => entry);
+}
+
 function periodOf(row: SnapshotInput): Period | null {
   return row.period_start === null || row.period_end === null ? null : { start: row.period_start, end: row.period_end };
 }
