@@ -44,10 +44,13 @@
  *   month's `github.spend.actions`), so one spike is one event. A daily amount holds its day the
  *   way a month to date holds the days inside it, but the finished day of the same day is stored
  *   the day after, beside no month: so a row of exactly one UTC day that is not a daily amount is
- *   dropped where its account, kind, and currency have a daily amount for that day (GitHub's
- *   `github.daily_spend.actions` beside the first sync's `github.spend.actions` days). `checkedRows`
- *   is that rule, and alert settings lists only the metrics it keeps, so every mute silences
- *   something.
+ *   dropped where its account, kind, and currency have a daily amount for that day, whatever the
+ *   metric. Any product's first sync day of `github.spend.<product>` holds the day for every
+ *   product's `github.daily_spend.<product>` of the account, Copilot included, as a month to date
+ *   holds every product's days; a held day whose own product has no daily amount (Copilot, a
+ *   net credit day) is read by no series, which costs only days before the first sync.
+ *   `checkedRows` is that rule, and alert settings lists only the metrics it keeps, so every mute
+ *   silences something.
  * - The checked day is compared with the 14 days before it. It needs at least 7 of
  *   them, and it fires only when all three hold: the day is at least twice the median, it is above
  *   the median by at least the minimum change for its currency or unit, and its modified z-score
