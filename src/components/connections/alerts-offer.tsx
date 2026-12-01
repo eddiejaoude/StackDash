@@ -124,7 +124,7 @@ function Offer({ offer }: { offer: OpenOfferProps }) {
           </p>
         ) : step === "rules" ? (
           <RulesForm offer={offer} rule={offer.rule} onAdded={moveOn} onSkip={() => moveOn(0)} />
-        ) : (
+        ) : added === 0 ? (
           <p>
             No alerts added. You can add them any time on{" "}
             <Link href={offer.settingsHref} className="font-medium text-foreground underline underline-offset-4">
@@ -132,7 +132,7 @@ function Offer({ offer }: { offer: OpenOfferProps }) {
             </Link>
             .
           </p>
-        )}
+        ) : null}
         <UnusualDayLine line={offer.unusualDayLine} settingsHref={offer.unusualSettingsHref} />
         {/* Always mounted: the form above is replaced once its rules exist, and this says so. */}
         <LiveRegion tone="status">

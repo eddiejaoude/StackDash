@@ -296,6 +296,26 @@ ownerTest.describe("alerts offered at connect", () => {
     }
   });
 
+  ownerTest("adding the rule where alerts already go says only what was added", async ({ page }) => {
+    const workspace = await createTestWorkspace("Alerts at connect added found");
+    try {
+      const { error } = await adminClient()
+        .from("notification_preferences")
+        .insert({ workspace_id: workspace.id, user_id: workspace.ownerId, email_frequency: "weekly" });
+      if (error) throw new Error(`Seeding the email setting failed (code ${error.code}).`);
+      await connect(page, workspace, "Vercel");
+      const section = offer(page, "Vercel");
+      await section.getByRole("button", { name: "Add these alerts" }).click();
+      await expect(section.getByRole("heading", { name: "Where should alerts go?" })).toBeFocused();
+      await expect(section.getByRole("status").filter({ hasText: "1 alert added. Alert settings lists it." })).toBeVisible();
+      await expect(section.getByText("Your alert emails arrive in a weekly digest.")).toBeVisible();
+      await expect(section.getByText(/^No alerts added/)).toHaveCount(0);
+      expect(await rulesOf(workspace)).toHaveLength(1);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
   ownerTest("says unusual day detection is off, with a link to its setting", async ({ page }) => {
     const workspace = await createTestWorkspace("Alerts at connect unusual off");
     try {
