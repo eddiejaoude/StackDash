@@ -85,10 +85,29 @@ async function seedPendingConnection(workspaceId: string): Promise<void> {
   if (error) throw new Error(`Seeding a connection failed (code ${error.code}).`);
 }
 
-async function boxOf(locator: Locator) {
-  const box = await locator.boundingBox();
-  if (box === null) throw new Error("Expected a visible element to measure.");
-  return { left: box.x, right: box.x + box.width, top: box.y, bottom: box.y + box.height };
+/**
+ * Each locator's element box relative to the viewport, or null when it renders no box, all read in
+ * one task in the page so they describe the same frame. Read one by one (a `boundingBox()` each),
+ * they can come from different frames of a scroll still under way: focusing the sample data button
+ * smooth-scrolls it into view (`scroll-behavior: smooth` in globals.css), the refusal can arrive
+ * before that scroll ends, and its last frames move the page a few px each, which once read two
+ * tops in one row 2 px apart (#713).
+ */
+async function boxesOf(page: Page, locators: Locator[]): Promise<({ left: number; right: number; top: number; bottom: number } | null)[]> {
+  const elements = await Promise.all(locators.map((locator) => locator.elementHandle()));
+  try {
+    return await page.evaluate(
+      (measured) =>
+        measured.map((element) => {
+          if (element.getClientRects().length === 0) return null;
+          const { left, right, top, bottom } = element.getBoundingClientRect();
+          return { left, right, top, bottom };
+        }),
+      elements,
+    );
+  } finally {
+    await Promise.all(elements.map((element) => element.dispose()));
+  }
 }
 
 /**
@@ -98,12 +117,13 @@ async function boxOf(locator: Locator) {
  */
 async function expectActionsAboveRefusal(page: Page, layout: "row" | "stacked"): Promise<void> {
   const empty = page.getByRole("region", { name: "No activity yet" });
-  const [card, connect, sample, refusal] = await Promise.all([
-    boxOf(empty),
-    boxOf(empty.getByRole("link", { name: "Connect a provider" })),
-    boxOf(empty.getByRole("button", { name: SAMPLE_BUTTON })),
-    boxOf(empty.getByRole("alert").getByText(ALREADY_CONNECTED)),
+  const [card, connect, sample, refusal] = await boxesOf(page, [
+    empty,
+    empty.getByRole("link", { name: "Connect a provider" }),
+    empty.getByRole("button", { name: SAMPLE_BUTTON }),
+    empty.getByRole("alert").getByText(ALREADY_CONNECTED),
   ]);
+  if (!card || !connect || !sample || !refusal) throw new Error("Expected the card, both actions, and the refusal to be visible to measure.");
   const centerOf = (box: { left: number; right: number }) => (box.left + box.right) / 2;
   const cardCenter = centerOf(card);
   if (layout === "row") {
