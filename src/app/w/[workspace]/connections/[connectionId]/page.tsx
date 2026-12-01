@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
+import { ruleChoiceLabel, type RuleLookups } from "@/components/alerts/labels";
 import { PageSkeleton } from "@/components/app/page-skeleton";
 import { PageHeader } from "@/components/app/page-header";
 import {
@@ -12,6 +13,7 @@ import {
   DisconnectDialog,
   SyncNowForm,
 } from "@/components/connections/connection-controls";
+import { AlertsOffer, type AlertsOfferProps } from "@/components/connections/alerts-offer";
 import { ConnectionStatusBadge } from "@/components/connections/connection-status-badge";
 import { cooldownRemainingSeconds, syncCooldownNotice } from "@/components/connections/cooldown";
 import { FeedbackBanner } from "@/components/connections/feedback-banner";
@@ -21,7 +23,10 @@ import { LockIcon } from "@/components/icons";
 import { buttonClass } from "@/components/ui/button";
 import { ReferenceNote } from "@/components/ui/live-region";
 import { ProviderMark } from "@/components/ui/provider-mark";
-import { availableProviders } from "@/lib/adapters/registry";
+import { availableProviders, declaredCapabilities, declaredSpendCurrency } from "@/lib/adapters/registry";
+import { connectAlertOffer, UNUSUAL_DAY_ON } from "@/lib/alerts/connect-offer";
+import { DEFAULT_CURRENCIES, FALLBACK_CURRENCY, type ProviderId } from "@/lib/alerts/rule-schema";
+import type { SessionUser } from "@/lib/auth/session";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { requestPublicOrigin } from "@/lib/connections/oauth-state";
 import { reconnectTarget } from "@/lib/connections/reconnect";
@@ -44,7 +49,12 @@ import {
   webhooksLeftHeading,
 } from "@/lib/connections/webhook-copy";
 import { connectionWebhookSetup, webhookUrl } from "@/lib/connections/webhook-setup";
-import { getConnection, listExternalAccounts, listProjectOptions } from "@/lib/data/connections";
+import { listAlertRuleChoices, listAllowanceMetrics, listScopeTargets } from "@/lib/data/alert-rules";
+import { getAnomalyControls } from "@/lib/data/anomalies";
+import { listBudgetOptions, listSnapshotCurrencies } from "@/lib/data/budgets";
+import { getConnection, listExternalAccounts, listProjectOptions, type ConnectionSummary } from "@/lib/data/connections";
+import { hasDestination } from "@/lib/data/notification-destinations";
+import { getSavedEmailFrequency } from "@/lib/data/notification-preferences";
 import {
   countWorkspaceWebhookEndpoints,
   getConnectionWebhook,
@@ -54,9 +64,10 @@ import {
 import { formatDateTime, formatRelative } from "@/lib/format";
 import { MANUAL_SYNC_COOLDOWN_SECONDS } from "@/lib/jobs/queue";
 import { REFERENCE_ID_PATTERN } from "@/lib/log/reference";
+import { emailStatus } from "@/lib/notifications/email-status";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import { requireWorkspace } from "@/lib/workspaces/access";
-import { workspacePath } from "@/lib/workspaces/paths";
+import { ALERT_SETTINGS_IDS, alertSettingsPath, workspacePath } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform } from "@/lib/workspaces/permissions";
 
 export const metadata: Metadata = { title: "Connection" };
@@ -87,7 +98,7 @@ async function ConnectionContent({
   searchParams,
 }: PageProps<"/w/[workspace]/connections/[connectionId]">) {
   const [{ workspace: slug, connectionId }, query] = await Promise.all([params, searchParams]);
-  const { workspace, role } = await requireWorkspace(slug, "viewer");
+  const { workspace, role, user } = await requireWorkspace(slug, "viewer");
   const connection = await getConnection(workspace.id, connectionId);
   if (connection === null) notFound();
 
@@ -101,13 +112,17 @@ async function ConnectionContent({
   const leftSetup = adapter === undefined || !revoked ? null : connectionWebhookSetup(adapter);
   const leftAutomatic = leftSetup?.automatic?.per === "source" ? leftSetup.automatic : null;
   const leftNoun = perSourceNoun(leftSetup);
-  const [accounts, projects, webhook, endpointCount, origin, leftEndpoint] = await Promise.all([
+  const providerName = PROVIDER_NAMES[connection.provider];
+  // Alert rules need owners and admins (`manage_budgets`), as do channels and alert email.
+  const offersAlerts = canPerform(role, "manage_budgets") && connection.status === "active";
+  const [accounts, projects, webhook, endpointCount, origin, leftEndpoint, alertsOffer] = await Promise.all([
     listExternalAccounts(workspace.id, connection.id),
     canManage ? listProjectOptions(workspace.id) : Promise.resolve([]),
     webhookSetup === null ? Promise.resolve(null) : getConnectionWebhook(workspace.id, connection.id),
     webhookSetup === null || !canManage ? Promise.resolve(0) : countWorkspaceWebhookEndpoints(workspace.id),
     requestPublicOrigin(),
     leftNoun === null ? Promise.resolve(null) : getWebhookEndpointSetup(workspace.id, connection.id),
+    offersAlerts ? alertsOfferView(workspace.id, workspace.slug, user, connection, providerName) : Promise.resolve(null),
   ]);
   // A provider whose deliveries name their source (#428, GitLab projects) lists them; read once
   // the endpoint is known.
@@ -123,7 +138,6 @@ async function ConnectionContent({
   const now = new Date();
   const deliveryTime = (at: Date) => ({ iso: at.toISOString(), text: `${formatRelative(at, now)} (${formatDateTime(at)})` });
 
-  const providerName = PROVIDER_NAMES[connection.provider];
   const simulated = isSimulatedConnection(connection);
   const connectionsPath = workspacePath(workspace.slug, "connections");
   const reconnect = reconnectTarget({ connectionsPath, connectionId: connection.id, providerName, adapter });
@@ -227,6 +241,8 @@ async function ConnectionContent({
           </FeedbackBanner>
         )
       ) : null}
+
+      {alertsOffer === null ? null : <AlertsOffer {...alertsOffer} />}
 
       {webhookResult === null ? null : (
         <FeedbackBanner tone={webhookResult.tone} title={webhookResult.title}>
@@ -462,4 +478,74 @@ async function ConnectionContent({
       </section>
     </>
   );
+}
+
+// What the offer calls a provider's spend where it is not spend on the provider: Stripe's spend
+// metrics are its processing fees (`stripe.fees.<window>.<currency>`, docs/providers/stripe.md).
+const SPEND_NOUN: Partial<Record<ProviderId, "fees">> = { stripe: "fees" };
+
+/**
+ * The alerts offered on an active connection to an owner or admin (#702): the rule its adapter
+ * declares, whether a rule already covers it, unusual day detection, and where alerts go. Read in
+ * one round, beside the page's other reads. Always returned, with `done` when nothing is left, so
+ * an offer already on screen stays there when an action in it finishes the offer.
+ */
+async function alertsOfferView(
+  workspaceId: string,
+  workspaceSlug: string,
+  user: SessionUser,
+  connection: ConnectionSummary,
+  providerName: string,
+): Promise<AlertsOfferProps> {
+  const { provider } = connection;
+  const capabilities = declaredCapabilities(provider);
+  const spendCurrency = declaredSpendCurrency(provider);
+  const [rules, anomaly, channel, savedFrequency, snapshotCurrencies, targets, metrics, budgets] = await Promise.all([
+    listAlertRuleChoices(workspaceId),
+    getAnomalyControls(workspaceId),
+    hasDestination(workspaceId),
+    getSavedEmailFrequency(workspaceId, user.id),
+    capabilities.spending && spendCurrency === null ? listSnapshotCurrencies(workspaceId) : Promise.resolve([]),
+    // Names for the rules a channel can pick, and for the rule that covers the offer.
+    listScopeTargets(workspaceId),
+    listAllowanceMetrics(workspaceId),
+    listBudgetOptions(workspaceId),
+  ]);
+  const offer = connectAlertOffer({ provider, connectionId: connection.id, capabilities, spendCurrency, rules });
+  const lookups: RuleLookups = {
+    projectNames: new Map(targets.projects.map((project) => [project.id, project.name])),
+    connectionLabels: new Map(targets.connections.map((target) => [target.id, `${target.display_name} (${PROVIDER_NAMES[target.provider]})`])),
+    metricLabels: new Map(metrics.map((metric) => [metric.metricKey, metric.label])),
+    budgetNames: new Map(budgets.map((budget) => [budget.id, budget.name])),
+  };
+  const destinationChosen = channel || savedFrequency !== null;
+  const email = emailStatus();
+  return {
+    workspaceSlug,
+    connectionId: connection.id,
+    providerName,
+    done: (offer.rule === "none" || offer.coveredBy !== null) && destinationChosen,
+    rule:
+      offer.rule === "spend"
+        ? {
+            kind: "spend",
+            noun: SPEND_NOUN[provider] ?? "spend",
+            currency: offer.currency,
+            currencies: [...new Set([...snapshotCurrencies, ...DEFAULT_CURRENCIES])].sort(),
+            defaultCurrency: snapshotCurrencies[0] ?? FALLBACK_CURRENCY,
+          }
+        : { kind: offer.rule },
+    coveredBy: offer.coveredBy === null ? null : ruleChoiceLabel(offer.coveredBy, lookups),
+    unusualDayLine: anomaly.enabled ? UNUSUAL_DAY_ON : null,
+    unusualSettingsHref: alertSettingsPath(workspaceSlug, ALERT_SETTINGS_IDS.unusual),
+    destinationChosen,
+    email:
+      email.kind !== "ready"
+        ? email
+        : user.email === null
+          ? { kind: "no_address" }
+          : { kind: "ready", address: user.email },
+    ruleOptions: rules.map((rule) => ({ value: rule.id, label: ruleChoiceLabel(rule, lookups) })),
+    settingsHref: alertSettingsPath(workspaceSlug),
+  };
 }

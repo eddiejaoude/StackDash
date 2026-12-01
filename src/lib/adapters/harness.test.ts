@@ -589,19 +589,22 @@ describe("checkSyncResult", () => {
 });
 
 describe("checkSyncResult: a declared spend currency", () => {
-  const verified = (currency: string): AdapterMetric => ({
-    kind: "verified_spend",
+  const reading = (currency: string) => ({
     metricKey: metricKeys.spendMonthToDate,
     label: "Spend this month",
     amountMinor: 4_500,
     currency,
-    timeframe: { type: "period", start: new Date("2026-11-01T00:00:00.000Z"), end: NOW },
+    timeframe: { type: "period", start: new Date("2026-11-01T00:00:00.000Z"), end: NOW } as const,
     externalAccountId: ACCOUNT,
     retrievedAt: NOW,
+  });
+  const verified = (currency: string): AdapterMetric => ({
+    ...reading(currency),
+    kind: "verified_spend",
     provenance: { source: "provider_api" },
   });
   const estimated = (currency: string): AdapterMetric => ({
-    ...verified(currency),
+    ...reading(currency),
     kind: "estimated_spend",
     provenance: { source: "derived", pricingSource: "https://example.com/pricing" },
   });

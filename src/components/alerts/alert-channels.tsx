@@ -132,6 +132,7 @@ export function ChannelForm({
   destinationId,
   title,
   onSaved,
+  onAdded,
   onCancel,
 }: {
   workspaceSlug: string;
@@ -140,6 +141,8 @@ export function ChannelForm({
   destinationId?: string;
   title: string;
   onSaved?: () => void;
+  /** After a channel is added, with its id and name, so a test button can follow the form. */
+  onAdded?: (channel: { id: string; name: string }) => void;
   onCancel?: () => void;
 }) {
   const isEdit = destinationId !== undefined;
@@ -149,6 +152,8 @@ export function ChannelForm({
     if (result.ok) {
       if (isEdit) onSaved?.();
       else setValues(initial);
+      const name = formData.get("name");
+      if (result.destinationId !== undefined && typeof name === "string") onAdded?.({ id: result.destinationId, name: name.trim() });
     }
     return result;
   }, null);
@@ -280,7 +285,7 @@ export function NewChannel({
   );
 }
 
-function TestButton({ workspaceSlug, destinationId, name }: { workspaceSlug: string; destinationId: string; name: string }) {
+export function TestButton({ workspaceSlug, destinationId, name }: { workspaceSlug: string; destinationId: string; name: string }) {
   const [state, formAction, pending] = useActionState<AlertActionResult | null, FormData>(sendAlertChannelTest, null);
   return (
     <form action={formAction} className="contents">

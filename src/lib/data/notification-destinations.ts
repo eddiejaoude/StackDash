@@ -102,6 +102,14 @@ async function readRuleLinks(
   return rows;
 }
 
+/** Whether the workspace has any channel, for deciding whether its members still need to choose where alerts go. */
+export async function hasDestination(workspaceId: string): Promise<boolean> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.from("notification_destinations").select("id").eq("workspace_id", workspaceId).limit(1);
+  if (error) throw failure("check", error);
+  return data.length > 0;
+}
+
 /** The workspace's channels, oldest first, with the rules each one receives. */
 export async function listDestinations(workspaceId: string): Promise<DestinationRow[]> {
   const supabase = await createClient();

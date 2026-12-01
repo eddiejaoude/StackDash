@@ -10,6 +10,7 @@ import {
 } from "@/lib/alerts/rule-schema";
 import { currencyMinorDigits, decimalToMinorUnits } from "@/lib/money";
 import type { DestinationKind, DigestFrequency, EmailFrequency } from "@/lib/notifications/model";
+import { PROVIDER_NAMES } from "@/lib/providers";
 
 /**
  * Copy and serializable shapes shared by the server-rendered alerts inbox and alert settings and
@@ -138,6 +139,61 @@ export function formatMajorAmount(amount: number, currency: string): string {
 /** Formats integer minor units: 25050 GBP is "£250.50". Never sums across currencies. */
 export function formatMinorAmount(minor: number, currency: string): string {
   return formatMajorAmount(minor / 10 ** currencyMinorDigits(currency), currency);
+}
+
+/**
+ * Names for what a rule points at, by id. An id missing from a map (deleted, or not read by the
+ * page) reads as "one project", "one allowance", and the like rather than failing.
+ */
+export type RuleLookups = Readonly<{
+  projectNames: ReadonlyMap<string, string>;
+  connectionLabels: ReadonlyMap<string, string>;
+  metricLabels: ReadonlyMap<string, string>;
+  budgetNames: ReadonlyMap<string, string>;
+}>;
+
+type ScopedLike = Pick<RuleLike, "scope" | "provider" | "project_id" | "connection_id">;
+
+/** What a rule or budget applies to, as the end of a sentence: "the whole workspace", "Vercel". */
+export function scopeLabel(item: ScopedLike, lookups: RuleLookups): string {
+  switch (item.scope) {
+    case "workspace":
+      return "the whole workspace";
+    case "provider":
+      return item.provider === null ? "one provider" : PROVIDER_NAMES[item.provider];
+    case "project": {
+      const name = item.project_id === null ? undefined : lookups.projectNames.get(item.project_id);
+      return name === undefined ? "one project" : `the project ${name}`;
+    }
+    case "connection": {
+      const label = item.connection_id === null ? undefined : lookups.connectionLabels.get(item.connection_id);
+      return label === undefined ? "one connection" : `the connection ${label}`;
+    }
+  }
+}
+
+/** A rule in one line: "Alert at 75% of every allowance", "Alert when spend reaches $10.00". */
+export function ruleSummary(rule: RuleLike, lookups: RuleLookups): string {
+  const percent = `${rule.threshold_percent ?? 0}%`;
+  switch (rule.kind) {
+    case "allowance_percent": {
+      const metric = rule.metric_key === null ? "every allowance" : (lookups.metricLabels.get(rule.metric_key) ?? "one allowance");
+      return `Alert at ${percent} of ${metric}`;
+    }
+    case "spend_amount":
+      return rule.threshold_amount_minor === null || rule.currency === null
+        ? "Alert when spend reaches an amount"
+        : `Alert when spend reaches ${formatMinorAmount(rule.threshold_amount_minor, rule.currency)}`;
+    case "budget_percent": {
+      const name = rule.budget_id === null ? undefined : lookups.budgetNames.get(rule.budget_id);
+      return name === undefined ? `Alert at ${percent} of a budget` : `Alert at ${percent} of the ${name} budget`;
+    }
+  }
+}
+
+/** A rule as a choice in a channel's rule picker: what it alerts on, and what it applies to. */
+export function ruleChoiceLabel(rule: RuleLike, lookups: RuleLookups): string {
+  return `${ruleSummary(rule, lookups)}, for ${scopeLabel(rule, lookups)}`;
 }
 
 // ── Alert delivery (#152, #153) ────────────────────────────────────────────────────────────────

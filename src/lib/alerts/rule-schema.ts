@@ -52,6 +52,8 @@ export const BUDGET_NAME_MAX = 80;
 export const SUGGESTED_PERCENTS = [75, 90, 100] as const;
 /** Always offered in currency choosers, on top of the currencies already in the workspace. */
 export const DEFAULT_CURRENCIES = ["USD", "EUR", "GBP"] as const;
+/** The currency choosers start on when the workspace has no snapshot currency yet. */
+export const FALLBACK_CURRENCY = "USD";
 
 // Mirrors the alert_rules_metric_key_format and usage_snapshots checks.
 const METRIC_KEY_PATTERN = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/;

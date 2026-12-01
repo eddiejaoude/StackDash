@@ -8,7 +8,13 @@ import {
   type OnboardingStepStatus,
   type OnboardingSteps,
 } from "@/lib/data/onboarding-checklist";
-import { ALERT_SETTINGS_IDS, alertSettingsPath, assistantSetupPath, workspacePath } from "@/lib/workspaces/paths";
+import {
+  ALERT_SETTINGS_IDS,
+  alertSettingsPath,
+  assistantSetupPath,
+  connectionAlertsOfferPath,
+  workspacePath,
+} from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform, type WorkspaceAction, type WorkspaceRole } from "@/lib/workspaces/permissions";
 
 import { DismissChecklistButton } from "./dismiss-checklist-button";
@@ -19,10 +25,10 @@ import { DismissChecklistButton } from "./dismiss-checklist-button";
  * admin role, so a viewer sees the role matrix's reason in place of each link. Hiding the panel
  * needs no role.
  *
- * Two targets are today's and will move: "Choose where alerts go" will become the alerts offer at
- * connect (#411 step 5), and "Share a badge" the one-step badge publish (#411 step 11). Until then
- * they open the alert settings page and the Projects list, the first step to a project's public
- * metrics page and its share dialog.
+ * "Choose where alerts go" opens the alerts offered on the newest active connection's page (#702,
+ * step 5 of #411) while it is to do, and alert settings once it is done or when nothing is
+ * connected. "Share a badge" will become the one-step badge publish (#411 step 11); until then it
+ * opens the Projects list, the first step to a project's public metrics page and its share dialog.
  */
 
 type StepCopy = Readonly<{
@@ -72,13 +78,26 @@ export function OnboardingChecklist({
   role,
   steps,
   afterDismissFocusId,
+  alertsOfferConnectionId,
 }: {
   workspaceSlug: string;
   role: WorkspaceRole;
   steps: OnboardingSteps;
   /** The page heading, which takes focus once the panel is gone. */
   afterDismissFocusId: string;
+  /** The connection whose page offers alerts, or null when nothing is connected. */
+  alertsOfferConnectionId: string | null;
 }) {
+  // The offer leaves the connection page once alerts have somewhere to go, so a done step keeps
+  // the settings link.
+  const alertsOffer: StepCopy | null =
+    alertsOfferConnectionId === null || steps.alert_destination === "done"
+      ? null
+      : {
+          ...STEPS.alert_destination,
+          linkLabel: "Set up alerts",
+          href: (slug) => connectionAlertsOfferPath(slug, alertsOfferConnectionId),
+        };
   return (
     <section aria-labelledby={TITLE_ID} className="mt-6 rounded-xl border border-line bg-panel">
       <div className="flex flex-col gap-3 border-b border-line px-6 py-4 sm:flex-row sm:items-start sm:justify-between">
@@ -94,7 +113,13 @@ export function OnboardingChecklist({
       </div>
       <ol className="divide-y divide-line">
         {ONBOARDING_STEP_IDS.map((id) => (
-          <ChecklistStep key={id} copy={STEPS[id]} status={steps[id]} workspaceSlug={workspaceSlug} role={role} />
+          <ChecklistStep
+            key={id}
+            copy={id === "alert_destination" && alertsOffer !== null ? alertsOffer : STEPS[id]}
+            status={steps[id]}
+            workspaceSlug={workspaceSlug}
+            role={role}
+          />
         ))}
       </ol>
     </section>
