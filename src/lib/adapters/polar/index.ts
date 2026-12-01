@@ -38,6 +38,7 @@ import {
 import {
   CustomerSchema,
   MetricPeriodSchema,
+  MetricsLimitsSchema,
   MetricsResponseSchema,
   OrderDeliverySchema,
   OrderSchema,
@@ -89,6 +90,7 @@ const TOKEN_URL = `${API_BASE}/v1/oauth2/token`;
 const REVOKE_URL = `${API_BASE}/v1/oauth2/revoke`;
 const ORGANIZATIONS_URL = `${API_BASE}/v1/organizations/`;
 const METRICS_URL = `${API_BASE}/v1/metrics/`;
+const METRICS_LIMITS_URL = `${API_BASE}/v1/metrics/limits`;
 const CUSTOMERS_URL = `${API_BASE}/v1/customers/`;
 const ORDERS_URL = `${API_BASE}/v1/orders/`;
 const SUBSCRIPTIONS_URL = `${API_BASE}/v1/subscriptions/`;
@@ -434,6 +436,10 @@ function utcMonthStart(at: Date): Date {
   return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1));
 }
 
+function utcDayStartMs(at: Date): number {
+  return Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate());
+}
+
 // Polar returns currency values in cents, sometimes with a fraction. As a decimal in dollars they
 // go through the app's one rounding rule (src/lib/money.ts): summed exactly, rounded once.
 function centsToDollars(cents: number): Decimal {
@@ -466,16 +472,129 @@ function seriesOf(periods: readonly MetricPeriod[], field: PeriodField): number[
   return values;
 }
 
+const COUNTS = [
+  { field: "orders", metricKey: "polar.orders.month", noun: "Orders", unit: "orders" },
+  { field: "new_subscriptions", metricKey: "polar.subscriptions.new.month", noun: "New subscriptions", unit: "subscriptions" },
+  { field: "canceled_subscriptions", metricKey: "polar.subscriptions.canceled.month", noun: "Canceled subscriptions", unit: "subscriptions" },
+] as const;
+
+const RATES = [
+  { field: "monthly_recurring_revenue", metricKey: "polar.mrr.usd", noun: "Monthly recurring revenue" },
+  { field: "annual_recurring_revenue", metricKey: "polar.arr.usd", noun: "Annual recurring revenue" },
+] as const;
+
+/** What every metric of one span shares: this month or now when live, one UTC day when `forDate` is set. */
+type Span = Pick<AdapterMetric, "externalAccountId" | "retrievedAt" | "provenance" | "timeframe" | "forDate">;
+
+/** Metrics of one span, and the fields a period lacked, which leave their metric out. */
+type SpanMetrics = { metrics: AdapterMetric[]; missing: PeriodField[] };
+
 /**
- * Metrics from one `GET /v1/metrics/` response read at `now` with a daily interval from the first
- * of the UTC month to today. Flows (revenue, fees, orders, new and canceled subscriptions) are the
- * sum of the month's days; run rates and the active count are the latest day's value.
+ * The flows (revenue, fees, orders, new and canceled subscriptions) over `periods`, each the sum
+ * of the periods: this month's running total, or one past day's daily amount.
+ */
+function flowMetrics(periods: readonly MetricPeriod[], span: Span, ctx: AdapterContext): SpanMetrics {
+  const metrics: AdapterMetric[] = [];
+  const missing: PeriodField[] = [];
+  const series = (field: PeriodField) => {
+    const values = seriesOf(periods, field);
+    if (values === undefined) missing.push(field);
+    return values;
+  };
+  const when = span.forDate ?? "this month";
+  const revenue = series("revenue");
+  if (revenue !== undefined) {
+    const dollars = revenue.map(centsToDollars);
+    metrics.push({
+      ...span,
+      kind: "revenue",
+      metricKey: "polar.revenue.month.usd",
+      label: `Revenue before fees, ${when} (${METRICS_CURRENCY})`,
+      amountMinor: toUsdMinor(dollars),
+      currency: METRICS_CURRENCY,
+    });
+    const netRevenue = series("net_revenue");
+    if (netRevenue !== undefined) {
+      // Net revenue is revenue after Polar's platform and payment processor fees, so the
+      // difference is what Polar kept. Never inferred from a price list.
+      const fees = netRevenue.map((cents) => {
+        const net = centsToDollars(cents);
+        return { coefficient: -net.coefficient, scale: net.scale };
+      });
+      const feesMinor = toUsdMinor([...dollars, ...fees]);
+      if (feesMinor >= 0) {
+        metrics.push({
+          ...span,
+          kind: "verified_spend",
+          metricKey: "polar.fees.month.usd",
+          label: `Polar fees, ${when} (${METRICS_CURRENCY})`,
+          amountMinor: feesMinor,
+          currency: METRICS_CURRENCY,
+        });
+      } else {
+        // More net than gross cannot be shown as spend.
+        ctx.logger.warn("polar.fees.net_credit", { currency: METRICS_CURRENCY, ...(span.forDate === undefined ? {} : { forDate: span.forDate }) });
+      }
+    }
+  }
+  for (const { field, metricKey, noun, unit } of COUNTS) {
+    const values = series(field);
+    if (values === undefined) continue;
+    const label = span.forDate === undefined ? `${noun} this month` : `${noun} on ${span.forDate}`;
+    metrics.push({ ...span, kind: "usage", metricKey, label, value: values.reduce((sum, value) => sum + value, 0), unit });
+  }
+  return { metrics, missing };
+}
+
+/**
+ * MRR, ARR, and active subscriptions as `period` holds them, a point: now from the latest day, or
+ * the end of a past day, when Polar counts them (Analytics: "at the end of each interval").
+ */
+function pointMetrics(period: MetricPeriod, span: Span): SpanMetrics {
+  const metrics: AdapterMetric[] = [];
+  const missing: PeriodField[] = [];
+  const at = span.forDate === undefined ? "" : ` at the end of ${span.forDate}`;
+  for (const { field, metricKey, noun } of RATES) {
+    const cents = period[field];
+    if (cents === null || cents === undefined) {
+      missing.push(field);
+      continue;
+    }
+    metrics.push({
+      ...span,
+      kind: "recurring_revenue",
+      metricKey,
+      label: `${noun}${at} (${METRICS_CURRENCY})`,
+      amountMinor: toUsdMinor([centsToDollars(cents)]),
+      currency: METRICS_CURRENCY,
+    });
+  }
+  const active = period.active_subscriptions;
+  if (active === null || active === undefined) {
+    missing.push("active_subscriptions");
+  } else {
+    metrics.push({ ...span, kind: "usage", metricKey: "polar.subscriptions.active", label: `Active subscriptions${at}`, value: active, unit: "subscriptions" });
+  }
+  return { metrics, missing };
+}
+
+/**
+ * Metrics from one `GET /v1/metrics/` response read at `now` with a daily interval up to today.
+ * Flows (revenue, fees, orders, new and canceled subscriptions) are the sum of this month's days;
+ * run rates and the active count are the latest day's value.
+ *
+ * On an account's first sync (`backfillFrom`), each UTC day the response holds from `backfillFrom`
+ * to yesterday is also stated: the flows as that day's daily amount, the rest as a point at the
+ * end of the day (docs/adapters.md, "Past days on the first sync"). Only keys this batch reads
+ * live, since a past day needs its live reading. A value Polar does not have leaves that day of
+ * that metric out, and is logged.
  */
 export function analyticsMetrics(
   response: MetricsResponse,
   now: Date,
   externalAccountId: string,
   ctx: AdapterContext,
+  backfillFrom?: string,
 ): AdapterMetric[] {
   const monthStart = utcMonthStart(now);
   const periods = response.periods
@@ -486,94 +605,24 @@ export function analyticsMetrics(
 
   // At the first instant of a month the period would be empty, which a timeframe cannot be.
   if (monthStart.getTime() < now.getTime() && periods.length > 0) {
-    const month = { ...common, timeframe: { type: "period", start: monthStart, end: now } } as const;
-    const revenue = seriesOf(periods, "revenue");
-    const netRevenue = seriesOf(periods, "net_revenue");
-    if (revenue !== undefined) {
-      const dollars = revenue.map(centsToDollars);
-      metrics.push({
-        ...month,
-        kind: "revenue",
-        metricKey: "polar.revenue.month.usd",
-        label: `Revenue before fees, this month (${METRICS_CURRENCY})`,
-        amountMinor: toUsdMinor(dollars),
-        currency: METRICS_CURRENCY,
-      });
-      if (netRevenue !== undefined) {
-        // Net revenue is revenue after Polar's platform and payment processor fees, so the
-        // difference is what Polar kept. Never inferred from a price list.
-        const fees = netRevenue.map((cents) => {
-          const net = centsToDollars(cents);
-          return { coefficient: -net.coefficient, scale: net.scale };
-        });
-        const feesMinor = toUsdMinor([...dollars, ...fees]);
-        if (feesMinor >= 0) {
-          metrics.push({
-            ...month,
-            kind: "verified_spend",
-            metricKey: "polar.fees.month.usd",
-            label: `Polar fees, this month (${METRICS_CURRENCY})`,
-            amountMinor: feesMinor,
-            currency: METRICS_CURRENCY,
-          });
-        } else {
-          // More net than gross cannot be shown as spend.
-          ctx.logger.warn("polar.fees.net_credit", { currency: METRICS_CURRENCY });
-        }
-      }
-    }
-    const counts = [
-      { field: "orders", metricKey: "polar.orders.month", label: "Orders this month", unit: "orders" },
-      {
-        field: "new_subscriptions",
-        metricKey: "polar.subscriptions.new.month",
-        label: "New subscriptions this month",
-        unit: "subscriptions",
-      },
-      {
-        field: "canceled_subscriptions",
-        metricKey: "polar.subscriptions.canceled.month",
-        label: "Canceled subscriptions this month",
-        unit: "subscriptions",
-      },
-    ] as const;
-    for (const { field, metricKey, label, unit } of counts) {
-      const values = seriesOf(periods, field);
-      if (values === undefined) continue;
-      metrics.push({ ...month, kind: "usage", metricKey, label, value: values.reduce((sum, value) => sum + value, 0), unit });
-    }
+    metrics.push(...flowMetrics(periods, { ...common, timeframe: { type: "period", start: monthStart, end: now } }, ctx).metrics);
   }
-
   const latest = periods.at(-1);
-  if (latest !== undefined) {
-    const point = { ...common, timeframe: { type: "point", at: now } } as const;
-    const rates = [
-      { field: "monthly_recurring_revenue", metricKey: "polar.mrr.usd", label: `Monthly recurring revenue (${METRICS_CURRENCY})` },
-      { field: "annual_recurring_revenue", metricKey: "polar.arr.usd", label: `Annual recurring revenue (${METRICS_CURRENCY})` },
-    ] as const;
-    for (const { field, metricKey, label } of rates) {
-      const cents = latest[field];
-      if (cents === null || cents === undefined) continue;
-      metrics.push({
-        ...point,
-        kind: "recurring_revenue",
-        metricKey,
-        label,
-        amountMinor: toUsdMinor([centsToDollars(cents)]),
-        currency: METRICS_CURRENCY,
-      });
-    }
-    const active = latest.active_subscriptions;
-    if (active !== null && active !== undefined) {
-      metrics.push({
-        ...point,
-        kind: "usage",
-        metricKey: "polar.subscriptions.active",
-        label: "Active subscriptions",
-        value: active,
-        unit: "subscriptions",
-      });
-    }
+  if (latest !== undefined) metrics.push(...pointMetrics(latest, { ...common, timeframe: { type: "point", at: now } }).metrics);
+  if (backfillFrom === undefined) return metrics;
+
+  const live = new Set(metrics.map((metric) => metric.metricKey));
+  const fromMs = Date.parse(`${backfillFrom}T00:00:00.000Z`);
+  const todayMs = utcDayStartMs(now);
+  for (const period of response.periods) {
+    const startMs = utcDayStartMs(period.timestamp);
+    if (startMs < fromMs || startMs >= todayMs) continue;
+    const day = { ...common, forDate: new Date(startMs).toISOString().slice(0, 10) };
+    const flows = flowMetrics([period], { ...day, timeframe: { type: "period", start: new Date(startMs), end: new Date(startMs + DAY_MS) } }, ctx);
+    const points = pointMetrics(period, { ...day, timeframe: { type: "point", at: new Date(startMs + DAY_MS - 1) } });
+    metrics.push(...[...flows.metrics, ...points.metrics].filter((metric) => live.has(metric.metricKey)));
+    const missing = [...flows.missing, ...points.missing];
+    if (missing.length > 0) ctx.logger.warn("polar.metrics.day_missing", { forDate: day.forDate, metrics: missing });
   }
   return metrics;
 }
@@ -597,15 +646,34 @@ export function newCustomersMetric(count: number, now: Date, externalAccountId: 
   ];
 }
 
+/**
+ * Where the first sync's metrics read starts: `backfillFrom`, moved later when Polar's metrics
+ * start later (`min_date`) or a daily read cannot span that far (`max_days`), both from
+ * `GET /v1/metrics/limits`.
+ */
+async function backfillStartMs(credential: OAuthCredential, backfillFrom: string, now: Date, ctx: AdapterContext): Promise<number> {
+  const limits = await polarGet(ctx, credential, METRICS_LIMITS_URL, new URLSearchParams(), MetricsLimitsSchema, "metrics:read");
+  const backfillMs = Date.parse(`${backfillFrom}T00:00:00.000Z`);
+  const maxDays = limits.intervals.day.max_days;
+  // The reference does not say whether `max_days` counts both ends, so the range counts both.
+  const startMs = Math.max(backfillMs, Date.parse(`${limits.min_date}T00:00:00.000Z`), utcDayStartMs(now) - (maxDays - 1) * DAY_MS);
+  if (startMs > backfillMs) ctx.logger.warn("polar.metrics.backfill_shortened", { backfillFrom, minDate: limits.min_date, maxDays });
+  return startMs;
+}
+
 async function syncAnalytics(
   credential: OAuthCredential,
   externalAccountId: string,
   now: Date,
+  backfillFrom: string | undefined,
   ctx: AdapterContext,
 ): Promise<AdapterMetric[]> {
-  // Totals cover the whole month to date, so every sync reads it again; no cursor here.
+  // Totals cover the whole month to date, so every sync reads it again; no cursor here. The first
+  // sync reads from `backfillFrom` too, in the same request.
+  const monthStartMs = utcMonthStart(now).getTime();
+  const startMs = backfillFrom === undefined ? monthStartMs : Math.min(monthStartMs, await backfillStartMs(credential, backfillFrom, now, ctx));
   const params = new URLSearchParams({
-    start_date: utcMonthStart(now).toISOString().slice(0, 10),
+    start_date: new Date(startMs).toISOString().slice(0, 10),
     end_date: now.toISOString().slice(0, 10),
     interval: "day",
     timezone: "UTC",
@@ -613,7 +681,7 @@ async function syncAnalytics(
   });
   for (const slug of METRIC_SLUGS) params.append("metrics", slug);
   const response = await polarGet(ctx, credential, METRICS_URL, params, MetricsResponseSchema, "metrics:read");
-  return analyticsMetrics(response, now, externalAccountId, ctx);
+  return analyticsMetrics(response, now, externalAccountId, ctx, backfillFrom);
 }
 
 async function syncNewCustomers(
@@ -1180,7 +1248,7 @@ export const polarAdapter: ProviderAdapter = {
     const since = eventsSince(input.cursor, now, ctx);
     const [orders, started, canceled, refunds] = timelineStreams(externalAccountId, since);
     const [analytics, customers, ...timeline] = await Promise.all([
-      settle(syncAnalytics(credential, externalAccountId, now, ctx)),
+      settle(syncAnalytics(credential, externalAccountId, now, input.backfillFrom, ctx)),
       settle(syncNewCustomers(credential, externalAccountId, now, ctx)),
       settle(readStream(orders, credential, externalAccountId, since, ctx)),
       settle(readStream(started, credential, externalAccountId, since, ctx)),
