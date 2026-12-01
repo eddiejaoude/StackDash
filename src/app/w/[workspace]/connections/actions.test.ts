@@ -353,3 +353,38 @@ describe("exploreWithSampleData and a workspace that gains a connection meanwhil
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
 });
+
+/** The connections table as deleteConnection reads one row and deletes it, with the delete's answer. */
+function stubDelete(row: Row | null, deleted: Readonly<{ data: readonly { id: string }[] | null; error: { message: string } | null }>): void {
+  mocks.createClient.mockResolvedValue({
+    from: () => ({
+      select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: row, error: null }) }) }) }),
+      delete: () => ({ eq: () => ({ eq: () => ({ select: async () => deleted }) }) }),
+    }),
+  });
+}
+
+describe("deleteConnection and the workspace header (#699)", () => {
+  // Disconnected, so the delete has no webhook to remove and no grant to revoke first.
+  const DISCONNECTED: Row = { ...GITHUB, status: "revoked" };
+
+  it("deletes the connection and opens the connections page with a fresh header", async () => {
+    stubDelete(DISCONNECTED, { data: [{ id: DISCONNECTED.id }], error: null });
+    await expect(deleteConnection(null, guardedForm({ connectionId: DISCONNECTED.id }))).rejects.toMatchObject({
+      digest: expect.stringContaining(";/w/acme/connections?deleted=github;"),
+    });
+    // The workspace layout renders again with the connections page, so its header stops counting
+    // the deleted connection.
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["the connection is already gone (boundary: not found)", null, { data: null, error: null }, { ok: false, message: "That item no longer exists in this workspace. Reload the page to see what is current." }],
+    ["the delete fails", DISCONNECTED, { data: null, error: { message: "database unreachable" } }, { ok: false, message: "The connection could not be deleted. Try again in a moment.", referenceId: "ref-570" }],
+    ["the database deletes no row (boundary: refused by row level security)", DISCONNECTED, { data: [], error: null }, { ok: false, message: "Only owners and admins can connect providers." }],
+  ] as const)("refreshes nothing when %s", async (_case, row, deleted, result) => {
+    stubDelete(row, deleted);
+    expect(await deleteConnection(null, guardedForm({ connectionId: DISCONNECTED.id }))).toEqual(result);
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+});

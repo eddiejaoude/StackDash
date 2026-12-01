@@ -496,17 +496,32 @@ ownerTest.describe("connecting a provider as the owner", () => {
   ownerTest("deletes a connection and its history after a separate confirmation", async ({ page }) => {
     const workspace = await createTestWorkspace("Delete connection");
     try {
+      // A second connection that stays, so the header has something left to count after the delete.
+      await insertConnection(workspace.id);
       const connectionId = await connectThroughUi(page, workspace);
+      // The header counts both, with its live channel up.
+      const indicator = page.getByRole("button", { name: /^Live updates/ });
+      await expect(indicator).toHaveAccessibleName("Live updates, 2 connected");
       await page.getByRole("main").getByRole("button", { name: "Delete connection and history", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "Delete this connection and its history?" });
       await dialog.getByRole("button", { name: "Delete connection and history", exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`/w/${workspace.slug}/connections\\?deleted=fake`));
+      // The header counts what is left as the connections page opens, with no reload (#699). Read
+      // once and before anything else: the count must be right in the render the redirect brings,
+      // not eventually. Nothing about a delete sends a live refresh today, and a retrying assertion
+      // would start passing on a stale header the day something does.
+      const headerAsOpened = await indicator.ariaSnapshot();
       await expect(page.getByRole("status").filter({ hasText: "Connection deleted" })).toBeVisible();
-      const { count } = await adminClient()
-        .from("connections")
-        .select("id", { count: "exact", head: true })
-        .eq("id", connectionId);
-      expect(count).toBe(0);
+      if (EVIDENCE) await page.screenshot({ path: "pr-evidence/after/connection-delete-header-1280.png", animations: "disabled", style: HIDE_DEV_INDICATOR });
+      const admin = adminClient();
+      const [{ count: deleted }, { count: active, error }] = await Promise.all([
+        admin.from("connections").select("id", { count: "exact", head: true }).eq("id", connectionId),
+        admin.from("connections").select("id", { count: "exact", head: true }).eq("workspace_id", workspace.id).eq("status", "active"),
+      ]);
+      if (error) throw new Error(`Counting active connections failed (code ${error.code}).`);
+      expect(deleted).toBe(0);
+      expect(active).toBe(1);
+      expect(headerAsOpened).toBe(`- button "Live updates, ${active} connected"`);
     } finally {
       await deleteTestWorkspace(workspace);
     }
