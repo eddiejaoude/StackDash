@@ -13,6 +13,7 @@ import {
   alertSettingsPath,
   assistantSetupPath,
   connectionAlertsOfferPath,
+  readmeBadgePath,
   workspacePath,
 } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform, type WorkspaceAction, type WorkspaceRole } from "@/lib/workspaces/permissions";
@@ -27,8 +28,8 @@ import { DismissChecklistButton } from "./dismiss-checklist-button";
  *
  * "Choose where alerts go" opens the alerts offered on the newest active connection's page (#702,
  * step 5 of #411) while it is to do, and alert settings once it is done or when nothing is
- * connected. "Share a badge" will become the one-step badge publish (#411 step 11); until then it
- * opens the Projects list, the first step to a project's public metrics page and its share dialog.
+ * connected. "Add a badge to your README" opens the one-step badge page (#705, step 11 of #411),
+ * which previews one metric and publishes it with one confirm.
  */
 
 type StepCopy = Readonly<{
@@ -63,11 +64,11 @@ const STEPS: Readonly<Record<OnboardingStepId, StepCopy>> = {
     href: assistantSetupPath,
   },
   badge: {
-    title: "Share a badge",
-    description: "Publish a metric from a project, then share it as a badge or a link.",
-    linkLabel: "Go to Projects",
+    title: "Add a badge to your README",
+    description: "Publish one metric as a badge and copy its Markdown.",
+    linkLabel: "Add a badge",
     action: "publish_metrics",
-    href: (slug) => workspacePath(slug, "projects"),
+    href: readmeBadgePath,
   },
 };
 
