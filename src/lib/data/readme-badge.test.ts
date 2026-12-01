@@ -110,12 +110,14 @@ describe("readReadmeBadge", () => {
     if (state.state !== "preview") throw new Error("Expected a preview");
     expect(state.target).toEqual({ projectId: null, name: "Acme", pageEnabled: false });
     expect(state.options.map((option) => option.metricId)).toEqual(["github-stars"]);
+    expect(state.chosen).toBe("github-stars");
     const [option] = state.options;
     expect(option?.values[0]).toMatchObject({ status: "available", value: 1204, simulated: false });
     // The only snapshot is today's, so a week ago has no value.
     expect(option?.values[7]).toMatchObject({ status: "unavailable" });
     expect(option?.accounts).toEqual([{ id: accountId, provider: "github", displayName: "example-org", kind: "organization", inProject: false }]);
     expect(option?.assignIds).toEqual([accountId]);
+    expect(option?.alsoChanges).toEqual([]);
     expect(state.blocked.map((blocked) => [blocked.metricId, blocked.reason])).toEqual([
       ["vercel-deployments-30d", "not_connected"],
       ["supabase-signups-30d", "not_connected"],
@@ -150,6 +152,55 @@ describe("readReadmeBadge", () => {
     expect(state.elsewhere).toEqual({ counts: [{ provider: "github", accounts: 1 }], complete: true });
   });
 
+  it("reuses only the project whose name equals a workspace name with `*`, never one `*` matches as any character (boundary: `*` in the name)", async () => {
+    const workspace = { ...WORKSPACE, name: "Acme*" };
+    const tables = emptyTables();
+    // Created first, so it sorts first by id: the read returns it before the exact match.
+    const decoy = project(tables, "AcmeX");
+    const target = project(tables, "ACME*");
+    stars(tables, account(tables, connection(tables, "github", new Date("2026-11-01T00:00:00Z")), "example-org"), 10);
+
+    const both = await readReadmeBadge(fakeSupabase(tables).db, workspace, NOW);
+    if (both.state !== "preview") throw new Error("Expected a preview");
+    expect(both.target).toEqual({ projectId: target, name: "ACME*", pageEnabled: false });
+
+    tables.projects = (tables.projects ?? []).filter((row) => row.id === decoy);
+    const decoyOnly = await readReadmeBadge(fakeSupabase(tables).db, workspace, NOW);
+    if (decoyOnly.state !== "preview") throw new Error("Expected a preview");
+    expect(decoyOnly.target).toEqual({ projectId: null, name: "Acme*", pageEnabled: false });
+  });
+
+  it("names the values the reused project publishes already that the accounts to add change (boundary: other live publications)", async () => {
+    const tables = emptyTables();
+    const target = project(tables, "Acme");
+    const github = connection(tables, "github", new Date("2026-11-01T00:00:00Z"));
+    stars(tables, account(tables, github, "example-org"), 10);
+    const live = { workspace_id: WORKSPACE_ID, project_id: target, rounding: "exact", delay_days: 0 };
+    tables.published_metrics?.push(
+      { ...live, id: id(), metric_id: "github-actions-minutes-month", published_at: "2026-11-20T09:00:00Z", revoked_at: null },
+      { ...live, id: id(), metric_id: "github-stars-gained-30d", published_at: "2026-11-10T09:00:00Z", revoked_at: null },
+      // Counts no GitHub account, so adding one does not change it.
+      { ...live, id: id(), metric_id: "vercel-deployments-7d", published_at: "2026-11-11T09:00:00Z", revoked_at: null },
+      // No longer public.
+      { ...live, id: id(), metric_id: "github-stars-gained-7d", published_at: "2026-11-09T09:00:00Z", revoked_at: "2026-11-12T09:00:00Z" },
+    );
+
+    const state = await read(tables);
+    if (state.state !== "preview") throw new Error("Expected a preview");
+    expect(state.target.projectId).toBe(target);
+    expect(state.options[0]?.alsoChanges).toEqual([
+      { metricId: "github-stars-gained-30d", label: "GitHub stars gained in 30 days" },
+      { metricId: "github-actions-minutes-month", label: "GitHub Actions minutes this month" },
+    ]);
+
+    // With every account in the project already, nothing it publishes changes.
+    tables.external_accounts = (tables.external_accounts ?? []).map((row) => ({ ...row, project_id: target }));
+    const assigned = await read(tables);
+    if (assigned.state !== "preview") throw new Error("Expected a preview");
+    expect(assigned.options[0]?.assignIds).toEqual([]);
+    expect(assigned.options[0]?.alsoChanges).toEqual([]);
+  });
+
   it("falls through to deployments in 30 days without GitHub, counting a zero (boundary: second in the order)", async () => {
     const tables = emptyTables();
     const vercel = account(tables, connection(tables, "vercel", new Date(NOW.getTime() - 40 * DAY_MS)), "acme-team");
@@ -158,6 +209,7 @@ describe("readReadmeBadge", () => {
     const state = await read(tables);
     if (state.state !== "preview") throw new Error("Expected a preview");
     expect(state.options.map((option) => option.metricId)).toEqual(["vercel-deployments-30d"]);
+    expect(state.chosen).toBe("vercel-deployments-30d");
     expect(state.options[0]?.values[0]).toMatchObject({ status: "available", value: 0 });
   });
 
@@ -169,6 +221,7 @@ describe("readReadmeBadge", () => {
     const state = await read(tables);
     if (state.state !== "preview") throw new Error("Expected a preview");
     expect(state.options).toEqual([]);
+    expect(state.chosen).toBeNull();
     expect(state.blocked).toContainEqual({
       metricId: "vercel-deployments-30d",
       label: "Deployments in 30 days",
@@ -187,6 +240,7 @@ describe("readReadmeBadge", () => {
     const state = await read(tables);
     if (state.state !== "preview") throw new Error("Expected a preview");
     expect(state.options).toEqual([]);
+    expect(state.chosen).toBeNull();
     expect(state.blocked.map((blocked) => blocked.reason)).toEqual(["too_many_accounts", "too_many_accounts", "too_many_accounts", "too_many_accounts"]);
     expect(warn).toHaveBeenCalledExactlyOnceWith("readme_badge.accounts_over_limit", { workspaceId: WORKSPACE_ID, projectId: null });
   });

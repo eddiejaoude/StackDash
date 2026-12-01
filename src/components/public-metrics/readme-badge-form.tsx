@@ -12,7 +12,7 @@ import type { ReadmeBadgeOption, ReadmeBadgeTarget } from "@/lib/data/readme-bad
 import { PROVIDER_NAMES } from "@/lib/providers";
 import { allowedRoundings, formulaPath, ROUNDING_LABELS, type PublishedMetricRounding } from "@/lib/public-metrics/definitions";
 import { DELAY_CHOICES } from "@/lib/public-metrics/display";
-import { badgeDataUrl, readmeBadgeValue } from "@/lib/public-metrics/readme-badge";
+import { badgeDataUrl, readmeBadgeValue, type ReadmeBadgeMetricId } from "@/lib/public-metrics/readme-badge";
 import { badgeAltText, metricSentence, shareableMetric } from "@/lib/public-metrics/share";
 
 import { Failure, useAnnouncedAction } from "./publication-controls";
@@ -32,33 +32,36 @@ export function ReadmeBadgeForm({
   workspaceSlug,
   target,
   options,
+  chosen,
   headingId,
   focusId,
-  disclosure,
+  disclosures,
   accountsNote,
 }: {
   workspaceSlug: string;
   target: ReadmeBadgeTarget;
-  /** At least one; the first is preselected. */
+  /** At least one. */
   options: readonly ReadmeBadgeOption[];
+  /** The preselected metric, one of `options`. */
+  chosen: ReadmeBadgeMetricId;
   /** The preview's heading. */
   headingId: string;
   /** Takes focus after publishing, when the published badge replaces this form. */
   focusId: string;
-  /** What becomes public and what stays private, under the preview. */
-  disclosure: ReactNode;
+  /** What becomes public and what stays private under the preview, for each metric of `options`. */
+  disclosures: Readonly<Partial<Record<ReadmeBadgeMetricId, ReactNode>>>;
   /** Under the accounts: those other projects hold, which are not counted. */
   accountsNote: ReactNode;
 }) {
   const [state, formAction, pending] = useAnnouncedAction(publishReadmeBadge, focusId);
-  const [metricId, setMetricId] = useState(options[0]?.metricId);
+  const [metricId, setMetricId] = useState(chosen);
   const [chosenRounding, setRounding] = useState<PublishedMetricRounding>("exact");
   const [delayDays, setDelayDays] = useState<0 | 7>(0);
   const baseId = useId();
 
   // A refused publish refreshes the page with a new preview, which may no longer offer the metric
-  // chosen here; the preselected one stands in for it.
-  const option = options.find((candidate) => candidate.metricId === metricId) ?? options[0];
+  // chosen here; the new preview's preselected one stands in for it.
+  const option = options.find((candidate) => candidate.metricId === metricId) ?? options.find((candidate) => candidate.metricId === chosen);
   if (option === undefined) return null;
   const roundings = allowedRoundings(option.unit);
   const rounding = roundings.includes(chosenRounding) ? chosenRounding : "exact";
@@ -86,7 +89,7 @@ export function ReadmeBadgeForm({
             <label htmlFor={ids.metric} className="block text-xs font-medium text-muted">
               Metric
             </label>
-            <select id={ids.metric} name="metricId" value={option.metricId} onChange={(event) => setMetricId(options.find((candidate) => candidate.metricId === event.target.value)?.metricId)} className={SELECT_CLASS}>
+            <select id={ids.metric} name="metricId" value={option.metricId} onChange={(event) => setMetricId(options.find((candidate) => candidate.metricId === event.target.value)?.metricId ?? chosen)} className={SELECT_CLASS}>
               {options.map((candidate) => (
                 <option key={candidate.metricId} value={candidate.metricId}>
                   {candidate.label}
@@ -145,7 +148,7 @@ export function ReadmeBadgeForm({
         </p>
       </section>
 
-      {disclosure}
+      {disclosures[option.metricId]}
 
       <section aria-labelledby={ids.project} className="rounded-xl border border-line bg-panel px-6 py-5 text-sm">
         <h2 id={ids.project} className="font-semibold">

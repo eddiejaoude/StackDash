@@ -5,11 +5,11 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ProviderId } from "@/lib/adapters/types";
 import type { WorkspaceRef } from "@/lib/data/workspaces";
 import { log } from "@/lib/log/logger";
-import { countsProvider, publicMetricDefinition, type PublicMetricId, type PublishedMetricRounding } from "@/lib/public-metrics/definitions";
+import { countsProvider, PUBLIC_METRIC_IDS, publicMetricDefinition, type PublicMetricId, type PublishedMetricRounding } from "@/lib/public-metrics/definitions";
 import { computePublicMetrics, historyStart, type PublicMetricStore, type SourceAccount, type UnavailableReason } from "@/lib/public-metrics/engine";
 import { projectPagePath } from "@/lib/public-metrics/project-page";
 import { computePublishedEngineMetrics, unavailablePublishedEngineMetrics, type PublishedEngineMetric } from "@/lib/public-metrics/published";
-import { README_BADGE_METRICS, type ReadmeBadgeChoice, type ReadmeBadgeMetricId } from "@/lib/public-metrics/readme-badge";
+import { chooseReadmeBadgeMetric, README_BADGE_METRICS, type ReadmeBadgeChoice, type ReadmeBadgeMetricId } from "@/lib/public-metrics/readme-badge";
 import type { ShareProjectPage } from "@/lib/public-metrics/share";
 import { AccountBoundError, ACCOUNTS_LIMIT, createSupabaseMetricStore } from "@/lib/public-metrics/supabase-store";
 import type { Database } from "@/lib/supabase/database.types";
@@ -29,7 +29,9 @@ import { createClient } from "@/lib/supabase/server";
  *
  * The preview counts the target's included accounts and the unassigned ones, on connections that
  * are not disconnected (the metric store's rule). An account in another project is never counted
- * or moved: that project scopes its budgets, alert rules, and published values.
+ * or moved: that project scopes its budgets, alert rules, and published values. Assigning accounts
+ * to a project that already publishes values counted over its accounts changes those values too,
+ * so the preview names them.
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -51,6 +53,9 @@ export type ReadmeBadgeAccount = Readonly<{
   inProject: boolean;
 }>;
 
+/** A metric the target project publishes already, whose value counts the accounts publishing adds. */
+export type ReadmeBadgeAlsoChanges = Readonly<{ metricId: PublicMetricId; label: string }>;
+
 /** A metric that can show now, with the accounts its value counts. */
 export type ReadmeBadgeOption = ReadmeBadgeChoice &
   Readonly<{
@@ -58,6 +63,8 @@ export type ReadmeBadgeOption = ReadmeBadgeChoice &
     accounts: readonly ReadmeBadgeAccount[];
     /** The counted accounts with no project yet, which publishing assigns to the target, in id order. */
     assignIds: readonly string[];
+    /** The target's live publications that assigning `assignIds` changes, in the order they were published. */
+    alsoChanges: readonly ReadmeBadgeAlsoChanges[];
   }>;
 
 /** A metric that cannot show now, why, and for a count that needs more history, from when it can. */
@@ -89,8 +96,10 @@ export type ReadmeBadgeState =
   | Readonly<{
       state: "preview";
       target: ReadmeBadgeTarget;
-      /** The metrics that can show, in README_BADGE_METRICS order, so the preselected one is first. */
+      /** The metrics that can show, in README_BADGE_METRICS order. */
       options: readonly ReadmeBadgeOption[];
+      /** The one the page preselects (chooseReadmeBadgeMetric), or null when none can show. */
+      chosen: ReadmeBadgeMetricId | null;
       /** The metrics that cannot, in the same order. */
       blocked: readonly ReadmeBadgeBlocked[];
       elsewhere: AccountsElsewhere;
@@ -198,7 +207,7 @@ async function readPreview(db: Db, workspace: Workspace, now: Date): Promise<Rea
   const target = await resolveTarget(db, workspace);
   const store = readAccountsOnce(createSupabaseMetricStore(db, workspace.id, { kind: "project_or_unassigned", projectId: target.projectId }));
 
-  const [sources, elsewhere] = await Promise.all([
+  const [sources, elsewhere, published] = await Promise.all([
     store.accounts().catch((error: unknown) => {
       // Past the bound no number may be computed (#220): every metric says so, and nothing is offered.
       if (!(error instanceof AccountBoundError)) throw error;
@@ -206,6 +215,7 @@ async function readPreview(db: Db, workspace: Workspace, now: Date): Promise<Rea
       return null;
     }),
     readAccountsElsewhere(db, workspace, target.projectId),
+    readTargetPublications(db, workspace, target.projectId),
   ]);
   if (sources === null) {
     const blocked = README_BADGE_METRICS.map((metricId) => ({
@@ -214,7 +224,7 @@ async function readPreview(db: Db, workspace: Workspace, now: Date): Promise<Rea
       reason: "too_many_accounts" as const,
       canShowFrom: null,
     }));
-    return { state: "preview", target, options: [], blocked, elsewhere };
+    return { state: "preview", target, options: [], chosen: null, blocked, elsewhere };
   }
 
   const late = new Date(now.getTime() - LATE_DAYS * DAY_MS);
@@ -248,6 +258,7 @@ async function readPreview(db: Db, workspace: Workspace, now: Date): Promise<Rea
         return detail === undefined ? [] : [{ id: source.accountId, provider: source.provider, ...detail }];
       })
       .sort((a, b) => BADGE_PROVIDERS.indexOf(a.provider) - BADGE_PROVIDERS.indexOf(b.provider) || a.displayName.localeCompare(b.displayName, "en-US"));
+    const assigned = accounts.filter((account) => !account.inProject);
     options.push({
       metricId,
       label: definition.label,
@@ -255,13 +266,42 @@ async function readPreview(db: Db, workspace: Workspace, now: Date): Promise<Rea
       provenance: definition.provenance,
       values: { 0: result, 7: delayed.result },
       accounts,
-      assignIds: accounts
-        .filter((account) => !account.inProject)
-        .map((account) => account.id)
-        .sort(),
+      assignIds: assigned.map((account) => account.id).sort(),
+      // The target has no live README badge metric here (that would be the published state), so
+      // each of these is another metric.
+      alsoChanges: published.flatMap((publishedId) => {
+        const other = publicMetricDefinition(publishedId);
+        return assigned.some((account) => countsProvider(other, account.provider)) ? [{ metricId: publishedId, label: other.label }] : [];
+      }),
     });
   });
-  return { state: "preview", target, options, blocked: await Promise.all(blockedRequests), elsewhere };
+  const chosen = chooseReadmeBadgeMetric(computed.filter((_, index) => index % 2 === 0));
+  return {
+    state: "preview",
+    target,
+    options,
+    chosen: README_BADGE_METRICS.find((metricId) => metricId === chosen?.metricId) ?? null,
+    blocked: await Promise.all(blockedRequests),
+    elsewhere,
+  };
+}
+
+/** The engine metrics the target publishes now, oldest first; none for a project to create. */
+async function readTargetPublications(db: Db, workspace: Workspace, projectId: string | null): Promise<readonly PublicMetricId[]> {
+  if (projectId === null) return [];
+  // published_metrics_live_metric_key: at most one live row per metric.
+  const { data, error } = await db
+    .from("published_metrics")
+    .select("metric_id")
+    .eq("workspace_id", workspace.id)
+    .eq("project_id", projectId)
+    .is("revoked_at", null)
+    .not("metric_id", "is", null)
+    .order("published_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(PUBLIC_METRIC_IDS.length);
+  if (error) throw new Error("Failed to read what the README badge's project publishes", { cause: error });
+  return data.flatMap((row) => (row.metric_id === null ? [] : [row.metric_id]));
 }
 
 async function blockedMetric(store: PublicMetricStore, metricId: ReadmeBadgeMetricId, reason: UnavailableReason): Promise<ReadmeBadgeBlocked> {

@@ -8,11 +8,19 @@ import { LockIcon } from "@/components/icons";
 import { PublicationAnnouncer, UnpublishButton } from "@/components/public-metrics/publication-controls";
 import { ReadmeBadgeForm, ReadmeBadgeLinks } from "@/components/public-metrics/readme-badge-form";
 import { requestPublicOrigin } from "@/lib/connections/oauth-state";
-import { loadReadmeBadge, type AccountsElsewhere, type ReadmeBadgeBlocked, type ReadmeBadgeState, type ReadmeBadgeTarget } from "@/lib/data/readme-badge";
+import {
+  loadReadmeBadge,
+  type AccountsElsewhere,
+  type ReadmeBadgeBlocked,
+  type ReadmeBadgeOption,
+  type ReadmeBadgeState,
+  type ReadmeBadgeTarget,
+} from "@/lib/data/readme-badge";
 import type { WorkspaceRef } from "@/lib/data/workspaces";
 import { formatDateTime, formatList, formatUtcDate } from "@/lib/format";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import { publicationSummary, UNAVAILABLE_LABELS } from "@/lib/public-metrics/display";
+import { HISTORY_DAYS } from "@/lib/public-metrics/history";
 import { badgeAltText, badgePath, CARD_TREND_DAYS, metricSentence, metricShareLinks, shareableMetric } from "@/lib/public-metrics/share";
 import { requireWorkspace } from "@/lib/workspaces/access";
 import { workspacePath } from "@/lib/workspaces/paths";
@@ -94,7 +102,7 @@ function ReadmeBadgeBody({ state, workspace, origin, projectsPath }: { state: Re
       .
     </p>
   );
-  if (state.options.length === 0) {
+  if (state.chosen === null) {
     return (
       <>
         <NothingToShow blocked={state.blocked} connectionsPath={workspacePath(workspace.slug, "connections")} accountsNote={accountsNote} />
@@ -102,15 +110,17 @@ function ReadmeBadgeBody({ state, workspace, origin, projectsPath }: { state: Re
       </>
     );
   }
+  const { target } = state;
   return (
     <>
       <ReadmeBadgeForm
         workspaceSlug={workspace.slug}
-        target={state.target}
+        target={target}
         options={state.options}
+        chosen={state.chosen}
         headingId={STATUS_HEADING_ID}
         focusId={STATUS_HEADING_ID}
-        disclosure={<Disclosure target={state.target} />}
+        disclosures={Object.fromEntries(state.options.map((option) => [option.metricId, <Disclosure key={option.metricId} target={target} option={option} />]))}
         accountsNote={accountsNote}
       />
       {otherMetrics}
@@ -118,8 +128,8 @@ function ReadmeBadgeBody({ state, workspace, origin, projectsPath }: { state: Re
   );
 }
 
-/** What publishing makes public and what it keeps private, said before the owner confirms. */
-function Disclosure({ target }: { target: ReadmeBadgeTarget }) {
+/** What publishing `option` makes public and what it keeps private, said before the owner confirms. */
+function Disclosure({ target, option }: { target: ReadmeBadgeTarget; option: ReadmeBadgeOption }) {
   const dataPath = `/api/public/projects/${target.projectId ?? "<project id>"}/metrics`;
   return (
     <div className="grid gap-6 lg:grid-cols-2">
@@ -134,6 +144,18 @@ function Disclosure({ target }: { target: ReadmeBadgeTarget }) {
             This project&apos;s public data, at <span className="break-all font-mono">{dataPath}</span>: the metric&apos;s label,
             value, provenance, rounding, timing, last synced time, and a link to how it is counted.
           </li>
+          {target.pageEnabled ? (
+            <li>
+              This project&apos;s public page, which is on: it will show this metric with its history of the last {HISTORY_DAYS} days
+              and its milestones.
+            </li>
+          ) : null}
+          {option.alsoChanges.length > 0 ? (
+            <li>
+              Adding these accounts also changes values this project already publishes:{" "}
+              {formatList(option.alsoChanges.map((changed) => changed.label))}.
+            </li>
+          ) : null}
         </ul>
       </section>
       <section aria-labelledby="readme-badge-private" className={SECTION_CLASS}>
@@ -248,7 +270,7 @@ function PublishedBadge({
         live: it shows the newest value after each sync until you unpublish it.{" "}
         {projectPage === null
           ? "It links to how the metric is counted, and the project name stays private."
-          : `It links to the project page at ${projectPage.path}, which shows the project name.`}
+          : `It links to the project page at ${projectPage.path}, which shows the project name, and this metric with its history of the last ${HISTORY_DAYS} days and its milestones.`}
       </p>
       <ReadmeBadgeLinks
         // The preview loads from this page's own origin, which img-src 'self' allows; the copied

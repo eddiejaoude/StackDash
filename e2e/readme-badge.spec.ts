@@ -86,6 +86,18 @@ async function seedProject(workspace: TestWorkspace, name: string): Promise<stri
   return data.id;
 }
 
+/** Turns the project's public page on. */
+async function seedPage(workspace: TestWorkspace, projectId: string): Promise<void> {
+  const { error } = await adminClient().from("project_pages").insert({ workspace_id: workspace.id, project_id: projectId, slug: "readme-badge-page", enabled: true });
+  check(error, "a project page");
+}
+
+/** A live publication of `metricId` from the project. */
+async function seedPublication(workspace: TestWorkspace, projectId: string, metricId: "github-stars-gained-30d"): Promise<void> {
+  const { error } = await adminClient().from("published_metrics").insert({ workspace_id: workspace.id, project_id: projectId, metric_id: metricId, published_by: workspace.ownerId });
+  check(error, "a publication");
+}
+
 /** A real GitHub account with no project, 1,204 stars today. */
 async function seedStars(workspace: TestWorkspace, options: ConnectionOptions = {}): Promise<void> {
   const connectionId = await seedConnection(workspace, "github", options);
@@ -339,7 +351,57 @@ ownerTest.describe("README badge as the owner", () => {
     }
   });
 
-  ownerTest("refuses a preview made stale by a new account, a move, or a new project, and writes nothing", async ({ page }) => {
+  ownerTest("says what a reused project with its page on and another publication adds publicly, then publishes into it", async ({ page }) => {
+    const workspace = await createTestWorkspace("Readme badge reuse");
+    try {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.routeWebSocket(/\/realtime\/v1\/websocket/, () => {});
+      const reused = await seedProject(workspace, workspace.name);
+      await seedPage(workspace, reused);
+      await seedPublication(workspace, reused, "github-stars-gained-30d");
+      const github = await seedConnection(workspace, "github");
+      const inProject = await seedAccount(workspace, github, "acme-org", reused);
+      await seedSnapshot(workspace, github, inProject, "github.stars.total", 800, "stars");
+      const added = await seedAccount(workspace, github, "example-org");
+      await seedSnapshot(workspace, github, added, "github.stars.total", 404, "stars");
+
+      await page.goto(badgePagePath(workspace));
+      await expect(page.getByLabel("Metric", { exact: true })).toHaveValue("github-stars");
+      await expect(section(page, "Preview").getByRole("status")).toContainText("GitHub stars: 1,204 stars.");
+      const becomesPublic = section(page, "Becomes public when you publish");
+      await expect(becomesPublic).toContainText(
+        "This project's public page, which is on: it will show this metric with its history of the last 90 days and its milestones.",
+      );
+      await expect(becomesPublic).toContainText("Adding these accounts also changes values this project already publishes: GitHub stars gained in 30 days.");
+      await expect(section(page, "Stays private")).toContainText("The badge links to this project's public page, which is on and shows the project name.");
+      const project = section(page, "Project");
+      await expect(project).toContainText(`${workspace.name}. An existing project, reused for this badge.`);
+      await expect(project.getByRole("listitem")).toHaveText([
+        /acme-org, GitHub organization\. Already in this project\./,
+        /example-org, GitHub organization\. Added to this project when you publish\./,
+      ]);
+      await capture(page.locator("main"), "readme-badge-reused-page-on");
+      await expectNoAxeViolations(page);
+
+      await page.getByRole("button", { name: "Publish badge" }).click();
+      await expect(page.getByRole("heading", { name: "Your badge is public" })).toBeFocused();
+      await expect(section(page, "Your badge is public")).toContainText(
+        "which shows the project name, and this metric with its history of the last 90 days and its milestones.",
+      );
+      const after = await written(workspace);
+      expect(after.projects).toEqual([{ id: reused, name: workspace.name }]);
+      expect(after.accounts).toEqual([
+        { display_name: "acme-org", project_id: reused },
+        { display_name: "example-org", project_id: reused },
+      ]);
+      await capture(page.locator("main"), "readme-badge-published-page-on");
+      await expectNoAxeViolations(page);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("refuses a preview made stale by a new account, a move, a new project, or an account or page added to it, and writes nothing", async ({ page }) => {
     const workspace = await createTestWorkspace("Readme badge stale");
     try {
       await seedStars(workspace);
