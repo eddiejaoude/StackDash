@@ -507,8 +507,9 @@ ownerTest.describe("connecting a provider as the owner", () => {
       await dialog.getByRole("button", { name: "Delete connection and history", exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`/w/${workspace.slug}/connections\\?deleted=fake`));
       // The header counts what is left as the connections page opens, with no reload (#699). Read
-      // once and before anything else: a retrying assertion would wait for a later refresh to
-      // correct a stale header, and nothing about a delete sends one.
+      // once and before anything else: the count must be right in the render the redirect brings,
+      // not eventually. Nothing about a delete sends a live refresh today, and a retrying assertion
+      // would start passing on a stale header the day something does.
       const headerAsOpened = await indicator.ariaSnapshot();
       await expect(page.getByRole("status").filter({ hasText: "Connection deleted" })).toBeVisible();
       if (EVIDENCE) await page.screenshot({ path: "pr-evidence/after/connection-delete-header-1280.png", animations: "disabled", style: HIDE_DEV_INDICATOR });
