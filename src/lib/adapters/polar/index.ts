@@ -583,18 +583,19 @@ function pointMetrics(period: MetricPeriod, span: Span): SpanMetrics {
  * Flows (revenue, fees, orders, new and canceled subscriptions) are the sum of this month's days;
  * run rates and the active count are the latest day's value.
  *
- * On an account's first sync (`backfillFrom`), each UTC day the response holds from `backfillFrom`
- * to yesterday is also stated: the flows as that day's daily amount, the rest as a point at the
- * end of the day (docs/adapters.md, "Past days on the first sync"). Only keys this batch reads
- * live, since a past day needs its live reading. A value Polar does not have leaves that day of
- * that metric out, and is logged.
+ * On an account's first sync, each UTC day the response holds from `pastFromMs` (the later of
+ * `backfillFrom` and where the read started) to yesterday is also stated: the flows as that day's
+ * daily amount, the rest as a point at the end of the day (docs/adapters.md, "Past days on the
+ * first sync"). Only keys this batch reads live, since a past day needs its live reading. A value
+ * Polar does not have leaves that day of that metric out, and is logged; so is a day Polar sends
+ * no period for.
  */
 export function analyticsMetrics(
   response: MetricsResponse,
   now: Date,
   externalAccountId: string,
   ctx: AdapterContext,
-  backfillFrom?: string,
+  pastFromMs?: number,
 ): AdapterMetric[] {
   const monthStart = utcMonthStart(now);
   const periods = response.periods
@@ -609,14 +610,15 @@ export function analyticsMetrics(
   }
   const latest = periods.at(-1);
   if (latest !== undefined) metrics.push(...pointMetrics(latest, { ...common, timeframe: { type: "point", at: now } }).metrics);
-  if (backfillFrom === undefined) return metrics;
+  if (pastFromMs === undefined) return metrics;
 
   const live = new Set(metrics.map((metric) => metric.metricKey));
-  const fromMs = Date.parse(`${backfillFrom}T00:00:00.000Z`);
   const todayMs = utcDayStartMs(now);
+  const read = new Set<number>();
   for (const period of response.periods) {
     const startMs = utcDayStartMs(period.timestamp);
-    if (startMs < fromMs || startMs >= todayMs) continue;
+    if (startMs < pastFromMs || startMs >= todayMs) continue;
+    read.add(startMs);
     const day = { ...common, forDate: new Date(startMs).toISOString().slice(0, 10) };
     const flows = flowMetrics([period], { ...day, timeframe: { type: "period", start: new Date(startMs), end: new Date(startMs + DAY_MS) } }, ctx);
     const points = pointMetrics(period, { ...day, timeframe: { type: "point", at: new Date(startMs + DAY_MS - 1) } });
@@ -624,6 +626,12 @@ export function analyticsMetrics(
     const missing = [...flows.missing, ...points.missing];
     if (missing.length > 0) ctx.logger.warn("polar.metrics.day_missing", { forDate: day.forDate, metrics: missing });
   }
+  // A day the read asked for and Polar sent no period for has no readings at all.
+  const absent: string[] = [];
+  for (let dayMs = pastFromMs; dayMs < todayMs; dayMs += DAY_MS) {
+    if (!read.has(dayMs)) absent.push(new Date(dayMs).toISOString().slice(0, 10));
+  }
+  if (absent.length > 0) ctx.logger.warn("polar.metrics.days_absent", { forDates: absent });
   return metrics;
 }
 
@@ -655,7 +663,10 @@ async function backfillStartMs(credential: OAuthCredential, backfillFrom: string
   const limits = await polarGet(ctx, credential, METRICS_LIMITS_URL, new URLSearchParams(), MetricsLimitsSchema, "metrics:read");
   const backfillMs = Date.parse(`${backfillFrom}T00:00:00.000Z`);
   const maxDays = limits.intervals.day.max_days;
-  // The reference does not say whether `max_days` counts both ends, so the range counts both.
+  // Polar refuses a range whose end minus start, in days, exceeds `max_days`, with a 422 before it
+  // reads anything (`is_under_limits` in server/polar/kit/time_queries.py, raised as a
+  // PolarRequestValidationError by server/polar/metrics/endpoints.py). Counting both ends keeps the
+  // range one day inside that.
   const startMs = Math.max(backfillMs, Date.parse(`${limits.min_date}T00:00:00.000Z`), utcDayStartMs(now) - (maxDays - 1) * DAY_MS);
   if (startMs > backfillMs) ctx.logger.warn("polar.metrics.backfill_shortened", { backfillFrom, minDate: limits.min_date, maxDays });
   return startMs;
@@ -681,7 +692,9 @@ async function syncAnalytics(
   });
   for (const slug of METRIC_SLUGS) params.append("metrics", slug);
   const response = await polarGet(ctx, credential, METRICS_URL, params, MetricsResponseSchema, "metrics:read");
-  return analyticsMetrics(response, now, externalAccountId, ctx, backfillFrom);
+  // Past days start at `backfillFrom`, or where the read started when Polar's limits moved it later.
+  const pastFromMs = backfillFrom === undefined ? undefined : Math.max(Date.parse(`${backfillFrom}T00:00:00.000Z`), startMs);
+  return analyticsMetrics(response, now, externalAccountId, ctx, pastFromMs);
 }
 
 async function syncNewCustomers(

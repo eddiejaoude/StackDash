@@ -702,6 +702,8 @@ describe("polarAdapter.sync", () => {
       expect(pastDates(result.metrics).at(0)).toBe(start);
       if (shortened) expect(logger.warn).toHaveBeenCalledWith("polar.metrics.backfill_shortened", expect.objectContaining({ backfillFrom: backfill }));
       else expect(logger.warn).not.toHaveBeenCalledWith("polar.metrics.backfill_shortened", expect.anything());
+      // Days before a start moved later were never asked for, so none is missing.
+      expect(logger.warn).not.toHaveBeenCalledWith("polar.metrics.days_absent", expect.anything());
     });
 
     it("leaves out, and logs, a past day's null value and a past day's fees below zero, keeping the rest of the day", async () => {
@@ -729,6 +731,20 @@ describe("polarAdapter.sync", () => {
       expect(logger.warn).toHaveBeenCalledWith("polar.metrics.day_missing", { forDate: "2026-10-20", metrics: ["revenue"] });
       expect(logger.warn).toHaveBeenCalledWith("polar.fees.net_credit", { currency: "USD", forDate: "2026-10-21" });
       expect(logger.warn).toHaveBeenCalledWith("polar.metrics.day_missing", { forDate: "2026-10-22", metrics: ["monthly_recurring_revenue"] });
+    });
+
+    it("logs in one line the days Polar sends no period for, and states the rest", async () => {
+      const absent = ["2026-10-15", "2026-10-20"];
+      const periods = withDays({}).filter((period) => !absent.includes(period.timestamp.slice(0, 10)));
+      const { logger, result: pending } = sync(backfillRoutes(periods), undefined, now, backfill);
+      const result = await pending;
+
+      expect(checkSyncResult(polarAdapter, orgId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(pastDates(result.metrics)).toHaveLength(60);
+      expect(pastDates(result.metrics)).not.toContain("2026-10-15");
+      expect(pastDates(result.metrics)).toContain("2026-10-16");
+      expect(logger.warn).toHaveBeenCalledWith("polar.metrics.days_absent", { forDates: absent });
+      expect(logger.warn.mock.calls.filter(([event]) => event === "polar.metrics.days_absent")).toHaveLength(1);
     });
 
     it("states no past days of a metric this month cannot read, since they would have no live reading", async () => {
