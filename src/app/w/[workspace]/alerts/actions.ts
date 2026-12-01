@@ -35,7 +35,7 @@ import {
   setAnomalyDetectionEnabled,
   unmuteAnomalyMetric,
 } from "@/lib/data/anomalies";
-import { deleteBudget as deleteBudgetRow, insertBudget, updateBudget } from "@/lib/data/budgets";
+import { deleteBudget as deleteBudgetRow, insertBudget, listBudgetOptions, updateBudget } from "@/lib/data/budgets";
 import { getConnection } from "@/lib/data/connections";
 import {
   createDestination,
@@ -258,7 +258,11 @@ export async function addConnectAlerts(_previous: ConnectAlertsResult | null, fo
 
   return guarded("alerts.connect_offer_failed", "The alerts could not be added. Try again in a moment.", async () => {
     const { workspace } = await requireWorkspaceAction(slug, "manage_budgets");
-    const [connection, rules] = await Promise.all([getConnection(workspace.id, connectionId), listAlertRuleChoices(workspace.id)]);
+    const [connection, rules, budgets] = await Promise.all([
+      getConnection(workspace.id, connectionId),
+      listAlertRuleChoices(workspace.id),
+      listBudgetOptions(workspace.id),
+    ]);
     if (connection === null) return { ok: false, message: CONNECTION_GONE };
     const { provider } = connection;
     const offer = connectAlertOffer({
@@ -267,6 +271,7 @@ export async function addConnectAlerts(_previous: ConnectAlertsResult | null, fo
       capabilities: declaredCapabilities(provider),
       spendCurrency: declaredSpendCurrency(provider),
       rules,
+      budgets,
     });
     // A box for a rule this provider is not offered: the form is from before the page changed.
     if (offer.rule === "none" || (offer.rule === "allowance" ? spend : allowance) !== undefined) {

@@ -25,6 +25,16 @@ export type CoverageRule = Readonly<{
   provider: ProviderId | null;
   connection_id: string | null;
   currency: string | null;
+  budget_id: string | null;
+}>;
+
+/** What deciding coverage reads from a budget a `budget_percent` rule counts against. */
+export type CoverageBudget = Readonly<{
+  id: string;
+  scope: AlertScope;
+  provider: ProviderId | null;
+  connection_id: string | null;
+  currency: string;
 }>;
 
 export type ConnectAlertOffer<Rule extends CoverageRule> = Readonly<{
@@ -52,25 +62,40 @@ export function connectAlertOffer<Rule extends CoverageRule>({
   capabilities,
   spendCurrency,
   rules,
+  budgets,
 }: {
   provider: ProviderId;
   connectionId: string;
   capabilities: Pick<AdapterCapabilities, "allowance" | "spending">;
   spendCurrency: string | null;
   rules: readonly Rule[];
+  budgets: readonly CoverageBudget[];
 }): ConnectAlertOffer<Rule> {
   const rule: OfferedRule = capabilities.allowance ? "allowance" : capabilities.spending ? "spend" : "none";
   if (rule === "none") return { rule, coveredBy: null, currency: null };
   const kinds = COVERING_KINDS[rule];
   // The scopes alert settings' suggested alerts treat as covering a provider: the whole workspace,
-  // the provider, or this connection.
-  const watches = (candidate: Rule) =>
-    kinds.includes(candidate.kind) &&
-    (candidate.scope === "workspace" ||
-      (candidate.scope === "provider" && candidate.provider === provider) ||
-      (candidate.scope === "connection" && candidate.connection_id === connectionId)) &&
-    // A spend amount rule counts spend in its own currency only (`src/lib/alerts/evaluate.ts`), so
-    // one in another currency never sees a provider whose spend has a fixed currency.
-    !(candidate.kind === "spend_amount" && spendCurrency !== null && candidate.currency !== spendCurrency);
+  // the provider, or this connection. A budget rule needs its budget's scope to as well.
+  const coversProvider = (target: Pick<CoverageRule, "scope" | "provider" | "connection_id">) =>
+    target.scope === "workspace" ||
+    (target.scope === "provider" && target.provider === provider) ||
+    (target.scope === "connection" && target.connection_id === connectionId);
+  const budgetsById = new Map(budgets.map((budget) => [budget.id, budget]));
+  const watches = (candidate: Rule) => {
+    if (!kinds.includes(candidate.kind) || !coversProvider(candidate)) return false;
+    // A rule counts spend in one currency only (`src/lib/alerts/evaluate.ts`), so one in another
+    // currency never sees a provider whose spend has a fixed currency.
+    switch (candidate.kind) {
+      case "allowance_percent":
+        return true;
+      case "spend_amount":
+        return spendCurrency === null || candidate.currency === spendCurrency;
+      case "budget_percent": {
+        // Spend in the budget's scope and currency, narrowed by the rule's (`evaluateBudgetRule`).
+        const budget = candidate.budget_id === null ? undefined : budgetsById.get(candidate.budget_id);
+        return budget !== undefined && coversProvider(budget) && (spendCurrency === null || budget.currency === spendCurrency);
+      }
+    }
+  };
   return { rule, coveredBy: rules.find(watches) ?? null, currency: rule === "spend" ? spendCurrency : null };
 }

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AlertRule } from "@/lib/data/alert-rules";
+import type { BudgetOption } from "@/lib/data/budgets";
 import type { ConnectionSummary } from "@/lib/data/connections";
 import { EmailSendError, type EmailMessage, type EmailTransport } from "@/lib/email/send";
 import type { EmailFrequency } from "@/lib/notifications/model";
@@ -29,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   listAlertRuleChoices: vi.fn<(workspaceId: string) => Promise<AlertRule[]>>(),
   insertAllowance: vi.fn<(workspaceId: string, provider: string) => Promise<number>>(),
   insertSpend: vi.fn<(workspaceId: string, provider: string, amountMinor: number, currency: string) => Promise<number>>(),
+  listBudgetOptions: vi.fn<(workspaceId: string) => Promise<BudgetOption[]>>(),
   transport: vi.fn<() => EmailTransport | null>(),
   savedFrequency: vi.fn<(workspaceId: string, userId: string) => Promise<EmailFrequency | null>>(),
   saveFrequency: vi.fn<(workspaceId: string, userId: string, frequency: EmailFrequency) => Promise<boolean>>(),
@@ -49,6 +51,7 @@ vi.mock("@/lib/data/triggered-alerts", () => ({
 }));
 vi.mock("@/lib/log/logger", () => ({ logError: () => "ref-268" }));
 vi.mock("@/lib/data/connections", () => ({ getConnection: mocks.getConnection }));
+vi.mock("@/lib/data/budgets", () => ({ listBudgetOptions: mocks.listBudgetOptions }));
 vi.mock("@/lib/data/alert-rules", () => ({
   listAlertRuleChoices: mocks.listAlertRuleChoices,
   insertSuggestedAllowanceRules: mocks.insertAllowance,
@@ -85,6 +88,7 @@ beforeEach(() => {
   mocks.listAlertRuleChoices.mockResolvedValue([]);
   mocks.insertAllowance.mockResolvedValue(3);
   mocks.insertSpend.mockResolvedValue(1);
+  mocks.listBudgetOptions.mockResolvedValue([]);
   mocks.savedFrequency.mockResolvedValue(null);
   mocks.saveFrequency.mockResolvedValue(true);
   mocks.countAttempt.mockResolvedValue({ allowed: true });
@@ -204,6 +208,25 @@ describe("addConnectAlerts", () => {
     expect(await addConnectAlerts(null, offerForm(fields))).toEqual({ ok: true, added: 0 });
     expect(mocks.insertAllowance).not.toHaveBeenCalled();
     expect(mocks.insertSpend).not.toHaveBeenCalled();
+  });
+
+  it("adds the spend rule when the only budget rule counts another provider's budget, read on the server", async () => {
+    mocks.getConnection.mockResolvedValue(connection("vercel"));
+    mocks.listAlertRuleChoices.mockResolvedValue([{ ...ruleRow, kind: "budget_percent", budget_id: "70200000-0000-4000-8000-0000000000b1" }]);
+    mocks.listBudgetOptions.mockResolvedValue([
+      {
+        id: "70200000-0000-4000-8000-0000000000b1",
+        name: "GitHub",
+        scope: "provider",
+        provider: "github",
+        connection_id: null,
+        amount_minor: 5000,
+        currency: "USD",
+      },
+    ]);
+    expect(await addConnectAlerts(null, offerForm({ spend: "on", amountPreset: "10" }))).toEqual({ ok: true, added: 1 });
+    expect(mocks.listBudgetOptions).toHaveBeenCalledWith(ACCESS.workspace.id);
+    expect(mocks.insertSpend).toHaveBeenCalledWith(ACCESS.workspace.id, "vercel", 1000, "USD");
   });
 
   it("explains a custom amount it cannot store, against its field", async () => {

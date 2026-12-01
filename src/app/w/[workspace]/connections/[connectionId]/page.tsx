@@ -511,7 +511,7 @@ async function alertsOfferView(
     listAllowanceMetrics(workspaceId),
     listBudgetOptions(workspaceId),
   ]);
-  const offer = connectAlertOffer({ provider, connectionId: connection.id, capabilities, spendCurrency, rules });
+  const offer = connectAlertOffer({ provider, connectionId: connection.id, capabilities, spendCurrency, rules, budgets });
   const lookups: RuleLookups = {
     projectNames: new Map(targets.projects.map((project) => [project.id, project.name])),
     connectionLabels: new Map(targets.connections.map((target) => [target.id, `${target.display_name} (${PROVIDER_NAMES[target.provider]})`])),
