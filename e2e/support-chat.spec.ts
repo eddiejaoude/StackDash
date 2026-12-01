@@ -97,7 +97,25 @@ async function panelThreadId(panel: Locator): Promise<string> {
   return id;
 }
 
+/**
+ * Waits until Storage can sign a newer URL than `signedUrl`. Storage signs to the second, so every
+ * read within the second `signedUrl` was signed in gets the very same URL back (signedAt); a read
+ * that starts after this returns brings a different one.
+ */
+async function waitPastSigningSecond(signedUrl: string): Promise<void> {
+  const at = signedAt(signedUrl);
+  await expect.poll(() => Math.floor(Date.now() / 1000), { message: "The clock never passed the second the URL was signed in" }).toBeGreaterThan(at);
+}
+
 ownerTest.describe("support chat between a member and the support inbox", () => {
+  // The operator is the e2e owner, a user every inbox test shares, so its replies are made
+  // independent of earlier tests and repeats the way a member's sends are: its send count starts
+  // clear, and its page sends from a client address of its own.
+  ownerTest.beforeEach(async ({ page: operator }) => {
+    await clearOperatorSendCount();
+    await operator.setExtraHTTPHeaders({ "x-forwarded-for": clientAddress() });
+  });
+
   ownerTest("a message from the launcher reaches the inbox live with its context, replies reach the member live, and each side's unread is its own", async ({
     page: operator,
     browser,
@@ -108,14 +126,6 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
     const name = member.user.userName;
     const context = await memberContext(browser, member);
     try {
-  // The operator is the e2e owner, a user every inbox test shares, so its replies are made
-  // independent of earlier tests and repeats the way a member's sends are: its send count starts
-  // clear, and its page sends from a client address of its own.
-  ownerTest.beforeEach(async ({ page: operator }) => {
-    await clearOperatorSendCount();
-    await operator.setExtraHTTPHeaders({ "x-forwarded-for": clientAddress() });
-  });
-
       const memberPage = await context.newPage();
       const operatorChannel = watchSupportChannel(operator, SUPPORT_OPERATORS_TOPIC);
       const memberChannel = watchSupportChannel(memberPage, supportUserTopic(member.user.id));
@@ -311,6 +321,11 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       const firstUrl = await operatorImage.getAttribute("src");
       if (firstUrl === null) throw new Error("The operator's thumbnail has no URL.");
       const operatorImageLink = operatorConversation.getByRole("link", { name: operatorImageName });
+      // A newer URL comes only from a read in a later second than the thumbnail's (#693). Every
+      // read so far can fall in that second, the page's first and the stream's ready alike, and a
+      // reply sent within it reads the very same URL back. So the reply waits for a later second:
+      // its read then changes the link, and the reply showing means that read has landed.
+      await waitPastSigningSecond(firstUrl);
       await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Thanks, I can see the chart. Looking into it now.");
       await operator.getByRole("button", { name: "Send reply" }).click();
       await expect(operatorConversation).toContainText("Looking into it now.");
@@ -328,10 +343,9 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
       });
       await operator.reload();
       await expect.poll(() => refused.url).not.toBeNull();
-      // Storage signs to the second, so a read within the same second signs the very same URL. The
-      // next read waits until a newer one can be signed, as it always can ten minutes on.
-      const refusedAt = signedAt(refused.url ?? "");
-      await expect.poll(() => Math.floor(Date.now() / 1000), { message: "The clock never passed the refused URL's" }).toBeGreaterThan(refusedAt);
+      // The next read waits until a newer URL than the refused one can be signed, as it always can
+      // ten minutes on.
+      await waitPastSigningSecond(refused.url ?? "");
       await operator.getByRole("textbox", { name: `Reply to ${member.user.userName}` }).fill("Which week did it start?");
       await operator.getByRole("button", { name: "Send reply" }).click();
       await expect(operatorConversation).toContainText("Which week did it start?");
