@@ -2,6 +2,7 @@ import { createVerify, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { evaluateAchievements, type MetricReading } from "@/lib/achievements/evaluate";
+import { metricReadingOf } from "@/lib/achievements/store";
 import { addUtcDays, checkedRows, findAnomalies } from "@/lib/alerts/anomaly";
 import type { ConnectionInput } from "@/lib/dashboard/aggregate";
 import { buildHeadline, headlineEventTypes, headlineWindows, type HeadlineWindowKind } from "@/lib/dashboard/headline";
@@ -177,20 +178,9 @@ function metric(metrics: readonly AdapterMetric[], metricKey: string): AdapterMe
   return metrics.find((candidate) => candidate.metricKey === metricKey);
 }
 
-/** `metrics` as stored (`toSnapshotRow`) and read back for achievements, the way `loadReadings` reads them. */
+/** `metrics` as stored (`toSnapshotRow`) and read back for achievements by `loadReadings`'s own mapping. */
 function storedReadings(metrics: readonly AdapterMetric[]): MetricReading[] {
-  return metrics.map((item) => {
-    const row = toSnapshotRow(item, { id: "connection-1", workspace_id: "workspace-1" }, { id: "account-1" });
-    return {
-      accountId: row.external_account_id,
-      metricKey: row.metric_key,
-      snapshotDate: row.snapshot_date,
-      value: row.value ?? 0,
-      observedAt: new Date(row.point_at ?? row.retrieved_at),
-      pastDay: row.snapshot_date < row.retrieved_at.slice(0, 10),
-      periodStart: row.period_start === null ? null : new Date(row.period_start),
-    };
-  });
+  return metrics.flatMap((item) => metricReadingOf(toSnapshotRow(item, { id: "connection-1", workspace_id: "workspace-1" }, { id: "account-1" })) ?? []);
 }
 
 function decodeJwtPart(part: string | undefined): Record<string, unknown> {
