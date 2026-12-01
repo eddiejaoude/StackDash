@@ -164,21 +164,25 @@ async function DashboardPageContent({ params, searchParams }: PageProps<"/w/[wor
   const reviewYear = latestCardYear(now);
 
   // The year in review link waits on its own read behind its own boundary, so the header and the
-  // rest of the dashboard never wait for it (#704).
+  // rest of the dashboard never wait for it (#704). It sits in the title's row, whose height is
+  // reserved for it (`min-h-10`, the link's height), so its arrival never moves the page: in
+  // `actions` it stacked as a row of its own below `sm` and pushed the dashboard down.
   return (
     <>
       <PageHeader
         title="Dashboard"
         description="Spend, usage, and allowances across every provider this workspace connects."
-        actions={
-          <Suspense fallback={null}>
-            <YearReviewLink
-              workspaceId={access.workspace.id}
-              href={yearInReviewPath(access.workspace.slug, reviewYear)}
-              year={reviewYear}
-              label={isYearComplete(reviewYear, now) ? `Your ${reviewYear} in review` : `Your ${yearLabel(reviewYear, now)}`}
-            />
-          </Suspense>
+        titleAside={
+          <div className="flex min-h-10 items-center">
+            <Suspense fallback={null}>
+              <YearReviewLink
+                workspaceId={access.workspace.id}
+                href={yearInReviewPath(access.workspace.slug, reviewYear)}
+                year={reviewYear}
+                label={isYearComplete(reviewYear, now) ? `Your ${reviewYear} in review` : `Your ${yearLabel(reviewYear, now)}`}
+              />
+            </Suspense>
+          </div>
         }
       />
       <Suspense fallback={<DashboardSkeleton />}>
