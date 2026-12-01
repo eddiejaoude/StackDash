@@ -250,11 +250,12 @@ function spendPerDay(items: readonly BillingUsageItem[], nameOf: (product: strin
 }
 
 /**
- * Daily spend per product, one row per UTC day. A day's spend is final once the day ends, so it is
- * a finished day (docs/adapters.md, "Past days on the first sync"): stored the day after, over
- * that day. Yesterday is the live reading. Every earlier day of the months read is stated again on
- * every sync, with `forDate` the day after it, so each day keeps its own row and late usage GitHub
- * adds to it replaces that row. Today is still running, so it is first stored tomorrow.
+ * Daily spend per product, one row per UTC day. A day has ended once the next UTC day starts, so it
+ * is a finished day (docs/adapters.md, "Past days on the first sync"): stored the day after, over
+ * that day. Yesterday is the live reading. GitHub can still add late usage to a finished day, so
+ * every earlier day of the months read is stated again on every sync, with `forDate` the day after
+ * it: each day keeps its own row, and late usage replaces that row. Today is still running, so it is
+ * first stored tomorrow. That `date` is a UTC day is an assumption (the page's Unverified list).
  */
 function collectDaily(collector: MetricCollector, items: readonly BillingUsageItem[], endpoint: Endpoint, retrievedAt: Date): void {
   // One instant for every day, so the day each is stored on is decided against the day it is read
