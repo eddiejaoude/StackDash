@@ -394,3 +394,72 @@ describe("ingestSyncResult events", () => {
     expect(updates).toEqual([{ sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() }]);
   });
 });
+
+describe("ingestSyncResult: finished days on every sync", () => {
+  // An account synced before, so its syncs are later syncs, which state only finished days.
+  const syncAccount = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null, first_synced_at: "2026-10-01T00:00:00.000Z" };
+  const DAY_MS = 86_400_000;
+
+  // One finished UTC day of spend read at `at`, as GitHub's daily spend per product: over `day`,
+  // stored the day after it, which is the live reading when that is the day it was read.
+  function finishedDay(day: string, amountMinor: number, at: Date): AdapterMetric {
+    const start = new Date(`${day}T00:00:00.000Z`);
+    const end = new Date(start.getTime() + DAY_MS);
+    return {
+      kind: "verified_spend",
+      metricKey: "fake.spend.daily",
+      label: "Spend for one day",
+      timeframe: { type: "period", start, end },
+      amountMinor,
+      currency: "USD",
+      externalAccountId: "fake-acct-1",
+      retrievedAt: at,
+      provenance: { source: "provider_api" },
+      ...(utcDate(end) === utcDate(at) ? {} : { forDate: utcDate(end) }),
+    };
+  }
+
+  function sync(store: MemoryJobStore, at: Date, amounts: Readonly<Record<string, number>>): Promise<void> {
+    return ingestSyncResult({
+      store,
+      provider: "fake",
+      connection,
+      account: syncAccount,
+      metrics: Object.entries(amounts).map(([day, amountMinor]) => finishedDay(day, amountMinor, at)),
+      events: [],
+      cursor: undefined,
+      syncedAt: at,
+    });
+  }
+
+  const stored = (store: MemoryJobStore) =>
+    store.snapshots.map((row) => [row.snapshot_date, row.period_start, row.amount_minor, row.retrieved_at]).sort();
+
+  it("stores each day on its own date, and a second sync of the same day replaces them (boundary: re-sync)", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const noon = new Date("2026-10-31T12:00:00.000Z");
+    const later = new Date("2026-10-31T13:00:00.000Z");
+    await sync(store, noon, { "2026-10-28": 100, "2026-10-29": 200, "2026-10-30": 300 });
+    await sync(store, later, { "2026-10-28": 100, "2026-10-29": 250, "2026-10-30": 300 });
+
+    expect(stored(store)).toEqual([
+      ["2026-10-29", "2026-10-28T00:00:00.000Z", 100, later.toISOString()],
+      ["2026-10-30", "2026-10-29T00:00:00.000Z", 250, later.toISOString()],
+      ["2026-10-31", "2026-10-30T00:00:00.000Z", 300, later.toISOString()],
+    ]);
+  });
+
+  it("replaces a day's live row with the next day's reading of the same day", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const noon = new Date("2026-10-31T12:00:00.000Z");
+    const nextDay = new Date("2026-11-01T00:30:00.000Z");
+    await sync(store, noon, { "2026-10-30": 300 });
+    // Late usage for the 30th, read the next day beside the 31st, now the live reading.
+    await sync(store, nextDay, { "2026-10-30": 320, "2026-10-31": 50 });
+
+    expect(stored(store)).toEqual([
+      ["2026-10-31", "2026-10-30T00:00:00.000Z", 320, nextDay.toISOString()],
+      ["2026-11-01", "2026-10-31T00:00:00.000Z", 50, nextDay.toISOString()],
+    ]);
+  });
+});
