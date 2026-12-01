@@ -157,3 +157,20 @@ export function formatRelative(at: Instant, now: Date): string {
   }
   return RELATIVE_FORMAT.format(-seconds, "second");
 }
+
+const DURATION_FORMATS = {
+  minute: new Intl.NumberFormat("en-US", { style: "unit", unit: "minute", unitDisplay: "long" }),
+  hour: new Intl.NumberFormat("en-US", { style: "unit", unit: "hour", unitDisplay: "long" }),
+  day: new Intl.NumberFormat("en-US", { style: "unit", unit: "day", unitDisplay: "long" }),
+} as const;
+
+/**
+ * "under a minute", "45 minutes", "47 hours", "3 days": how long something took, rounded down so it
+ * never claims more time than was taken. Hours run to 48 so a day and a half does not read as 1 day.
+ */
+export function formatDuration(seconds: number): string {
+  if (seconds < 60) return "under a minute";
+  if (seconds < 3_600) return DURATION_FORMATS.minute.format(Math.floor(seconds / 60));
+  if (seconds < 48 * 3_600) return DURATION_FORMATS.hour.format(Math.floor(seconds / 3_600));
+  return DURATION_FORMATS.day.format(Math.floor(seconds / 86_400));
+}

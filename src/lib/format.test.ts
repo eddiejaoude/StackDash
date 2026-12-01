@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   formatDateTime,
+  formatDuration,
   formatList,
   formatLondonHourMinute,
   formatLondonTime,
@@ -145,5 +146,20 @@ describe("formatRelative", () => {
   it("says unknown for a time that does not parse", () => {
     expect(formatRelative("not a date", NOW)).toBe("unknown");
     expect(formatRelative(new Date(Number.NaN), NOW)).toBe("unknown");
+  });
+});
+
+describe("formatDuration", () => {
+  it.each([
+    ["no time at all", 0, "under a minute"],
+    ["the last second under a minute", 59, "under a minute"],
+    ["exactly a minute, in the singular", 60, "1 minute"],
+    ["the last second under an hour, rounded down", 3_599, "59 minutes"],
+    ["exactly an hour, in the singular", 3_600, "1 hour"],
+    ["the last second under 48 hours, still in hours", 172_799, "47 hours"],
+    ["exactly 48 hours, in days", 172_800, "2 days"],
+    ["a long wait, with thousands grouped", 1_234 * 86_400 + 86_399, "1,234 days"],
+  ])("reads %s", (_, seconds, expected) => {
+    expect(formatDuration(seconds)).toBe(expected);
   });
 });
