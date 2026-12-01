@@ -175,7 +175,7 @@ Read this before running anything: the delete is permanent. It removes every acc
 
 `auth.audit_log_entries` is Supabase Auth's table, not StackDash's. Supabase documents the switch but not deleting rows from the table, and its [User Management](https://supabase.com/docs/guides/auth/managing-user-data) guide warns that the database objects Supabase manages "may change at any time". That is why this is a one-off step you run by hand rather than something StackDash's migrations or jobs do. Supabase forbids writes to `auth.schema_migrations` but not to this table ([Restricting access on auth, storage, and realtime schemas](https://supabase.com/changelog/34270-restricting-access-on-auth-storage-and-realtime-schemas-on-april-21-2025)), and the SQL editor runs as `postgres`, which may delete from it.
 
-Then sign in to StackDash once and run the count again: it stays at `0` while the switch is off. The privacy policy tells people who delete their account to email the operator to have the database copy of this log removed. With the switch off and the old rows deleted there is no such copy; on a project where the switch is still on, these same two steps are how you answer that request.
+Then sign in to StackDash once and run the count again: it stays at `0` while the switch is off. The privacy policy tells people who delete their account that any copy of this log in the database stays until the operator deletes it, and to email the operator to have it removed. With the switch off and the old rows deleted there is no such copy; on a project where the switch is still on, the count and the delete are how you answer that request.
 
 #### Self-hosted Supabase and the local stack
 

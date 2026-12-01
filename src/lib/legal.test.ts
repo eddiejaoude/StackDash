@@ -156,7 +156,7 @@ describe("with an operator configured", () => {
       "also keeps its own record of the emails it already sent",
     ];
     for (const statement of statements) expect(html.includes(statement)).toBe(kept);
-    expect(html).toContain("One record in our database that holds your email address stays");
+    expect(html).toContain("any copy in our database stays until we delete it. To have a copy removed");
   });
 
   it.each([
