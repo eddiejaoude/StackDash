@@ -231,9 +231,13 @@ async function syncConnection(
       }
     }
 
-    // No cursor yet means this is the account's first sync (#677): the summary says what it found.
+    // An account that has never completed a sync gets a summary of what this sync found (#677).
+    // ingestSyncResult then sets first_synced_at, whether or not there was anything to report, so
+    // no later sync writes one. The cursor is no signal for this: adapters leave it null until they
+    // see something (Vercel and Railway until a deployment).
+    const syncedAt = deps.now();
     const summary =
-      account.sync_cursor === null
+      account.first_synced_at === null
         ? buildFirstSyncSummary({
             connection,
             account,
@@ -242,7 +246,7 @@ async function syncConnection(
             events: events.items,
             metrics: metrics.items,
             projectedSpend: declaredProjectedSpend,
-            now: deps.now(),
+            now: syncedAt,
           })
         : null;
 
@@ -255,6 +259,7 @@ async function syncConnection(
       events: events.items,
       extraEvents: summary === null ? [] : [summary],
       cursor: result.cursor,
+      syncedAt,
     });
   }
 

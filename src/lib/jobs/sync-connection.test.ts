@@ -617,6 +617,23 @@ describe("sync job: first sync summary (#677)", () => {
     return harness.store.events.filter((event) => event.type_id === FIRST_SYNC_SUMMARY_TYPE_ID);
   }
 
+  async function syncAgain(harness: Harness) {
+    harness.advance(60 * 60_000);
+    await harness.store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId: harness.connectionId });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+  }
+
+  // The fake adapter's own result without its cursor: as Vercel and Railway return before they
+  // see a deployment, and Resend, PostHog, Polar, Stripe, and Supabase after an incomplete read.
+  const cursorless: ProviderAdapter = {
+    ...fakeAdapter,
+    sync: async (input, ctx) => {
+      const { metrics, events } = await fakeAdapter.sync(input, ctx);
+      return { metrics, events };
+    },
+  };
+
   it("writes one summary per account on its first sync, from what that sync found, and none on later syncs", async () => {
     const harness = setup();
     await harness.tick();
@@ -645,25 +662,69 @@ describe("sync job: first sync summary (#677)", () => {
       }),
     ]);
 
-    harness.advance(60 * 60_000);
-    await harness.store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId: harness.connectionId });
-    await harness.tick();
-    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(harness.store.accounts.map((account) => account.first_synced_at)).toEqual([
+      "2026-10-14T10:00:00.000Z",
+      "2026-10-14T10:00:00.000Z",
+    ]);
+
+    await syncAgain(harness);
     expect(summaries(harness)).toHaveLength(2);
+    expect(harness.store.accounts.map((account) => account.first_synced_at)).toEqual([
+      "2026-10-14T10:00:00.000Z",
+      "2026-10-14T10:00:00.000Z",
+    ]);
   });
 
-  it("writes none for an account that has synced before (boundary: cursor stored)", async () => {
-    const harness = setup({ accounts: 1 });
-    for (const account of harness.store.accounts) account.sync_cursor = "2026-10-14T09:00:00.000Z";
+  it("writes none for an account that synced before this was built, whatever its cursor (boundary: backfilled)", async () => {
+    const harness = setup({ accounts: 1, adapter: cursorless });
+    for (const account of harness.store.accounts) account.first_synced_at = "2026-09-01T00:00:00.000Z";
     await harness.tick();
     expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(harness.store.accounts[0]?.sync_cursor).toBeNull();
     expect(summaries(harness)).toEqual([]);
+    expect(harness.store.accounts[0]?.first_synced_at).toBe("2026-09-01T00:00:00.000Z");
   });
 
   it("writes none when the first sync found nothing to report (boundary: empty sync)", async () => {
     const harness = setup({ accounts: 1, adapter: { ...fakeAdapter, sync: async () => ({ metrics: [], events: [] }) } });
     await harness.tick();
     expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(summaries(harness)).toEqual([]);
+  });
+
+  it("writes none on a later sync that finds data when the first sync found nothing (boundary: no cursor)", async () => {
+    let syncs = 0;
+    const harness = setup({
+      accounts: 1,
+      adapter: {
+        ...cursorless,
+        sync: async (input, ctx) => {
+          syncs += 1;
+          return syncs === 1 ? { metrics: [], events: [] } : cursorless.sync(input, ctx);
+        },
+      },
+    });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(harness.store.accounts[0]).toMatchObject({ sync_cursor: null, first_synced_at: "2026-10-14T10:00:00.000Z" });
+
+    await syncAgain(harness);
+    expect(harness.store.events.length).toBeGreaterThan(0);
+    expect(summaries(harness)).toEqual([]);
+  });
+
+  it("writes one summary for an adapter that returns no cursor, however often it syncs (boundary: no cursor)", async () => {
+    const harness = setup({ accounts: 1, adapter: cursorless });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(summaries(harness)).toHaveLength(1);
+
+    await syncAgain(harness);
+    expect(harness.store.accounts[0]?.sync_cursor).toBeNull();
+    expect(summaries(harness)).toHaveLength(1);
+    // Built only on the first sync, so a purged summary cannot come back either.
+    harness.store.events = harness.store.events.filter((event) => event.type_id !== FIRST_SYNC_SUMMARY_TYPE_ID);
+    await syncAgain(harness);
     expect(summaries(harness)).toEqual([]);
   });
 });

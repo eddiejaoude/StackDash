@@ -190,7 +190,13 @@ describe("adapterEventDedupeKey", () => {
 });
 
 describe("ingestSyncResult events", () => {
-  const syncAccount = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null };
+  const syncAccount = {
+    id: account.id,
+    external_id: "fake-acct-1",
+    display_name: account.display_name,
+    sync_cursor: null,
+    first_synced_at: null,
+  };
 
   function failure(body: string | undefined, overrides: Partial<ActivityEvent> = {}): ActivityEvent {
     return {
@@ -215,7 +221,16 @@ describe("ingestSyncResult events", () => {
   };
 
   function ingest(store: MemoryJobStore, events: readonly ActivityEvent[], target = connection): Promise<void> {
-    return ingestSyncResult({ store, provider: "fake", connection: target, account: syncAccount, metrics: [], events, cursor: undefined });
+    return ingestSyncResult({
+      store,
+      provider: "fake",
+      connection: target,
+      account: syncAccount,
+      metrics: [],
+      events,
+      cursor: undefined,
+      syncedAt: retrievedAt,
+    });
   }
 
   it.each([
@@ -292,11 +307,68 @@ describe("ingestSyncResult events", () => {
         events: [failure(undefined)],
         extraEvents: [summary],
         cursor: undefined,
+        syncedAt: retrievedAt,
       });
     }
 
     const keys = ["fake:deployment:1:failed", "first_sync_summary:acct-row-1"];
     expect(batches).toEqual([keys, keys]);
     expect(store.events.map((event) => event.dedupe_key)).toEqual(keys);
+  });
+
+  it("marks the account first synced in the same update as its cursor, and never moves it (#677)", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const stored = store.addAccount({ workspace_id: connection.workspace_id, connection_id: connection.id, external_id: "fake-acct-1" });
+    const updates: unknown[] = [];
+    const update = store.updateAccount.bind(store);
+    store.updateAccount = (workspaceId, externalAccountId, patch) => {
+      updates.push(patch);
+      return update(workspaceId, externalAccountId, patch);
+    };
+    const sync = (syncedAt: Date, cursor: string | undefined) =>
+      ingestSyncResult({
+        store,
+        provider: "fake",
+        connection,
+        account: { ...stored },
+        metrics: [],
+        events: [],
+        cursor,
+        syncedAt,
+      });
+
+    // First sync, nothing found and no cursor: still marked, so no later sync is a first sync.
+    await sync(retrievedAt, undefined);
+    // A later sync that stores a cursor: one update, and the first sync time stays.
+    await sync(new Date("2026-11-01T01:30:00.000Z"), "cursor-1");
+    // A later sync with nothing new to store: no update at all.
+    await sync(new Date("2026-11-01T02:30:00.000Z"), "cursor-1");
+
+    expect(updates).toEqual([{ first_synced_at: retrievedAt.toISOString() }, { sync_cursor: "cursor-1" }]);
+    expect(stored).toMatchObject({ sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() });
+  });
+
+  it("sets the cursor and the first sync time in one update on a first sync that stores a cursor (#677)", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const stored = store.addAccount({ workspace_id: connection.workspace_id, connection_id: connection.id, external_id: "fake-acct-1" });
+    const updates: unknown[] = [];
+    const update = store.updateAccount.bind(store);
+    store.updateAccount = (workspaceId, externalAccountId, patch) => {
+      updates.push(patch);
+      return update(workspaceId, externalAccountId, patch);
+    };
+
+    await ingestSyncResult({
+      store,
+      provider: "fake",
+      connection,
+      account: { ...stored },
+      metrics: [],
+      events: [],
+      cursor: "cursor-1",
+      syncedAt: retrievedAt,
+    });
+
+    expect(updates).toEqual([{ sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() }]);
   });
 });

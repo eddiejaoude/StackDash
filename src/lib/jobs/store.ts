@@ -42,7 +42,13 @@ export type SyncConnection = Pick<
   | "mode"
 >;
 
-export type SyncAccount = Pick<Tables<"external_accounts">, "id" | "external_id" | "display_name" | "sync_cursor">;
+export type SyncAccount = Pick<
+  Tables<"external_accounts">,
+  "id" | "external_id" | "display_name" | "sync_cursor" | "first_synced_at"
+>;
+
+// What a sync writes back to an account: its cursor, and when its first sync completed (#677).
+export type AccountPatch = Pick<TablesUpdate<"external_accounts">, "sync_cursor" | "first_synced_at">;
 
 export type ConnectionPatch = Pick<
   TablesUpdate<"connections">,
@@ -215,7 +221,8 @@ export interface JobStore {
    * of a key is the one written. Returns how many were new.
    */
   insertEvents(rows: readonly EventRow[]): Promise<number>;
-  setCursor(workspaceId: string, externalAccountId: string, cursor: string | null): Promise<void>;
+  /** One update of the account's sync columns; the caller sends only the columns that changed. */
+  updateAccount(workspaceId: string, externalAccountId: string, patch: AccountPatch): Promise<void>;
 
   purgeSnapshots(beforeDate: string, limit: number): Promise<number>;
   purgeEvents(before: Date, limit: number): Promise<number>;
@@ -551,7 +558,7 @@ export function createSupabaseJobStore(): JobStore {
       // provider grant comes close.
       const { data, error } = await db
         .from("external_accounts")
-        .select("id, external_id, display_name, sync_cursor")
+        .select("id, external_id, display_name, sync_cursor, first_synced_at")
         .eq("workspace_id", workspaceId)
         .eq("connection_id", connectionId)
         .eq("included", true)
@@ -622,13 +629,13 @@ export function createSupabaseJobStore(): JobStore {
       return data;
     },
 
-    async setCursor(workspaceId, externalAccountId, cursor) {
+    async updateAccount(workspaceId, externalAccountId, patch) {
       const { error } = await db
         .from("external_accounts")
-        .update({ sync_cursor: cursor })
+        .update(patch)
         .eq("id", externalAccountId)
         .eq("workspace_id", workspaceId);
-      if (error) throw failure("cursor update", error);
+      if (error) throw failure("account update", error);
     },
 
     async purgeSnapshots(beforeDate, limit) {

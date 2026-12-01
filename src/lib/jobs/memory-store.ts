@@ -8,6 +8,7 @@ import { dailySummaryJobKey } from "./daily-summary";
 import {
   PARKED_SYNC_AFTER_MS,
   WEBHOOK_TARGET_LIMIT,
+  type AccountPatch,
   type AnomalySettings,
   type ClaimedJob,
   type ConnectionPatch,
@@ -124,6 +125,7 @@ export class MemoryJobStore implements JobStore {
       project_id: null,
       included: true,
       sync_cursor: null,
+      first_synced_at: null,
       created_at: this.#nowIso(),
       updated_at: this.#nowIso(),
       ...fields,
@@ -342,7 +344,7 @@ export class MemoryJobStore implements JobStore {
   async listIncludedAccounts({ workspaceId, connectionId }: ConnectionKey) {
     return this.accounts
       .filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included)
-      .map(({ id, external_id, display_name, sync_cursor }) => ({ id, external_id, display_name, sync_cursor }));
+      .map(({ id, external_id, display_name, sync_cursor, first_synced_at }) => ({ id, external_id, display_name, sync_cursor, first_synced_at }));
   }
 
   async updateConnection(key: ConnectionKey, patch: ConnectionPatch): Promise<void> {
@@ -433,9 +435,9 @@ export class MemoryJobStore implements JobStore {
     return inserted;
   }
 
-  async setCursor(workspaceId: string, externalAccountId: string, cursor: string | null): Promise<void> {
+  async updateAccount(workspaceId: string, externalAccountId: string, patch: AccountPatch): Promise<void> {
     const row = this.accounts.find((account) => account.id === externalAccountId && account.workspace_id === workspaceId);
-    if (row !== undefined) row.sync_cursor = cursor;
+    if (row !== undefined) Object.assign(row, patch);
   }
 
   #purge<T extends { id: string }>(rows: T[], doomed: (row: T) => boolean, limit: number): { kept: T[]; deleted: number } {

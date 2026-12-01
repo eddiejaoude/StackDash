@@ -18,9 +18,12 @@ import type { EventRow, SyncAccount, SyncConnection } from "./store";
  *   dashboard reads it: `countedSnapshots`, then `allowanceGroups` with the used row from
  *   `allowanceUsage`. No run-out projection: one reading has no history to project from.
  * - Nothing to say means no event, as `buildDailySummary` writes none for a workspace with no
- *   connections.
- * - The dedupe key names the account, so a retried sync, or a later sync of an account whose
- *   adapter returned no cursor, never writes a second one.
+ *   connections. The first sync is still final. The first sync signal is the account's
+ *   `first_synced_at` column (#677): the sync job builds a summary only while it is null, and sets
+ *   it at the end of the first sync, with or without a summary (src/lib/jobs/sync-connection.ts,
+ *   src/lib/jobs/ingest.ts).
+ * - The dedupe key names the account, and guards only a retried sync: one that stored this event
+ *   but failed before setting `first_synced_at` runs as the first sync again and writes nothing new.
  */
 
 export const FIRST_SYNC_SUMMARY_TYPE_ID = "stackdash.first_sync_summary";
