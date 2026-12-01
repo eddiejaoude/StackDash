@@ -260,8 +260,10 @@ async function seedBackfilledConnection(workspace: TestWorkspace): Promise<Reado
   const today = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
   const weekStart = today - ((new Date(now).getUTCDay() + 6) % 7) * DAY_MS;
   const rate = (day: number) => (day >= weekStart ? 200 : 100);
-  // The first sync ran on this week's first day, as its first reading says.
+  // The first sync ran on this week's first day, as its first reading says, and set first_synced_at.
   const syncedAt = new Date(Math.min(weekStart + 12 * 3_600_000, now)).toISOString();
+  const { error: firstSyncError } = await admin.from("external_accounts").update({ first_synced_at: syncedAt }).eq("id", account.id);
+  if (firstSyncError) throw new Error(`Seeding the first sync failed (code ${firstSyncError.code}).`);
   const spend = (day: number, fields: Pick<SnapshotInsert, "amount_minor" | "period_start" | "period_end" | "retrieved_at">): SnapshotInsert => ({
     workspace_id: workspace.id,
     connection_id: account.connection_id,

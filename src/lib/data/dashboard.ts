@@ -58,6 +58,10 @@ export type SnapshotReadFilters = Readonly<{
   kinds?: readonly SnapshotInput["kind"][];
   /** Only rows of these metrics. */
   metricKeys?: readonly string[];
+  /** Only rows of these accounts. */
+  accountIds?: readonly string[];
+  /** Only rows dated before this UTC day. */
+  before?: string;
 }>;
 
 /**
@@ -69,7 +73,7 @@ export async function loadSnapshots(
   workspaceId: string,
   sinceDate: string,
   purpose: string,
-  { kinds, metricKeys }: SnapshotReadFilters = {},
+  { kinds, metricKeys, accountIds, before }: SnapshotReadFilters = {},
 ): Promise<SnapshotRead> {
   const supabase = await createClient();
   const read = await readAllPages(async (from, to) => {
@@ -80,6 +84,8 @@ export async function loadSnapshots(
       .gte("snapshot_date", sinceDate);
     if (kinds !== undefined) query = query.in("kind", kinds);
     if (metricKeys !== undefined) query = query.in("metric_key", metricKeys);
+    if (accountIds !== undefined) query = query.in("external_account_id", accountIds);
+    if (before !== undefined) query = query.lt("snapshot_date", before);
     const { data, error } = await query
       .order("snapshot_date", { ascending: false })
       .order("id", { ascending: true })
@@ -167,6 +173,29 @@ export const getWorkspaceScope = cache(async (workspaceId: string): Promise<Work
   if (projects.error) throw new Error("Failed to load projects", { cause: projects.error });
   return { connections: connections.data, accounts: accounts.data, projects: projects.data };
 });
+
+/**
+ * The ids of the workspace's included accounts first synced on or after the UTC day `day`, or not
+ * yet (#706): the only accounts that can hold a first sync's past days dated `day` or later, since
+ * every past day falls before its account's first sync. A first sync stores its rows before it
+ * sets `first_synced_at` (`ingestSyncResult`), so an account whose first sync stopped in between
+ * holds past days with none set until its retry. An account connected before #677 holds its
+ * `created_at` there, from before it could store any past day. Call only after `requireWorkspace`
+ * has confirmed membership.
+ */
+export async function getAccountsFirstSyncedFrom(workspaceId: string, day: string): Promise<string[]> {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("external_accounts")
+    .select("id")
+    .eq("workspace_id", workspaceId)
+    .eq("included", true)
+    .or(`first_synced_at.is.null,first_synced_at.gte."${day}T00:00:00.000Z"`)
+    .order("id", { ascending: true })
+    .limit(ACCOUNTS_LIMIT);
+  if (error) throw new Error("Failed to load the accounts first synced since a day", { cause: error });
+  return data.map((account) => account.id);
+}
 
 /**
  * Everything the dashboard reduces, narrowed to `scope`: connections, included accounts, projects

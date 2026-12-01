@@ -5,28 +5,36 @@ import type { DateRange, EventCount, HeadlineEvents, HeadlineEventTypes, Headlin
 import { applyScope, type ScopeFilters } from "@/lib/filters/scope";
 import { createClient } from "@/lib/supabase/server";
 
-import { getWorkspaceScope, loadSnapshots, type SnapshotRead } from "./dashboard";
+import { getAccountsFirstSyncedFrom, getWorkspaceScope, loadSnapshots, type SnapshotRead } from "./dashboard";
 
 const DAY_MS = 86_400_000;
+
+const MONEY_KINDS = ["revenue", "verified_spend", "estimated_spend"] as const;
+
+const NO_ROWS: SnapshotRead = { rows: [], completeFrom: null };
 
 /**
  * The snapshot rows the headline's money and daily signup totals read, narrowed to `scope`: the
  * money kinds and the declared daily totals, from the day before the previous window (that day's
- * reading is where the window's first amount starts) to today. A week's money is read from the
- * first day of that day's UTC month instead, so a running total read after a first sync's daily
- * amounts (#706) is netted against every day of its month (`buildMoneySeries`). That read spans up
- * to 45 days instead of 15, of every connection's money rows, so a workspace reaches the cap about
- * three times sooner. Read on their own rather than from the trend history, so the allowance and
- * usage rows that make up most of a busy workspace's history do not count toward the read cap.
- * The cap still applies (`loadSnapshots`, 10,000 rows each, newest first): past it the oldest days
- * are left out, with a `dashboard.snapshots_truncated` warning, and `completeFrom`, the later of
- * the two reads' first whole days, is what the dashboard's notice names (#336). A cut inside the
- * previous window leaves it unavailable and the figures without their comparison. A cut in the
- * week's added days, before the day before the previous window, changes no connection read live
- * since before them, but a running total read after daily amounts keeps its whole span when the
- * cut took some of them, so the window that holds that span's edge is unavailable for its
- * connection; the notice is raised either way. Call only after `requireWorkspace` has confirmed
- * membership.
+ * reading is where the window's first amount starts) to today. Read on their own rather than from
+ * the trend history, so the allowance and usage rows that make up most of a busy workspace's
+ * history do not count toward the read cap.
+ *
+ * A week's money also needs the days before that, from the first day of its UTC month, of each
+ * account first synced in them or later (#706): a running total read after a first sync's daily
+ * amounts is netted against every day of its month (`buildMoneySeries`). Those days are a third
+ * read, run beside the others once the accounts are known (`getAccountsFirstSyncedFrom`), and
+ * skipped when there is none. Every other account's rows there change no figure, so they are not
+ * read: the money read reaches its cap no sooner than without past days, and the past days have a
+ * cap of their own.
+ *
+ * Each read keeps its own cap (`loadSnapshots`, 10,000 rows each, newest first): past it the
+ * oldest days are left out, with a `dashboard.snapshots_truncated` warning, and `completeFrom`, the
+ * latest of the reads' first whole days, is what the dashboard's notice names (#336). A cut inside
+ * the previous window leaves it unavailable and the figures without their comparison. A cut in a
+ * week's past days keeps the whole span of the running total read after them, so the window that
+ * holds that span's edge is unavailable for its connection. Call only after `requireWorkspace` has
+ * confirmed membership.
  */
 export async function getHeadlineSnapshots(
   workspaceId: string,
@@ -35,17 +43,25 @@ export async function getHeadlineSnapshots(
   eventTypes: HeadlineEventTypes,
 ): Promise<SnapshotRead> {
   const since = new Date(Date.parse(`${windows.previous.start}T00:00:00.000Z`) - DAY_MS).toISOString().slice(0, 10);
-  const moneySince = windows.kind === "week" ? `${since.slice(0, 7)}-01` : since;
-  const [workspaceScope, money, dailyTotals] = await Promise.all([
+  const monthStart = `${since.slice(0, 7)}-01`;
+  const pastDays = async (): Promise<SnapshotRead> => {
+    if (windows.kind !== "week" || monthStart === since) return NO_ROWS;
+    const accountIds = await getAccountsFirstSyncedFrom(workspaceId, monthStart);
+    if (accountIds.length === 0) return NO_ROWS;
+    return loadSnapshots(workspaceId, monthStart, "headline money past days", { kinds: MONEY_KINDS, accountIds, before: since });
+  };
+  const [workspaceScope, money, moneyBefore, dailyTotals] = await Promise.all([
     getWorkspaceScope(workspaceId),
-    loadSnapshots(workspaceId, moneySince, "headline money", { kinds: ["revenue", "verified_spend", "estimated_spend"] }),
+    loadSnapshots(workspaceId, since, "headline money", { kinds: MONEY_KINDS }),
+    pastDays(),
     eventTypes.signupDailyTotals.length === 0
-      ? { rows: [], completeFrom: null }
+      ? NO_ROWS
       : loadSnapshots(workspaceId, since, "headline signups", { kinds: ["usage"], metricKeys: eventTypes.signupDailyTotals }),
   ]);
   return {
-    rows: applyScope({ ...workspaceScope, snapshots: [...money.rows, ...dailyTotals.rows] }, scope).snapshots,
-    completeFrom: laterCompleteFrom(money.completeFrom, dailyTotals.completeFrom),
+    // Newest first: the past days all fall before `since`.
+    rows: applyScope({ ...workspaceScope, snapshots: [...money.rows, ...moneyBefore.rows, ...dailyTotals.rows] }, scope).snapshots,
+    completeFrom: laterCompleteFrom(laterCompleteFrom(money.completeFrom, moneyBefore.completeFrom), dailyTotals.completeFrom),
   };
 }
 
