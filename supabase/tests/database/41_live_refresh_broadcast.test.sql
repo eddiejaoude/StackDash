@@ -3,8 +3,8 @@
 -- private Broadcast message per workspace it wrote, whatever its row count, carrying the table, the
 -- operation, the connections that brought provider data, and the write's time; statements that
 -- write no row and deletes send nothing; any writer's statement sends, a signed-in admin's
--- included. While a workspace's sample data build is open its writes send nothing, and closing the
--- build sends one message (20261201170000_sample_data_quiet_live_refresh.sql). On
+-- included. While a workspace's sample data build runs its writes send nothing, and the build
+-- sends one message when it stops running (20261201170000_sample_data_quiet_live_refresh.sql). On
 -- realtime.messages, a member of the workspace receives its topic, and nobody else does: not a
 -- non-member, not a member of another workspace, not anon, and no topic of another shape. No
 -- client can send on it, through Realtime or by writing the table.
@@ -12,7 +12,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(31);
+select plan(32);
 
 -- ---------------------------------------------------------------------------
 -- Shape
@@ -302,7 +302,7 @@ select results_eq(
   'triggered_alerts acknowledged by a signed-in admin: the trigger writes the message although the admin cannot');
 
 -- ---------------------------------------------------------------------------
--- A sample data build: quiet while its job is queued or running, one message when it closes.
+-- A sample data build: quiet while its job runs, one message when it stops running.
 -- ---------------------------------------------------------------------------
 select is_empty(
   $$
@@ -346,6 +346,28 @@ values ('c6280101-0000-4000-8000-000000000000', 'c62800a0-0000-4000-8000-0000000
 
 delete from realtime.messages where topic like 'workspace-live:c62800%';
 
+-- Queued, as it is from the Server Action's enqueue until a tick claims it.
+update public.connections
+set display_name = display_name || ' connected'
+where id in ('c62800c1-0000-4000-8000-000000000000', 'c62800d1-0000-4000-8000-000000000000');
+
+select results_eq(
+  $$ select topic, payload from live_messages order by topic $$,
+  $$
+    values
+      ('workspace-live:c62800a0-0000-4000-8000-000000000000',
+       '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb),
+      ('workspace-live:c62800b0-0000-4000-8000-000000000000',
+       '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb)
+  $$,
+  'a queued sample data build leaves its workspace''s writes live');
+
+-- A tick claims the build.
+update public.sync_jobs set status = 'running', attempts = 1, locked_until = now() + interval '2 minutes'
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
 -- Every live table of workspace A, two of the statements also writing workspace B.
 insert into public.activity_events (
   workspace_id, connection_id, external_account_id, provider, type_id, severity, title, occurred_at, dedupe_key
@@ -380,24 +402,30 @@ select results_eq(
       ('workspace-live:c62800b0-0000-4000-8000-000000000000',
        '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb)
   $$,
-  'a queued sample data build: its workspace''s writes to every live table send nothing, and another workspace the same statement wrote still gets its message');
+  'a running sample data build: its workspace''s writes to every live table send nothing, and another workspace the same statement wrote still gets its message');
 
--- A claim, a write, and a retry, which puts the build back in the queue.
-update public.sync_jobs set status = 'running', attempts = 1, locked_until = now() + interval '2 minutes'
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+-- A retry puts the build back in the queue, ending what that attempt wrote.
+update public.sync_jobs set status = 'queued', locked_until = null
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+select results_eq(
+  $$ select topic, payload from live_messages $$,
+  $$
+    values
+      ('workspace-live:c62800a0-0000-4000-8000-000000000000',
+       '{"table": "sync_jobs", "operation": "UPDATE", "connection_ids": ["c62800c1-0000-4000-8000-000000000000"]}'::jsonb)
+  $$,
+  'a running sample data build sent back to the queue sends one message for what it wrote');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+update public.sync_jobs set status = 'running', attempts = 2, locked_until = now() + interval '2 minutes'
 where id = 'c6280101-0000-4000-8000-000000000000';
 
 update public.usage_snapshots set value = 2
 where workspace_id = 'c62800a0-0000-4000-8000-000000000000' and metric_key = 'quiet.metric.count';
-
-update public.sync_jobs set status = 'queued', locked_until = null
-where id = 'c6280101-0000-4000-8000-000000000000';
-
-select is_empty(
-  $$ select 1 from live_messages where topic = 'workspace-live:c62800a0-0000-4000-8000-000000000000' $$,
-  'a running sample data build keeps its workspace quiet, and a retry back to the queue sends nothing either');
-
-update public.sync_jobs set status = 'running', attempts = 2, locked_until = now() + interval '2 minutes'
-where id = 'c6280101-0000-4000-8000-000000000000';
 
 update public.sync_jobs set status = 'succeeded', locked_until = null, finished_at = now()
 where id = 'c6280101-0000-4000-8000-000000000000';

@@ -9,27 +9,30 @@
 -- messages, so the open timeline could stay on "Events are on their way" after the build, and other
 -- workspaces' changes could be dropped too.
 --
--- 1. broadcast_live_change sends nothing for a workspace while its sample data build is open
---    (a `sample_data` job queued or running): the condition claim_sync_jobs holds the workspace's
---    other jobs on, read through the same partial unique index,
---    sync_jobs_one_open_sample_data_per_workspace (workspace_id, where kind = 'sample_data' and
---    status in ('queued', 'running')), so it costs one index probe per workspace a statement wrote.
---    The other workspaces a statement wrote still get their message.
--- 2. When the build closes, succeeded or failed, sync_jobs_sample_data_built sends one message on
---    the workspace's topic, so an open page reads the whole history once. Closing on the job, rather
---    than on the deletion of its sample_data_requests row, also covers a build that fails for good:
---    it keeps its request, and a workspace kept quiet by that row would never send again. The
---    payload has the live messages' shape: `table` is `sync_jobs`, which no page reads, so every
---    page refreshes for it (liveChange in src/lib/realtime/arrivals.ts); `operation` is `UPDATE`;
---    `connection_ids` are the workspace's active simulated connections (granted_scopes holds
---    `simulated:read`, as listSimulatedConnectionIds reads them), distinct and sorted, the
---    connections the build brought provider data from; `changed_at` is now().
+-- 1. broadcast_live_change sends nothing for a workspace while its sample data build runs (its
+--    `sample_data` job is `running`), the only time the build writes. It reads the partial unique
+--    index sync_jobs_one_open_sample_data_per_workspace (workspace_id, where kind = 'sample_data'
+--    and status in ('queued', 'running')), which holds at most one row per workspace: one index
+--    probe per workspace a statement wrote. The other workspaces a statement wrote still get their
+--    message.
+-- 2. When the build stops running, sync_jobs_sample_data_built sends one message on the
+--    workspace's topic, so an open page reads what the build wrote once. That is when it succeeds,
+--    when it fails, and when it goes back to the queue for a retry (or a tick releases it unrun):
+--    a retry starts the replay again, so the page may as well show what the attempt wrote. Closing
+--    on the job, rather than on the deletion of its sample_data_requests row, also covers a build
+--    that fails for good: it keeps its request, and a workspace kept quiet by that row would never
+--    send again. The payload has the live messages' shape: `table` is `sync_jobs`, which no page
+--    reads, so every page refreshes for it (liveChange in src/lib/realtime/arrivals.ts);
+--    `operation` is `UPDATE`; `connection_ids` are the workspace's active simulated connections
+--    (granted_scopes holds `simulated:read`, as listSimulatedConnectionIds reads them), distinct
+--    and sorted, the connections the build brought provider data from; `changed_at` is now().
 --
--- What this quiets besides the build's own writes: nothing else writes a live table of the
--- workspace while the build is open, because claim_sync_jobs holds its other jobs. A user's own
--- edit in that time (deleting a simulated connection, acknowledging an alert) refreshes the page
--- that made it through refresh() in its Server Function, and every other open page with the
--- closing message.
+-- A queued build quiets nothing: the Server Action's own connection inserts, and anything written
+-- before a tick claims the build (up to a minute on a hosted install), send as before. While the
+-- build runs, nothing else writes a live table of the workspace, because claim_sync_jobs holds its
+-- other jobs. A user's own edit in those seconds (deleting a simulated connection, acknowledging an
+-- alert) refreshes the page that made it through refresh() in its Server Function, and every other
+-- open page with the closing message.
 
 create or replace function public.broadcast_live_change()
   returns trigger
@@ -67,14 +70,15 @@ begin
   loop
     fetch v_changes into v_workspace_id, v_connection_ids;
     exit when not found;
-    -- The workspace's sample data build is open: its closing message stands for this write. The
-    -- predicate is the partial index's own, so the probe reads sync_jobs_one_open_sample_data_per_workspace.
+    -- The workspace's sample data build is running: the message it sends when it stops stands for
+    -- this write. The build's kind and status imply the partial index's predicate, so the probe
+    -- reads sync_jobs_one_open_sample_data_per_workspace.
     continue when exists (
       select 1
       from public.sync_jobs j
       where j.workspace_id = v_workspace_id
         and j.kind = 'sample_data'
-        and j.status in ('queued', 'running')
+        and j.status = 'running'
     );
     perform realtime.send(
       jsonb_build_object(
@@ -129,10 +133,10 @@ $$;
 
 revoke execute on function public.broadcast_sample_data_built() from public, anon, authenticated, service_role;
 
--- Fires only for the update that takes a build out of queued or running: a retry or a release
--- (running to queued) keeps it open and sends nothing.
+-- Fires only for the update that stops a build running: to succeeded, failed, or queued. A claim
+-- (queued to running) and a reclaim after an expired lease (running to running) send nothing.
 create trigger sync_jobs_sample_data_built
   after update of status on public.sync_jobs
   for each row
-  when (old.kind = 'sample_data' and old.status in ('queued', 'running') and new.status not in ('queued', 'running'))
+  when (old.kind = 'sample_data' and old.status = 'running' and new.status <> 'running')
   execute function public.broadcast_sample_data_built();

@@ -11,9 +11,9 @@ import type { JobOutcome, SyncDeps } from "./sync-connection";
  * history exists. The job replays the SAMPLE_DATA_HISTORY_DAYS London days before that instant,
  * then the instant itself, through the same `replayHistory` as `npm run demo:seed` (each step runs
  * `runSyncJob` and `runDailySummaryJob` on a moved clock), marks the alerts the replay triggered as
- * already sent, and deletes the request. Its writes send no live refresh message while the job is
- * queued or running, and the job's end, succeeded or failed, sends one, so the open timeline and
- * dashboard show the whole history at once (#700,
+ * already sent, and deletes the request. Its writes send no live refresh message while the job
+ * runs, and the job sends one when it stops running (succeeded, failed, or back in the queue for a
+ * retry), so the open timeline and dashboard show the whole history at once (#700,
  * 20261201170000_sample_data_quiet_live_refresh.sql): one message per statement would be about 800
  * in 5 seconds, past Realtime's 100 a second per project.
  *
