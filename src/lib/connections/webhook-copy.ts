@@ -52,8 +52,13 @@ export function pollingCopy(provider: string): string {
   return `Until a webhook is set up, StackDash checks ${provider} for changes on a schedule.`;
 }
 
+/**
+ * Why setup is not offered at the limit. A disconnected connection whose disconnect left webhooks
+ * keeps its endpoint, which counts (webhook_endpoints_enforce_limit, #534), so the copy says where
+ * the place went.
+ */
 export function endpointLimitCopy(provider: string): string {
-  return `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have. To set one up here, first disconnect a connection whose webhook you no longer need. ${pollingCopy(provider)}`;
+  return `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have. To set one up here, first disconnect a connection whose webhook you no longer need. A disconnected connection that still lists webhooks left in its provider is one of the ${WEBHOOK_ENDPOINTS_PER_WORKSPACE}, and deleting that connection frees its place. ${pollingCopy(provider)}`;
 }
 
 /** Write access left from an automatic setup that did not finish, and how to give it up. */

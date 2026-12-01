@@ -260,15 +260,14 @@ export async function getConnectionWebhook(workspaceId: string, connectionId: st
 
 /**
  * How many endpoints the workspace holds, for the setup panel to say when it is at its limit. Like
- * webhook_endpoints_enforce_limit, an endpoint kept on a disconnected connection is not counted: no
- * delivery to it is accepted (#534).
+ * webhook_endpoints_enforce_limit, it counts an endpoint kept on a disconnected connection (#534):
+ * a reconnect makes it live again without the trigger seeing it.
  */
 export async function countWorkspaceWebhookEndpoints(workspaceId: string): Promise<number> {
   const { count, error } = await createAdminClient()
     .from("webhook_endpoints")
-    .select("id, connections!inner(status)", { count: "exact", head: true })
-    .eq("workspace_id", workspaceId)
-    .neq("connections.status", "revoked");
+    .select("id", { count: "exact", head: true })
+    .eq("workspace_id", workspaceId);
   if (error) throw failure("count", error);
   return count ?? 0;
 }

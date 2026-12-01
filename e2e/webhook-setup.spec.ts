@@ -5,7 +5,7 @@ import type { Page } from "@playwright/test";
 
 import { SIMULATED_SCOPE } from "../src/lib/adapters/simulated/marker";
 import { SIMULATED_WEBHOOK_WRITE_SCOPE } from "../src/lib/adapters/simulated/webhooks";
-import { WEBHOOK_ENDPOINTS_PER_WORKSPACE } from "../src/lib/connections/webhook-copy";
+import { endpointLimitCopy, WEBHOOK_ENDPOINTS_PER_WORKSPACE } from "../src/lib/connections/webhook-copy";
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
 import { connectSimulated, makeConnectionsNotDue } from "./fixtures/connections";
 import {
@@ -434,27 +434,12 @@ ownerTest.describe("webhook setup panel", () => {
 
       await connectSimulated(page, workspace.slug, "GitLab");
       await makeConnectionsNotDue(page, workspace.id);
-      await expect(
-        panel(page).getByText(
-          `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have.`,
-          { exact: false },
-        ),
-      ).toBeVisible();
+      await expect(panel(page).getByText(endpointLimitCopy("GitLab"), { exact: true })).toBeVisible();
       await expect(panel(page).getByRole("radio")).toHaveCount(0);
       await expectAccessiblePanel(page);
       await evidence(panel(page), "panel-endpoint-limit");
     },
   );
-
-  ownerTest("an endpoint kept on a disconnected connection does not count toward the limit (#534)", async ({ page }) => {
-    const [kept] = await seedGitLabEndpoints(workspace, WEBHOOK_ENDPOINTS_PER_WORKSPACE);
-    if (kept === undefined) throw new Error("expected seeded connections");
-    await revokeConnection(kept);
-
-    await connectSimulated(page, workspace.slug, "GitLab");
-    await makeConnectionsNotDue(page, workspace.id);
-    await expect(panel(page).getByRole("radio")).toHaveCount(2);
-  });
 
   ownerTest("a disconnected GitLab connection lists the project webhooks its disconnect could not delete (#534)", async ({ page }) => {
     const [connection] = await seedGitLabEndpoints(workspace, 1);

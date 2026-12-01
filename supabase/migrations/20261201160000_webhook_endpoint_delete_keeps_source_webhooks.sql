@@ -18,9 +18,12 @@
 --    provider_webhook_id }] }, and the endpoint was deleted exactly when `sources` is empty. An
 --    endpoint whose webhook is one per connection (provider_webhook_id) or that was set up by hand
 --    has no such sources, so it is deleted at once as before.
--- 3. webhook_endpoints_enforce_limit counts only the endpoints of connections that are not revoked.
---    An endpoint kept on a disconnected connection is refused every delivery (loadWebhookEndpoint
---    reads the connection's status), so it queues nothing and does not take one of the five places.
+-- 3. webhook_endpoints_enforce_limit is unchanged: an endpoint kept on a disconnected connection
+--    still takes one of the workspace's five places. The connection page lists its webhooks under
+--    "Webhooks left in <provider>", and the place is freed when the connection is deleted, or the
+--    endpoint is live again when it is reconnected. Not counting it would let a reconnect take the
+--    workspace past five: reconnecting updates the connection, never the endpoint, so the trigger
+--    would not run then.
 --
 -- A build from before this migration that still calls the function (during a deploy, or after an
 -- Instant Rollback) calls it once, deletes the webhooks it is given at the provider, and says it
@@ -28,9 +31,8 @@
 -- is left at GitLab without a row. What it does leave is a disconnected connection whose rows name
 -- webhooks already gone: its page lists those projects as still holding a webhook until the
 -- connection is reconnected (the first sync's pass gets a 404 for each, forgets the rows, and adds
--- new webhooks) or deleted. It refuses no setup elsewhere, since a revoked connection's endpoint is
--- not counted. That is a cost a reconnect repairs, so the function is changed in place rather than
--- under a new name.
+-- new webhooks) or deleted, and it keeps its place among the five meanwhile. That is a cost a
+-- reconnect repairs, so the function is changed in place rather than under a new name.
 
 alter table public.webhook_sources
   add column kept_on_disconnect boolean not null default false;
@@ -90,28 +92,3 @@ $$;
 revoke execute on function public.delete_webhook_endpoint(uuid, uuid) from public, anon, authenticated;
 grant execute on function public.delete_webhook_endpoint(uuid, uuid) to service_role;
 
--- Unchanged from 20261116120000_webhook_setup.sql except that an endpoint whose connection is
--- revoked is not counted (3 above).
-create or replace function public.webhook_endpoints_enforce_limit()
-  returns trigger
-  language plpgsql
-  security definer
-  set search_path = ''
-as $$
-declare
-  v_others int;
-begin
-  perform 1 from public.workspaces w where w.id = new.workspace_id for no key update;
-  select count(*) into v_others
-  from public.webhook_endpoints e
-  join public.connections c on c.workspace_id = e.workspace_id and c.id = e.connection_id
-  where e.workspace_id = new.workspace_id and e.connection_id <> new.connection_id and c.status <> 'revoked';
-  if v_others >= 5 then
-    raise exception 'workspace % already has % webhook endpoints', new.workspace_id, v_others
-      using errcode = 'program_limit_exceeded', hint = 'Disconnect a connection whose webhook is no longer needed.';
-  end if;
-  return new;
-end;
-$$;
-
-revoke execute on function public.webhook_endpoints_enforce_limit() from public, anon, authenticated;

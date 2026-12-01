@@ -115,7 +115,7 @@ describe("webhook setup copy", () => {
 
   it("states the endpoint limit with its number and what to do next", () => {
     expect(endpointLimitCopy("GitLab")).toBe(
-      `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have. To set one up here, first disconnect a connection whose webhook you no longer need. Until a webhook is set up, StackDash checks GitLab for changes on a schedule.`,
+      `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have. To set one up here, first disconnect a connection whose webhook you no longer need. A disconnected connection that still lists webhooks left in its provider is one of the ${WEBHOOK_ENDPOINTS_PER_WORKSPACE}, and deleting that connection frees its place. Until a webhook is set up, StackDash checks GitLab for changes on a schedule.`,
     );
   });
 
