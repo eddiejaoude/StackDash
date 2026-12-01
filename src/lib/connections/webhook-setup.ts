@@ -27,19 +27,19 @@ import {
 import {
   countWorkspaceWebhookEndpoints,
   deleteWebhookEndpoint,
+  forgetSourceWebhooks,
   getConnectionWebhook,
   getWebhookEndpointSetup,
   insertWebhookEndpoint,
   listWebhookSources,
   loadWebhookEndpoint,
   markSourceWebhookCurrent,
-  noteSourceWithoutWebhook,
+  noteSourcesWithoutWebhook,
   replaceWebhookEndpointSecret,
   saveCreatedWebhookSource,
   WEBHOOK_SOURCES_PER_ENDPOINT,
   WebhookEndpointExistsError,
   WebhookEndpointLimitError,
-  type SourceWebhook,
   type StoredWebhookSource,
 } from "@/lib/data/webhook-endpoints";
 import { log, logError, type LogFields } from "@/lib/log/logger";
@@ -61,11 +61,14 @@ import { WEBHOOK_ENDPOINTS_PER_WORKSPACE } from "./webhook-copy";
  * A provider whose webhooks are per source (#428, GitLab projects) is the other way round: the
  * endpoint row is stored first, then each source's webhook is created and recorded in
  * `webhook_sources` as soon as it exists, so a webhook is never created without a row that deletes
- * it on disconnect. Sources the connection reads later get theirs after a sync
+ * it on disconnect. Disconnect keeps those rows, and the endpoint, until each webhook is deleted at
+ * the provider (#534), so a disconnect cut off partway leaves rows naming every webhook still there,
+ * and a retry finishes from them. Sources the connection reads later get theirs after a sync
  * (`addMissingSourceWebhooks`). Every path that calls the provider (setup, removal on disconnect,
  * and the after-sync pass) loads the stored credential once and refreshes it through
  * `refreshIfExpiring` (#496) before its first provider call, so one setup, removal, or pass spends a
- * refresh token at most once, however many sources it covers.
+ * refresh token at most once, however many sources it covers; and stops starting per-source calls
+ * when its time budget runs out (#534), so it ends within its function's maxDuration.
  */
 
 // 32 random bytes, encoded base64url. GitLab fixes the length: automatic setup sends this secret as
@@ -75,6 +78,33 @@ const SECRET_BYTES = 32;
 // Webhook calls to the provider at once, for a per-source setup or removal. GitLab limits webhook
 // creation per project, not per user, but a hundred calls at once would still be a burst.
 const SOURCE_CALL_CONCURRENCY = 5;
+
+// The time per-source provider work may take (#534), from the start of a setup, a removal, or the
+// after-sync pass, its credential refresh included. No batch of source calls starts once less than
+// one call's timeout (the adapter's `timeoutMs`, 15 s) is left, so every call started ends within
+// the budget; a source's second call in a row (the delete of a webhook that could not be recorded,
+// or GitLab's project read after an update's 404) can end up to one timeout after it.
+// - REQUEST_BUDGET_MS: setup from the OAuth callback or the connection page, and removal on
+//   disconnect, both under maxDuration = 300 s. 225 s plus that one timeout leaves 60 s for the rest
+//   of the request: the callback's code exchange and account listing before setup, or the revoke
+//   after removal, at 15 s each, and the database writes.
+// - AFTER_SYNC_BUDGET_MS: the pass after a sync, inside a tick whose route has maxDuration = 120 s
+//   and whose jobs hold a 120 s lease (src/lib/jobs/runner.ts), after the sync itself. The sources it
+//   does not reach get their webhook after the next sync.
+const REQUEST_BUDGET_MS = 225_000;
+const AFTER_SYNC_BUDGET_MS = 30_000;
+
+/** When per-source work stops starting provider calls, on the adapter context's clock. */
+type Budget = Readonly<{ ctx: OAuthContext; endsAt: number }>;
+
+function startBudget(ctx: OAuthContext, budgetMs: number): Budget {
+  return { ctx, endsAt: ctx.now().getTime() + budgetMs };
+}
+
+/** True while a provider call started now ends within the budget, even at its timeout. */
+function hasTimeForCall({ ctx, endsAt }: Budget): boolean {
+  return endsAt - ctx.now().getTime() >= ctx.timeoutMs;
+}
 
 // The provider calls below use the stored credential refreshed first when it is about to expire,
 // under the same per-connection refresh lock a sync takes, so the two never spend one refresh token.
@@ -213,14 +243,34 @@ export async function setupRefusal(
   return included !== null && included.length !== 1 ? { kind: "one_account_needed" } : null;
 }
 
-/** Runs `call` on every item, SOURCE_CALL_CONCURRENCY at a time, and returns the failures. */
-async function settleInBatches<T>(items: readonly T[], call: (item: T) => Promise<unknown>): Promise<unknown[]> {
+/**
+ * Runs `call` on every item, SOURCE_CALL_CONCURRENCY at a time, starting a batch only while the
+ * budget has time for a call. Returns the failures and the items never started. `afterBatch` gets
+ * the items of each batch whose call succeeded, before the next batch starts.
+ */
+async function settleInBatches<T>(
+  items: readonly T[],
+  budget: Budget,
+  call: (item: T) => Promise<unknown>,
+  afterBatch?: (succeeded: readonly T[]) => Promise<void>,
+): Promise<Readonly<{ failures: unknown[]; deferred: readonly T[] }>> {
   const failures: unknown[] = [];
   for (let start = 0; start < items.length; start += SOURCE_CALL_CONCURRENCY) {
-    const results = await Promise.allSettled(items.slice(start, start + SOURCE_CALL_CONCURRENCY).map(call));
-    for (const result of results) if (result.status === "rejected") failures.push(result.reason);
+    if (!hasTimeForCall(budget)) return { failures, deferred: items.slice(start) };
+    const results = await Promise.allSettled(
+      items.slice(start, start + SOURCE_CALL_CONCURRENCY).map(async (item) => {
+        await call(item);
+        return item;
+      }),
+    );
+    const succeeded: T[] = [];
+    for (const result of results) {
+      if (result.status === "fulfilled") succeeded.push(result.value);
+      else failures.push(result.reason);
+    }
+    if (afterBatch !== undefined) await afterBatch(succeeded);
   }
-  return failures;
+  return { failures, deferred: [] };
 }
 
 type SourceWebhooksInput = Readonly<{
@@ -270,26 +320,37 @@ async function createSourceWebhook(source: WebhookSource, input: SourceWebhooksI
 }
 
 /**
- * Gives each source its webhook. A source that fails is logged and listed without a webhook, so
- * the panel shows it as missing and the next sync tries it again. Returns how many sources now hold
- * a webhook, and the first failure.
+ * Gives each source its webhook while the budget lasts. A source that fails is logged; it and the
+ * sources the budget did not reach are listed without a webhook, so the panel shows them as missing
+ * and the next sync tries them again. Returns how many sources now hold a webhook, how many failed,
+ * and the first failure.
  */
-async function createSourceWebhooks(sources: readonly WebhookSource[], input: SourceWebhooksInput): Promise<Readonly<{ created: number; failure: unknown }>> {
+async function createSourceWebhooks(
+  sources: readonly WebhookSource[],
+  input: SourceWebhooksInput,
+  budget: Budget,
+): Promise<Readonly<{ created: number; failed: number; failure: unknown }>> {
   const { endpointId, fields } = input;
-  const failures = await settleInBatches(sources, async (source) => {
+  const failedSources: WebhookSource[] = [];
+  const { failures, deferred } = await settleInBatches(sources, budget, async (source) => {
     try {
       await createSourceWebhook(source, input);
     } catch (error) {
       logError("webhook_setup.source_failed", error, { ...fields, sourceId: source.id });
-      try {
-        await noteSourceWithoutWebhook({ endpointId, source });
-      } catch (noteError) {
-        logError("webhook_setup.source_note_failed", noteError, { ...fields, sourceId: source.id });
-      }
+      failedSources.push(source);
       throw error;
     }
   });
-  return { created: sources.length - failures.length, failure: failures[0] };
+  if (deferred.length > 0) log.warn("webhook_setup.sources_deferred", { ...fields, step: "create", deferred: deferred.length });
+  const unlisted = [...failedSources, ...deferred];
+  if (unlisted.length > 0) {
+    try {
+      await noteSourcesWithoutWebhook({ endpointId, sources: unlisted });
+    } catch (noteError) {
+      logError("webhook_setup.source_note_failed", noteError, fields);
+    }
+  }
+  return { created: sources.length - failures.length - deferred.length, failed: failures.length, failure: failures[0] };
 }
 
 /**
@@ -297,10 +358,10 @@ async function createSourceWebhooks(sources: readonly WebhookSource[], input: So
  * its mark once that succeeds. The URL sent is the instance's public origin, the one the after-sync
  * `create` uses, so a webhook set up through another origin is pointed there. A failure, of the
  * update or of clearing the mark, is logged and keeps the mark, so the next sync tries it again;
- * it never stops the pass from adding missing webhooks. Nothing to do for an adapter without
- * `update`.
+ * it never stops the pass from adding missing webhooks. So does the budget running out. Nothing to
+ * do for an adapter without `update`.
  */
-async function updateOutdatedSourceWebhooks(stored: readonly StoredWebhookSource[], input: SourceWebhooksInput): Promise<void> {
+async function updateOutdatedSourceWebhooks(stored: readonly StoredWebhookSource[], input: SourceWebhooksInput, budget: Budget): Promise<void> {
   const { endpointId, automatic, credential, url, secret, ctx, fields } = input;
   const update = automatic.update;
   if (update === undefined) return;
@@ -308,7 +369,7 @@ async function updateOutdatedSourceWebhooks(stored: readonly StoredWebhookSource
     source.providerWebhookOutdated && source.providerWebhookId !== null ? [{ sourceId: source.sourceId, webhookId: source.providerWebhookId }] : [],
   );
   if (outdated.length === 0) return;
-  const failures = await settleInBatches(outdated, async ({ sourceId, webhookId }) => {
+  const { failures, deferred } = await settleInBatches(outdated, budget, async ({ sourceId, webhookId }) => {
     try {
       await update({ credential, url, secret, sourceId, webhookId }, ctx);
       await markSourceWebhookCurrent({ endpointId, sourceId, providerWebhookId: webhookId });
@@ -317,26 +378,12 @@ async function updateOutdatedSourceWebhooks(stored: readonly StoredWebhookSource
       throw error;
     }
   });
-  log.info("webhook_setup.sources_updated", { ...fields, outdated: outdated.length, updated: outdated.length - failures.length });
-}
-
-/** Deletes each source's webhook at the provider. Returns the ones still there, and the first failure. */
-async function removeSourceWebhooks(
-  automatic: PerSourceWebhookSetup,
-  credential: OAuthCredential,
-  hooks: readonly SourceWebhook[],
-  ctx: OAuthContext,
-): Promise<Readonly<{ left: SourceWebhook[]; failure: unknown }>> {
-  const left: SourceWebhook[] = [];
-  const failures = await settleInBatches(hooks, async (hook) => {
-    try {
-      await automatic.remove({ credential, webhookId: hook.providerWebhookId, sourceId: hook.sourceId }, ctx);
-    } catch (error) {
-      left.push(hook);
-      throw error;
-    }
+  log.info("webhook_setup.sources_updated", {
+    ...fields,
+    outdated: outdated.length,
+    updated: outdated.length - failures.length - deferred.length,
+    deferred: deferred.length,
   });
-  return { left, failure: failures[0] };
 }
 
 type PerSourceTarget = Readonly<{
@@ -347,15 +394,26 @@ type PerSourceTarget = Readonly<{
   credential: OAuthCredential;
   accountIds: readonly string[];
   ctx: OAuthContext;
+  budget: Budget;
   origin: string;
 }>;
 
 /**
  * Automatic setup with one webhook per source. Setup succeeds when at least one webhook exists, or
- * when the connection reads no source yet (the first sync that finds one adds it); when every
- * source fails, the endpoint is deleted again and the first failure is thrown.
+ * when the connection reads no source yet (the first sync that finds one adds it); when no source
+ * got one, the endpoint is deleted again and the first failure is thrown.
  */
-async function setUpPerSource({ workspaceId, connectionId, adapter, automatic, credential, accountIds, ctx, origin }: PerSourceTarget): Promise<AutomaticSetupOutcome> {
+async function setUpPerSource({
+  workspaceId,
+  connectionId,
+  adapter,
+  automatic,
+  credential,
+  accountIds,
+  ctx,
+  budget,
+  origin,
+}: PerSourceTarget): Promise<AutomaticSetupOutcome> {
   const fields = { provider: adapter.id, workspaceId, connectionId };
   const sources = (await automatic.listSources({ credential, externalAccountIds: accountIds }, ctx)).slice(0, WEBHOOK_SOURCES_PER_ENDPOINT);
   const endpointId = randomUUID();
@@ -368,7 +426,7 @@ async function setUpPerSource({ workspaceId, connectionId, adapter, automatic, c
     return outcome;
   }
   const url = webhookUrl(origin, adapter.id, endpointId);
-  const { created, failure } = await createSourceWebhooks(sources, { endpointId, automatic, credential, url, secret, ctx, fields });
+  const { created, failure } = await createSourceWebhooks(sources, { endpointId, automatic, credential, url, secret, ctx, fields }, budget);
   if (sources.length > 0 && created === 0) {
     // Not one webhook exists: drop the endpoint, so the panel offers setup again instead of showing
     // an automatic webhook that is not there.
@@ -406,6 +464,7 @@ export async function setUpWebhookAutomatically({
   const client = loadOAuthClient(adapter);
   if (client === null) return { kind: "not_configured" };
   const ctx = createOAuthContext(client);
+  const budget = startBudget(ctx, REQUEST_BUDGET_MS);
   const credential = await refreshIfExpiring(adapter, loaded, { workspaceId, connectionId }, ctx, refreshDeps);
 
   const endpointId = randomUUID();
@@ -415,7 +474,7 @@ export async function setUpWebhookAutomatically({
   if (setup.secretSource === "stackdash") {
     const automatic = setup.automatic;
     if (automatic.per === "source") {
-      return setUpPerSource({ workspaceId, connectionId, adapter, automatic, credential, accountIds, ctx, origin });
+      return setUpPerSource({ workspaceId, connectionId, adapter, automatic, credential, accountIds, ctx, budget, origin });
     }
     const secret = newWebhookSecret();
     created = { webhookId: (await automatic.create({ ...input, secret }, ctx)).webhookId, secret };
@@ -457,8 +516,10 @@ export async function setUpWebhookAutomatically({
  * StackDash's webhook recorded is left alone, including one the user deleted at the provider since,
  * except that one an older build made is updated once first (#617, updateOutdatedSourceWebhooks).
  * The URL is built on the instance's public origin, as other work done from a job is
- * (NEXT_PUBLIC_SITE_URL). Returns how many webhooks it created; throws when every one it tried
- * failed. Returns at once, with no query, for a provider without per-source webhooks.
+ * (NEXT_PUBLIC_SITE_URL). Stops starting provider calls once AFTER_SYNC_BUDGET_MS runs out (#534):
+ * what it did not reach waits for the next sync. Returns how many webhooks it created; throws when
+ * every one it tried failed. Returns at once, with no query, for a provider without per-source
+ * webhooks.
  */
 export async function addMissingSourceWebhooks(workspaceId: string, connectionId: string, provider: ProviderId): Promise<number> {
   const adapter = getAdapter(provider);
@@ -487,11 +548,16 @@ export async function addMissingSourceWebhooks(workspaceId: string, connectionId
   const client = loadOAuthClient(adapter);
   if (client === null) return 0;
   const ctx = createOAuthContext(client);
+  const budget = startBudget(ctx, AFTER_SYNC_BUDGET_MS);
   const credential = await refreshIfExpiring(adapter, loaded, { workspaceId, connectionId }, ctx, refreshDeps);
 
   const url = webhookUrl(messageOrigin(), provider, endpoint.id);
   const input: SourceWebhooksInput = { endpointId: endpoint.id, automatic, credential, url, secret: endpoint.secret, ctx, fields };
-  await updateOutdatedSourceWebhooks(stored, input);
+  await updateOutdatedSourceWebhooks(stored, input, budget);
+  if (!hasTimeForCall(budget)) {
+    log.warn("webhook_setup.sources_deferred", { ...fields, step: "list" });
+    return 0;
+  }
 
   const known = new Map(stored.map((source) => [source.sourceId, source]));
   let free = WEBHOOK_SOURCES_PER_ENDPOINT - stored.length;
@@ -504,9 +570,9 @@ export async function addMissingSourceWebhooks(workspaceId: string, connectionId
   });
   if (missing.length === 0) return 0;
 
-  const { created, failure } = await createSourceWebhooks(missing, input);
+  const { created, failed, failure } = await createSourceWebhooks(missing, input, budget);
   log.info("webhook_setup.sources_added", { ...fields, missing: missing.length, created });
-  if (created === 0) throw new Error(`No new ${provider} webhook could be created.`, { cause: failure });
+  if (created === 0 && failed > 0) throw new Error(`No new ${provider} webhook could be created.`, { cause: failure });
   return created;
 }
 
@@ -525,27 +591,37 @@ export type WebhookRemoval =
   | Readonly<{ kind: "removed" }>
   // Set up by hand: only the user can remove it in the provider.
   | Readonly<{ kind: "manual" }>
-  // `left`: the sources whose webhook StackDash created and could not delete (per-source setups).
+  // `left`: the sources whose webhook StackDash created and has not deleted (per-source setups),
+  // each still named by its row (#534).
   | Readonly<{ kind: "failed"; referenceId: string; left: readonly string[] }>;
 
 /**
  * Deletes the endpoint, so a delivery still sent to it is refused like one to an unknown URL, and
- * then deletes the automatic webhook (or every per-source one) at the provider with the credential
- * StackDash still holds, refreshed and saved first when it is about to expire (once for every
- * source). Run it before revoking that credential. A failed refresh or provider call is returned,
- * not thrown: the disconnect goes on and the user is told how to remove the webhook by hand, and
- * for per-source webhooks, where they still are.
+ * then deletes the automatic webhook at the provider with the credential StackDash still holds,
+ * refreshed and saved first when it is about to expire. Run it before revoking that credential.
+ *
+ * Per-source webhooks go the other way round (#534): the endpoint and its sources stay while each
+ * webhook is deleted, a batch at a time, within REQUEST_BUDGET_MS. Each batch's deleted webhooks are
+ * forgotten before the next starts, and the endpoint is deleted once none is left, so a run cut off
+ * partway leaves rows naming every webhook still there, and the next disconnect finishes from them
+ * (a 404 for one already gone counts as deleted).
+ *
+ * A failed refresh or provider call, or a budget that runs out, is returned, not thrown: the
+ * disconnect goes on to revoke, and the user is told how to remove the webhook by hand, and for
+ * per-source webhooks, every source where one still is.
  */
 export async function removeConnectionWebhook({
   workspaceId,
   connectionId,
   provider,
 }: Readonly<{ workspaceId: string; connectionId: string; provider: ProviderId }>): Promise<WebhookRemoval> {
+  // Deletes the endpoint unless a source still holds a webhook StackDash created (delete_webhook_endpoint).
   const removed = await deleteWebhookEndpoint(workspaceId, connectionId);
   if (removed === null) return { kind: "none" };
   if (removed.setupMode === "manual") return { kind: "manual" };
   // A per-source setup that never found a source created nothing to delete.
   if (removed.providerWebhookId === null && removed.sourceWebhooks.length === 0) return { kind: "none" };
+  const fields = { provider, workspaceId, connectionId };
   let left = removed.sourceWebhooks;
   try {
     const adapter = getAdapter(provider);
@@ -556,12 +632,30 @@ export async function removeConnectionWebhook({
     if (credential === null) throw new Error("The connection has no stored credential to delete its webhook with.");
     if (client === null) throw new Error(`${provider} is no longer set up on this instance.`);
     const ctx = createOAuthContext(client);
+    const budget = startBudget(ctx, REQUEST_BUDGET_MS);
     const current = await refreshIfExpiring(adapter, credential, { workspaceId, connectionId }, ctx, refreshDeps);
     if (automatic.per === "source") {
-      const result = await removeSourceWebhooks(automatic, current, removed.sourceWebhooks, ctx);
-      left = result.left;
+      const endpoint = await getWebhookEndpointSetup(workspaceId, connectionId);
+      if (endpoint === null) throw new Error("The endpoint was deleted while its webhooks were being removed.");
+      const { failures, deferred } = await settleInBatches(
+        removed.sourceWebhooks,
+        budget,
+        (hook) => automatic.remove({ credential: current, webhookId: hook.providerWebhookId, sourceId: hook.sourceId }, ctx),
+        async (deleted) => {
+          await forgetSourceWebhooks({ endpointId: endpoint.id, hooks: deleted });
+          left = left.filter((hook) => !deleted.includes(hook));
+        },
+      );
+      if (deferred.length > 0) log.warn("webhook_setup.sources_deferred", { ...fields, step: "remove", deferred: deferred.length });
+      // Deleted only once no source holds a webhook, including one a sync recorded meanwhile, which
+      // is then left in place and named with the rest.
+      const after = await deleteWebhookEndpoint(workspaceId, connectionId);
+      if (after !== null) left = after.sourceWebhooks;
       if (left.length > 0) {
-        throw new Error(`${left.length} of ${removed.sourceWebhooks.length} webhooks could not be deleted.`, { cause: result.failure });
+        throw new Error(
+          `${left.length} webhooks are still in place: ${failures.length} could not be deleted, ${deferred.length} were not reached in time.`,
+          { cause: failures[0] },
+        );
       }
     } else {
       if (removed.providerWebhookId === null) throw new Error(`${provider}'s endpoint names no webhook to delete.`);
@@ -571,7 +665,7 @@ export async function removeConnectionWebhook({
   } catch (error) {
     return {
       kind: "failed",
-      referenceId: logError("webhook_setup.remove_failed", error, { provider, workspaceId, connectionId }),
+      referenceId: logError("webhook_setup.remove_failed", error, fields),
       left: left.map((hook) => hook.name),
     };
   }
@@ -599,9 +693,6 @@ function perSource(provider: ProviderId): boolean {
   }
 }
 
-// The sources a failed disconnect names before it says how many more there are.
-const LEFT_NAMED = 3;
-
 /** One or two sentences for the disconnect message, or null when there was no webhook. */
 export function webhookRemovalMessage(provider: ProviderId, removal: WebhookRemoval): string | null {
   const name = PROVIDER_NAMES[provider];
@@ -614,10 +705,8 @@ export function webhookRemovalMessage(provider: ProviderId, removal: WebhookRemo
     case "manual":
       return `Remove the webhook you added in ${name}: ${webhookRemovalSteps(provider)}`;
     case "failed": {
-      const named = removal.left.slice(0, LEFT_NAMED).join(", ");
-      const more = removal.left.length - LEFT_NAMED;
-      const where =
-        removal.left.length === 0 ? "" : ` They are still in ${named}${more > 0 ? ` and ${more} more` : ""}.`;
+      // Every source (#534), at most WEBHOOK_SOURCES_PER_ENDPOINT: the user has no other list of them.
+      const where = removal.left.length === 0 ? "" : ` They are still in ${removal.left.join(", ")}.`;
       return `StackDash could not delete ${its} in ${name} (reference ${removal.referenceId}).${where} ${webhookRemovalSteps(provider)}`;
     }
   }

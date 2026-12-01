@@ -11,6 +11,7 @@ import type { Database } from "@/lib/supabase/database.types";
 import { fakeSupabase, type Row } from "@/lib/supabase/fake-postgrest";
 
 import {
+  forgetSourceWebhooks,
   getConnectionWebhook,
   insertWebhookEndpoint,
   listWebhookSources,
@@ -268,6 +269,38 @@ describe("webhook sources (#428)", () => {
       [ENDPOINT_ID, "10", true],
       [OTHER_ENDPOINT, "9", true],
     ]);
+  });
+
+  it("forgets only the deleted webhooks of this endpoint, in one request (#534, boundary: same source on another endpoint)", async () => {
+    const OTHER_ENDPOINT = "28100000-0000-4000-8000-000000000009";
+    const { db, requests } = fakeSupabase({
+      webhook_sources: [
+        source("9", ENDPOINT_ID, "group1/api", "17", null),
+        source("10", ENDPOINT_ID, "group1/web", "21", null),
+        source("11", ENDPOINT_ID, "group1/docs", "22", null),
+        source("9", OTHER_ENDPOINT, "group1/api", "17", null),
+      ],
+    });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+
+    await forgetSourceWebhooks({
+      endpointId: ENDPOINT_ID,
+      hooks: [
+        { sourceId: "9", name: "group1/api", providerWebhookId: "17" },
+        { sourceId: "10", name: "group1/web", providerWebhookId: "21" },
+      ],
+    });
+
+    // The fake answers a delete with the rows it matches: 9 and 10 of this endpoint, not 11 still
+    // holding its webhook, nor 9 of the other endpoint.
+    expect(requests.map((request) => [request.table, request.returned])).toEqual([["webhook_sources", 2]]);
+  });
+
+  it("sends nothing when a batch deleted no webhook (boundary: empty)", async () => {
+    const { db, requests } = fakeSupabase({ webhook_sources: [] });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+    await forgetSourceWebhooks({ endpointId: ENDPOINT_ID, hooks: [] });
+    expect(requests).toEqual([]);
   });
 
   it("lists none for an endpoint without sources (boundary: empty)", async () => {
