@@ -440,8 +440,10 @@ test.describe("deleting an account", () => {
       await page.goto("/account");
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Account");
 
-      // The confirmation lists exactly what is deleted.
+      // The confirmation lists exactly what is deleted, the invite included, and says what that means.
       const deleted = page.getByRole("list", { name: "What is deleted" });
+      await expect(deleted).toContainText("your email address on the invite list");
+      await expect(page.getByText("While sign-up is invite only, coming back needs a new invite.")).toBeVisible();
       await expect(deleted).toContainText("The Personal workspace (personal), with:");
       for (const line of [
         "1 Example provider connection and their stored credentials",
