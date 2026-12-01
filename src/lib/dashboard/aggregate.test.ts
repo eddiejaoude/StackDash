@@ -12,6 +12,7 @@ import { toSnapshotRow } from "@/lib/jobs/ingest";
 import {
   aggregateDashboard,
   allowanceGroups,
+  allowancesToWatch,
   allowanceUsage,
   capNotice,
   capNoticeText,
@@ -30,11 +31,13 @@ import {
   staleNoticeText,
   withStaleNotice,
   type AccountInput,
+  type Allowance,
   type ConnectionInput,
   type CurrencyAmounts,
   type DashboardInput,
   type ProjectInput,
   type ProviderId,
+  type ProviderSummary,
   type SnapshotInput,
 } from "./aggregate";
 
@@ -595,6 +598,82 @@ describe("aggregateDashboard allowances", () => {
 describe("percentUsed", () => {
   it("returns null when either part is missing", () => {
     expect(percentUsed(null, null)).toBeNull();
+  });
+});
+
+describe("allowancesToWatch (#675)", () => {
+  const allowance = (key: string, percent: number | null): Allowance => ({
+    key,
+    accountName: "Production",
+    label: key,
+    unit: "requests",
+    included: null,
+    used: null,
+    remaining: null,
+    percentUsed: percent,
+    period: null,
+    resetsAt: null,
+  });
+  const summary = (connectionId: string, provider: ProviderId, allowances: Allowance[]): ProviderSummary => ({
+    connectionId,
+    provider,
+    name: `Connection ${connectionId}`,
+    simulated: false,
+    status: "active",
+    lastSyncedAt: null,
+    lastSyncRequestedAt: null,
+    stale: false,
+    spend: [],
+    revenue: [],
+    recurringRevenue: [],
+    credits: [],
+    allowances,
+    billingPeriod: null,
+    resetsAt: null,
+  });
+  const keysOf = (byProvider: ProviderSummary[], limit?: number) => allowancesToWatch(byProvider, limit).map((entry) => entry.allowance.key);
+
+  it("ranks every connection's allowances by percent used, over 100 first, and keeps the top three", () => {
+    const byProvider = [
+      summary("c1", "vercel", [allowance("a", 25), allowance("b", 90)]),
+      summary("c2", "github", [allowance("c", 110), allowance("d", 60)]),
+    ];
+    expect(allowancesToWatch(byProvider)).toEqual([
+      { connectionId: "c2", provider: "github", name: "Connection c2", allowance: allowance("c", 110) },
+      { connectionId: "c1", provider: "vercel", name: "Connection c1", allowance: allowance("b", 90) },
+      { connectionId: "c2", provider: "github", name: "Connection c2", allowance: allowance("d", 60) },
+    ]);
+  });
+
+  it.each([
+    { case: "no connections", byProvider: [], expected: [] },
+    { case: "connections with no allowances", byProvider: [summary("c1", "vercel", [])], expected: [] },
+    { case: "only allowances without a percent used", byProvider: [summary("c1", "vercel", [allowance("a", null)])], expected: [] },
+    {
+      case: "fewer than three with a percent used, beside one without",
+      byProvider: [summary("c1", "vercel", [allowance("a", null), allowance("b", 0)]), summary("c2", "github", [allowance("c", 40)])],
+      expected: ["c", "b"],
+    },
+    {
+      case: "exactly three",
+      byProvider: [summary("c1", "vercel", [allowance("a", 10), allowance("b", 30), allowance("c", 20)])],
+      expected: ["b", "c", "a"],
+    },
+  ])("lists only what can be ranked: $case", ({ byProvider, expected }) => {
+    expect(keysOf(byProvider)).toEqual(expected);
+  });
+
+  it("keeps the connections' order for equal percentages", () => {
+    const byProvider = [summary("c1", "vercel", [allowance("a", 50)]), summary("c2", "github", [allowance("b", 50)])];
+    expect(keysOf(byProvider)).toEqual(["a", "b"]);
+  });
+
+  it.each([
+    { limit: 0, expected: [] },
+    { limit: 1, expected: ["b"] },
+    { limit: 5, expected: ["b", "a"] },
+  ])("returns at most $limit", ({ limit, expected }) => {
+    expect(keysOf([summary("c1", "vercel", [allowance("a", 10), allowance("b", 30)])], limit)).toEqual(expected);
   });
 });
 
