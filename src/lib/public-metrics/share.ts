@@ -80,7 +80,13 @@ export type ShareableMetric = Readonly<{
   lastSyncedAt: Date | null;
 }>;
 
-export function shareableMetric(metric: PublishedEngineMetric): ShareableMetric {
+/**
+ * What a share surface reads of an engine value: a published metric, or the README badge preview's
+ * value before anything is published, which has no publication id yet.
+ */
+export type ShareSource = Pick<PublishedEngineMetric, "label" | "unit" | "provenance" | "value">;
+
+export function shareableMetric(metric: ShareSource): ShareableMetric {
   const { value } = metric;
   return {
     label: metric.label,

@@ -11,11 +11,10 @@ import {
   type MetricUnit,
   type PublicMetricId,
 } from "@/lib/public-metrics/definitions";
-import type { LivePublicationCounts } from "@/lib/public-metrics/display";
+import { publishedValue, type LivePublicationCounts } from "@/lib/public-metrics/display";
 import { computePublicMetrics, type ComputedMetric } from "@/lib/public-metrics/engine";
 import {
   computePublishedEngineMetrics,
-  publishedValue,
   selfReportedMetric,
   unavailablePublishedEngineMetrics,
   type PublishedEngineMetric,
@@ -115,7 +114,7 @@ export const loadProjectPublications = cache(
           ],
     );
 
-    const store = createSupabaseMetricStore(supabase, workspaceId, projectId);
+    const store = createSupabaseMetricStore(supabase, workspaceId, { kind: "project", projectId });
     const currentRequests = PUBLIC_METRICS.map((definition) => ({ metricId: definition.id, asOf: now }));
     let current: readonly ComputedMetric[];
     let published: readonly PublishedEngineMetric[];

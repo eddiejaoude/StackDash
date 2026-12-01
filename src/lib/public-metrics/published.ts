@@ -18,7 +18,7 @@ import {
   type PublishedMetricDelay,
   type PublishedMetricRounding,
 } from "./definitions";
-import { publishedDisplay, ROUNDING_STEP, UNAVAILABLE_LABELS } from "./display";
+import { publishedValue, ROUNDING_STEP } from "./display";
 import { computePublicMetrics, type ComputedMetric, type PublicMetricStore, type UnavailableReason } from "./engine";
 import { computeMetricHistories, firstEventMilestones, starMilestones, type Milestone } from "./history";
 import { createSupabaseMetricStore } from "./supabase-store";
@@ -145,22 +145,6 @@ function asDelay(days: number): PublishedMetricDelay {
   throw new Error(`Unexpected published metric delay: ${days}`);
 }
 
-export function publishedValue(computed: ComputedMetric, unit: MetricUnit, rounding: PublishedMetricRounding): PublishedValue {
-  const { result } = computed;
-  if (result.status === "unavailable") {
-    return { status: "unavailable", reason: result.reason, text: UNAVAILABLE_LABELS[result.reason] };
-  }
-  const display = publishedDisplay(result.value, unit, rounding, result.lowerBound);
-  return {
-    status: "available",
-    value: display.value,
-    text: display.text,
-    atLeast: result.lowerBound || rounding !== "exact",
-    lastSyncedAt: result.lastSyncedAt,
-    simulated: result.simulated,
-  };
-}
-
 type EngineRow = Readonly<{
   id: string;
   metricId: PublicMetricId;
@@ -259,7 +243,7 @@ export async function loadPublishedProjectMetrics(projectId: string, now: Date):
   }
   engineRows.sort((a, b) => PUBLIC_METRIC_IDS.indexOf(a.metricId) - PUBLIC_METRIC_IDS.indexOf(b.metricId));
   selfReported.sort((a, b) => a.label.localeCompare(b.label, "en-US"));
-  const store = createSupabaseMetricStore(createAdminClient(), first.workspace_id, projectId);
+  const store = createSupabaseMetricStore(createAdminClient(), first.workspace_id, { kind: "project", projectId });
   const engine = await computePublishedEngineMetrics(store, engineRows, now);
   return { projectId, workspaceId: first.workspace_id, metrics: [...engine, ...selfReported] };
 }
@@ -280,7 +264,7 @@ function engineRow(row: LiveRow & { metric_id: PublicMetricId }): EngineRow {
 export async function loadPublishedMetric(projectId: string, metricId: PublicMetricId, now: Date): Promise<PublishedEngineMetric | null> {
   const row = await liveEngineRow(projectId, metricId);
   if (row === undefined) return null;
-  const store = createSupabaseMetricStore(createAdminClient(), row.workspace_id, projectId);
+  const store = createSupabaseMetricStore(createAdminClient(), row.workspace_id, { kind: "project", projectId });
   const [metric] = await computePublishedEngineMetrics(store, [engineRow(row)], now);
   return metric ?? null;
 }
@@ -317,7 +301,7 @@ export async function loadPublishedMetricCard(
 ): Promise<PublishedMetricCard | null> {
   const row = await liveEngineRow(projectId, metricId);
   if (row === undefined) return null;
-  const store = createSupabaseMetricStore(createAdminClient(), row.workspace_id, projectId);
+  const store = createSupabaseMetricStore(createAdminClient(), row.workspace_id, { kind: "project", projectId });
   const [metric] = await computePublishedEngineMetrics(store, [engineRow(row)], now);
   if (metric === undefined) return null;
   return { metric, trend: await publishedTrend(store, metric, trendDays) };
@@ -349,7 +333,7 @@ export type PublishedProjectHistory = Readonly<{
 export async function loadPublishedProjectHistory(published: PublishedProjectMetrics): Promise<PublishedProjectHistory> {
   const engine = published.metrics.filter((metric): metric is PublishedEngineMetric => metric.kind === "engine");
   if (engine.length === 0) return { histories: [], milestones: [] };
-  const store = createSupabaseMetricStore(createAdminClient(), published.workspaceId, published.projectId);
+  const store = createSupabaseMetricStore(createAdminClient(), published.workspaceId, { kind: "project", projectId: published.projectId });
   const requests = engine.map((metric) => ({ metricId: metric.metricId, asOf: metric.asOf, roundingStep: ROUNDING_STEP[metric.rounding] }));
   const [computed, firsts] = await Promise.all([computeMetricHistories(store, requests), firstEventMilestones(store, requests)]);
 

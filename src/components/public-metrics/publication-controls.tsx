@@ -140,15 +140,21 @@ export function PublishMetricForm({
   );
 }
 
+/**
+ * Unpublishes one publication. `label` names it for assistive tech after the visible "Unpublish"
+ * where a list holds many; a page about one publication says what it is in `text` instead.
+ */
 export function UnpublishButton({
   workspaceSlug,
   publicationId,
   label,
+  text = "Unpublish",
   focusId,
 }: {
   workspaceSlug: string;
   publicationId: string;
-  label: string;
+  label?: string;
+  text?: string;
   focusId: string;
 }) {
   const [state, formAction, pending] = useAnnouncedAction(unpublishMetric, focusId);
@@ -157,8 +163,8 @@ export function UnpublishButton({
       <input type="hidden" name="workspace" value={workspaceSlug} />
       <input type="hidden" name="publicationId" value={publicationId} />
       <button type="submit" disabled={pending} className={buttonClass("raised", "xs")}>
-        {pending ? "Unpublishing" : "Unpublish"}
-        <span className="sr-only"> {label}</span>
+        {pending ? "Unpublishing" : text}
+        {label === undefined ? null : <span className="sr-only"> {label}</span>}
       </button>
       <Failure state={state} />
     </form>

@@ -24,14 +24,8 @@ import { requestPublicOrigin } from "@/lib/connections/oauth-state";
 import { loadProjectPageSettings } from "@/lib/data/project-pages";
 import { countLivePublications, loadProjectPublications, VIEW_WINDOW_DAYS, type ProjectMetricStatus } from "@/lib/data/published-metrics";
 import { formatDateTime } from "@/lib/format";
-import {
-  allowedRoundings,
-  FORMULAS_DOC_PATH,
-  PROVENANCE_LABELS,
-  PUBLISHED_METRIC_DELAYS,
-  ROUNDING_LABELS,
-} from "@/lib/public-metrics/definitions";
-import { publicationSummary } from "@/lib/public-metrics/display";
+import { allowedRoundings, FORMULAS_DOC_PATH, PROVENANCE_LABELS, ROUNDING_LABELS } from "@/lib/public-metrics/definitions";
+import { DELAY_CHOICES, publicationSummary } from "@/lib/public-metrics/display";
 import { projectPagePath, suggestPageSlug, workspaceAddress } from "@/lib/public-metrics/project-page";
 import type { PublishedValue } from "@/lib/public-metrics/published";
 import {
@@ -54,11 +48,6 @@ export const metadata: Metadata = { title: "Public metrics" };
 const METRICS_HEADING_ID = "public-metrics-title";
 const SELF_REPORTED_HEADING_ID = "self-reported-title";
 const PROJECT_PAGE_HEADING_ID = "project-page-title";
-
-const DELAY_CHOICES = PUBLISHED_METRIC_DELAYS.map((days) => ({
-  value: String(days),
-  label: days === 0 ? "Current value" : `${days} days late`,
-}));
 
 // Every section renders inside its own Suspense boundary so navigating between sections
 // has an instant shell; access checks and data reads stream in behind it.
