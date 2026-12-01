@@ -10,6 +10,7 @@ import type { LogFields, Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 
 import { BACKOFF_CAP_MS, backoffCeilingMs } from "./backoff";
+import { FIRST_SYNC_SUMMARY_TYPE_ID } from "./first-sync-summary";
 import { ALLOWANCE_RESET_TYPE_ID } from "./ingest";
 import { MemoryJobStore, type MemoryConnection, type MemoryEvent } from "./memory-store";
 import { runTick, type TickResult } from "./runner";
@@ -608,6 +609,62 @@ describe("sync job: snapshots and billing periods (#53)", () => {
       (row) => row.metric_key === "fake.requests.month" && row.snapshot_date === "2026-11-01",
     );
     expect(usage?.value).toBe(1200);
+  });
+});
+
+describe("sync job: first sync summary (#677)", () => {
+  function summaries(harness: Harness) {
+    return harness.store.events.filter((event) => event.type_id === FIRST_SYNC_SUMMARY_TYPE_ID);
+  }
+
+  it("writes one summary per account on its first sync, from what that sync found, and none on later syncs", async () => {
+    const harness = setup();
+    await harness.tick();
+
+    // A week of backfill to 10:00 UTC: a signup a day at 09:30, a deploy a day at 12:00 but today's.
+    const [first, second] = harness.store.accounts;
+    expect(summaries(harness)).toEqual([
+      expect.objectContaining({
+        connection_id: harness.connectionId,
+        external_account_id: first?.id,
+        provider: null,
+        severity: "info",
+        title: "Example provider first sync summary for fake-acct-1",
+        body: [
+          "6 deploys since 2026-10-08.",
+          "7 signups since 2026-10-08.",
+          "Requests included in the plan: 33.6% used, 16,800 requests of 50,000 requests.",
+        ].join("\n"),
+        occurred_at: "2026-10-14T10:00:00.000Z",
+        dedupe_key: `first_sync_summary:${first?.id}`,
+      }),
+      expect.objectContaining({
+        external_account_id: second?.id,
+        title: "Example provider first sync summary for fake-acct-2",
+        body: expect.stringContaining("Requests included in the plan: 4.2% used"),
+      }),
+    ]);
+
+    harness.advance(60 * 60_000);
+    await harness.store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId: harness.connectionId });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(summaries(harness)).toHaveLength(2);
+  });
+
+  it("writes none for an account that has synced before (boundary: cursor stored)", async () => {
+    const harness = setup({ accounts: 1 });
+    for (const account of harness.store.accounts) account.sync_cursor = "2026-10-14T09:00:00.000Z";
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(summaries(harness)).toEqual([]);
+  });
+
+  it("writes none when the first sync found nothing to report (boundary: empty sync)", async () => {
+    const harness = setup({ accounts: 1, adapter: { ...fakeAdapter, sync: async () => ({ metrics: [], events: [] }) } });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(summaries(harness)).toEqual([]);
   });
 });
 
