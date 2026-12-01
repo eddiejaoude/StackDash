@@ -1,6 +1,6 @@
 # Vercel
 
-Provider id: `vercel`. Verification: documentation only. Docs checked 2026-10-31; webhook docs checked 2026-11-16.
+Provider id: `vercel`. Verification: documentation only. Docs checked 2026-10-31; webhook docs checked 2026-11-16; billing charges reference checked 2026-12-01.
 
 StackDash reads your Vercel billing charges and deployments for one team or Hobby account. It installs as a Vercel Integration with three scopes, all at Read level, and billing is available on Pro and Enterprise teams only.
 
@@ -104,11 +104,11 @@ For a Hobby install (`team_id` null) there is no team to read, and StackDash doe
 | `teamId` or `slug` | No | Team to read |
 
 - Response: **`application/jsonl`**, one JSON object per line, streamed, and gzip-compressed when the request sends `Accept-Encoding: gzip`. StackDash parses it line by line; a malformed line fails the sync as an invalid response.
-- Granularity: **1 day**. Maximum range per request: **1 year**.
+- Granularity: **1 day**. Maximum range per request: **1 year**. A Vercel day is not a UTC day: "Each charge covers one day starting at midnight in America/Los_Angeles, so `ChargePeriodStart` is 08:00 UTC in winter and 07:00 UTC in summer." Every day in this endpoint is offset 7 or 8 hours from the UTC day, and lasts 23 or 25 hours on the days daylight saving starts or ends. Days with no cost and no usage for a product are omitted.
 - Role restriction: "only available for Owner, Member, Developer, Security, Billing, and Enterprise Viewer roles". The token acts as the installing user, so an install by a Pro `VIEWER` or a `CONTRIBUTOR` gets `403` here even with the `billing` scope. StackDash never calls billing for a Hobby account. For a Hobby account or a refused billing read, the sync records no spend and the connection lists `billing:read` as missing, while deployments still sync.
-- Errors: `400` (bad query), `401`, `403`, `404`, `410`, `500`, `503`.
+- Errors: `400` (bad query), `401`, `403`, `404` ("the endpoint is not enabled for this team, or no billing costs exist for it in the requested range"), `410`, `429`, `500`, `503` (billing data temporarily unavailable, with `Retry-After`).
 
-Row fields (required unless noted). StackDash reads `BilledCost`, `BillingCurrency`, and `ChargeCategory`; the rest are listed for reference:
+Row fields (required unless noted). StackDash reads `BilledCost`, `BillingCurrency`, `ChargeCategory`, `ChargePeriodStart`, and `ChargePeriodEnd`; the rest are listed for reference:
 
 | Field | Type | Unit and meaning |
 |---|---|---|
@@ -117,8 +117,8 @@ Row fields (required unless noted). StackDash reads `BilledCost`, `BillingCurren
 | `BillingCurrency` | string | ISO 4217. The schema enum is `USD` only |
 | `PricingCurrency` | string | Enum `USD` |
 | `ChargeCategory` | string | `Usage`, `Purchase`, `Tax`, `Credit`, `Adjustment` |
-| `ChargePeriodStart` | string | Inclusive start of the charge period, ISO 8601 UTC |
-| `ChargePeriodEnd` | string | Exclusive end of the charge period, ISO 8601 UTC |
+| `ChargePeriodStart` | string | Inclusive start of the charge period, ISO 8601 UTC: midnight in America/Los_Angeles |
+| `ChargePeriodEnd` | string | Exclusive end of the charge period, ISO 8601 UTC: the next midnight in America/Los_Angeles |
 | `ConsumedQuantity` | number, nullable | Amount of the resource consumed |
 | `ConsumedUnit` | string, nullable | Unit of `ConsumedQuantity` (free text; not enumerated) |
 | `PricingQuantity` | number | Quantity priced |
@@ -134,12 +134,21 @@ Row fields (required unless noted). StackDash reads `BilledCost`, `BillingCurren
 Mapping to StackDash's money rules:
 
 - StackDash parses each `BilledCost`, whether a JSON number or a string, into a decimal (never a stored float), sums the month's rows exactly per `ChargeCategory`, and rounds each sum to integer cents once, half to even. `EffectiveCost` is not read.
-- It reports `vercel.spend.usage`, `vercel.spend.purchase`, and `vercel.spend.tax` (one per charge category) and `vercel.spend.total`, the net of every category including `Credit` and `Adjustment`. All four are verified spend in USD for the current UTC month to date.
+- It reports `vercel.spend.usage`, `vercel.spend.purchase`, and `vercel.spend.tax` (one per charge category) and `vercel.spend.total`, the net of every category including `Credit` and `Adjustment`. All four are verified spend in USD for the current month to date: the Vercel days that start in the current UTC month, up to today. A row whose charge period starts before 00:00 UTC on the month's first day is the previous month's last Vercel day, which runs into the 1st until 07:00 or 08:00 UTC; it is not counted in the month and is logged as `vercel.billing.rows_before_month_skipped`.
 - `Credit` and `Adjustment` rows can be negative [inference from FOCUS semantics, not stated by Vercel], so they count only toward the total. A negative usage, purchase, or tax sum fails the sync as an invalid response; a negative total is left out and logged as `vercel.billing.negative_total`.
 - Rows whose `BillingCurrency` is not `USD` are skipped, never summed as dollars, and counted in a `vercel.billing.non_usd_rows_skipped` log line.
-- StackDash does not break spend down by day, service, SKU, or project.
+- StackDash does not break spend down by service, SKU, or project.
 
-Freshness: not documented. Each sync re-reads the whole current UTC month up to the end of today, so late rows and corrections within the month are picked up. Today's day is partial, and a correction to a past month made after that month ends is not read.
+Past days on a team's first sync:
+
+- The first sync of a team also stores what each of the 62 days before today added to `vercel.spend.total`, so the dashboard compares this week and this month with the ones before on the day the team connects. This month's days come from the month's own request; the days before the month take one more request, from 00:00 UTC on the first day 62 days back to 00:00 UTC on the month's first day. Later syncs make the month request only.
+- A day is a Vercel day, midnight to midnight in Los Angeles, stored under its Los Angeles date. Los Angeles day D overlaps UTC day D for 16 or 17 of its hours, so a past day's amount is offset 7 or 8 hours from the UTC day the dashboard shows it on. Together with the month to date, every row is counted once: a past day is the Vercel day it covers, and the month to date counts only the Vercel days that start in the month.
+- Each day is the net of every category for that day, summed exactly and rounded once. A day with no rows is 0. Only the total gets past days: usage, purchase, and tax are its parts, which the dashboard never adds beside it.
+- A day is left out, logged, and the sync carries on when a row's charge period is not exactly one Los Angeles day (every day it touches, `vercel.billing.non_daily_rows`), when its usage, purchase, or tax sums below zero (`vercel.billing.negative_daily_category`), or when its net is below zero (`vercel.billing.negative_daily_total`). A day left out shows as no comparison for the windows that include it, never as a smaller amount.
+- When this month's net total is left out (credits exceed charges), the sync states no past day and makes no second request.
+- A `404` on the request for the days before the month is read as no costs in that range: every one of those days is 0. A `403` on it keeps the month and this month's days and leaves the earlier days out (`vercel.billing.backfill_refused`). Any other failure fails the sync, which is then retried with its past days.
+
+Freshness: not documented. Each sync re-reads the whole current month up to the end of today, so late rows and corrections within the month are picked up. Today's day is partial, and a correction to a past month made after that month ends is not read. Past days are read once, on the first sync: a correction Vercel makes later to a day before the first sync's month is not read, and the most recent of them can still be partial when read.
 
 ### 3. Contract commitments
 
@@ -211,10 +220,11 @@ The deployment ladder is the same on Railway, DigitalOcean, and GitLab. It count
 
 | Metric | Status | Notes |
 |---|---|---|
-| Month-to-date billed spend per charge category (`vercel.spend.usage`, `vercel.spend.purchase`, `vercel.spend.tax`) | Verified | Sum of provider-reported `BilledCost` rows, USD, current UTC month. Days in an open billing period can still change |
+| Month-to-date billed spend per charge category (`vercel.spend.usage`, `vercel.spend.purchase`, `vercel.spend.tax`) | Verified | Sum of provider-reported `BilledCost` rows, USD, the Vercel days that start in the current UTC month. Days in an open billing period can still change |
 | Month-to-date net billed spend (`vercel.spend.total`) | Verified | Every charge category, credits and adjustments included, computed by StackDash from provider values. Left out when negative |
+| Daily net billed spend for the 62 days before a team's first sync (`vercel.spend.total`, one per day) | Verified | Read once, on the first sync. Each is a Vercel day (midnight to midnight in Los Angeles), stored under its Los Angeles date, 7 or 8 hours from the UTC day |
 | Deployment outcomes (succeeded, failed) | Verified | From deployment states, by polling and webhooks |
-| Daily or per-SKU charges, `EffectiveCost`, usage quantities, spend per project | Unavailable | Vercel reports them; StackDash does not read them |
+| Daily charges after the first sync, per-SKU charges, `EffectiveCost`, usage quantities, spend per project | Unavailable | Vercel reports them; StackDash does not read them |
 | Projected month-end spend | Estimated (StackDash's own projection) | The dashboard projects month-to-date spend to the end of the UTC month (`periodEndOf` in `src/lib/dashboard/projection.ts`) and labels it Estimate by StackDash |
 | Build duration | Unavailable | StackDash does not read `buildingAt` |
 | Enterprise commitment allocation | Unavailable | StackDash does not call `GET /v1/billing/contract-commitments` |
@@ -233,12 +243,12 @@ From the Limits page (per minute unless noted; scope `user` means per Vercel use
 | `api-teams-get` | 600 | 60 s | user | `GET /v2/teams/{teamId}` |
 | `api-integrations-configuration-get` | 120 | 60 s | user | Reading one integration configuration |
 
-- No limit is listed for `GET /v1/billing/charges`. Assume one is enforced.
+- The billing charges reference says requests "are rate limited per team" and report the limit in `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`, without numbers. A `429` says to retry after `X-RateLimit-Reset`, which StackDash does not read, and a `503` (`billing_data_rate_limited` or `billing_data_unavailable`) carries `Retry-After`.
 - Limits are per endpoint: hitting one does not block others.
 - On a limit, the API returns `429` with `{ "error": { "code": "rate_limited", "message", "limit": { "remaining", "reset", "resetMs", "total" } } }`. `reset` is Unix seconds, `resetMs` Unix milliseconds. StackDash does not read this body: it retries the sync after the `Retry-After` header's delay when the response has one, otherwise after its own exponential backoff.
-- `X-RateLimit-*` response headers are documented only for the analytics API, not for the general REST API.
+- Outside billing charges, `X-RateLimit-*` response headers are documented only for the analytics API, not for the general REST API.
 
-StackDash syncs each connection hourly with at most 11 calls (up to 10 deployment pages and one billing read), far below these limits.
+StackDash syncs each connection hourly with at most 11 calls (up to 10 deployment pages and one billing read), far below these limits. A team's first sync makes one more billing read, for the days before the month.
 
 ## Plan restrictions
 
@@ -479,11 +489,13 @@ Could not be confirmed from documentation on 2026-10-31. Check each with a test 
 - Whether any endpoint can revoke an integration token. `DELETE /v3/user/tokens/{tokenId}` exists for user tokens; its use with integration tokens is not documented.
 - Whether installing with the `billing` scope on a Hobby account succeeds (with billing calls failing), or is blocked.
 - Whether `team_id` is always null for Hobby installs now that Vercel calls them "Hobby teams" in places.
-- Billing data freshness, and how long a past day can still change.
+- Billing data freshness, and how long a past day can still change, including the days before the month a team's first sync reads once.
+- That every charge period is exactly one Los Angeles day, as the reference says, and whether `from` and `to` select rows by `ChargePeriodStart` or by any overlap with the range. StackDash handles either: a row that starts before the month is left out of the month, and a row that is not one Los Angeles day leaves its days out.
+- Whether a `404` for a range before the month only ever means no costs in that range, once the month's own request has succeeded.
 - Decimal precision of `BilledCost` and `EffectiveCost` (sub-cent values or not), and whether they arrive as JSON numbers or strings in practice.
 - Exact key names inside `Tags` for the project id and name.
 - Whether `GET /v1/billing/contract-commitments` returns the $20 Pro commitment or an empty body for Pro.
-- Rate limits for `GET /v1/billing/charges`.
+- The numbers behind the per team rate limit on `GET /v1/billing/charges`.
 - Maximum `limit` for `GET /v7/deployments`, and that `pagination.next` is meant to be passed as `until`.
 - Whether the `deployment` Read scope, documented against `/v6/deployments`, also authorizes `/v7/deployments`.
 - Whether deployment listing is restricted to the projects selected at install, and whether billing charges are (presumed not).
@@ -509,7 +521,7 @@ All checked 2026-10-31.
 - [Permissions and Access](https://vercel.com/docs/integrations/install-an-integration/manage-integrations-reference): permission descriptions, disabled integrations. Checked 2026-10-31.
 - [Add a Connectable Account](https://vercel.com/docs/integrations/install-an-integration/add-a-connectable-account): install and uninstall steps. Checked 2026-10-31.
 - [Using the Integrations REST API](https://vercel.com/docs/integrations/create-integration/marketplace-api): installation deep links. Checked 2026-10-31.
-- [List FOCUS billing charges](https://vercel.com/docs/rest-api/billing/list-focus-billing-charges). Checked 2026-10-31.
+- [List FOCUS billing charges](https://vercel.com/docs/rest-api/billing/list-focus-billing-charges): charge periods of one Los Angeles day, `404` for a range with no costs, per team rate limits. Checked 2026-12-01 (page `last_updated` 2026-12-01).
 - [List FOCUS contract commitments](https://vercel.com/docs/rest-api/billing/list-focus-contract-commitments). Checked 2026-10-31.
 - [Changelog: Access billing usage and cost data via API (2026-02-19)](https://vercel.com/changelog/access-billing-usage-cost-data-api). Checked 2026-10-31.
 - [vercel usage CLI](https://vercel.com/docs/cli/usage): role restriction, units. Checked 2026-10-31.
@@ -529,4 +541,4 @@ All checked 2026-10-31.
 
 ## Go or no-go
 
-**Go.** StackDash connects through a Vercel Integration with three read-only scopes and a long-lived token with no refresh. It records finished deployments (succeeded and failed) from hourly polling and from webhooks, and month-to-date billed spend by charge category from the FOCUS billing charges. The limits a user can trip on: billing needs a Pro or Enterprise team and an installer with an Owner, Member, Developer, Security, Billing, or Enterprise Viewer role, so a Hobby account or a Viewer install gets deployments only; spend is USD only; the `deployment` read scope reaches build logs and files that StackDash never calls; and the installation is disabled if the installing developer leaves the team. Nothing has been checked against a live Vercel account (see [Unverified](#unverified)).
+**Go.** StackDash connects through a Vercel Integration with three read-only scopes and a long-lived token with no refresh. It records finished deployments (succeeded and failed) from hourly polling and from webhooks, and month-to-date billed spend by charge category from the FOCUS billing charges, plus the net spend of each of the 62 days before a team's first sync. The limits a user can trip on: billing needs a Pro or Enterprise team and an installer with an Owner, Member, Developer, Security, Billing, or Enterprise Viewer role, so a Hobby account or a Viewer install gets deployments only; spend is USD only; Vercel's days run midnight to midnight in Los Angeles, 7 or 8 hours from the UTC days the dashboard shows; the `deployment` read scope reaches build logs and files that StackDash never calls; and the installation is disabled if the installing developer leaves the team. Nothing has been checked against a live Vercel account (see [Unverified](#unverified)).
