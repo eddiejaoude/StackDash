@@ -29,6 +29,10 @@ export type WebhookEndpoint = Readonly<{
   workspaceId: string;
   connectionId: string;
   secret: Secret;
+  // The endpoint's connection is disconnected: the webhook route refuses every delivery to it like
+  // one to an unknown URL (#534), since disconnect keeps the endpoint while GitLab webhooks it
+  // could not delete are still recorded.
+  connectionRevoked: boolean;
 }>;
 
 export type WebhookSetupMode = Database["public"]["Enums"]["webhook_setup_mode"];
@@ -180,18 +184,19 @@ export async function replaceWebhookEndpointSecret({
 }
 
 /**
- * The endpoint a delivery was sent to, with its secret decrypted, or null when there is no such
- * endpoint (including an id that is not a uuid) or its secret cannot be read: the key is not
- * configured or the record fails authentication. Either way the delivery cannot be verified, so
- * the route refuses it like an unknown endpoint. Only the webhook route may call this, and never
- * log the result.
+ * The endpoint a delivery was sent to, with its secret decrypted and whether its connection is
+ * disconnected, read in one query; or null when there is no such endpoint (including an id that is
+ * not a uuid) or its secret cannot be read: the key is not configured or the record fails
+ * authentication. Either way the delivery cannot be verified, so the route refuses it like an
+ * unknown endpoint. Only the webhook route and the pass after a sync may call this, and never log
+ * the result.
  */
 export async function loadWebhookEndpoint(endpointId: string): Promise<WebhookEndpoint | null> {
   if (!EndpointIdSchema.safeParse(endpointId).success) return null;
 
   const { data, error } = await createAdminClient()
     .from("webhook_endpoints")
-    .select("id, workspace_id, connection_id, provider, key_id, iv, ciphertext, auth_tag")
+    .select("id, workspace_id, connection_id, provider, key_id, iv, ciphertext, auth_tag, connections!inner(status)")
     .eq("id", endpointId)
     .maybeSingle();
   if (error) throw failure("select", error);
@@ -218,6 +223,7 @@ export async function loadWebhookEndpoint(endpointId: string): Promise<WebhookEn
     workspaceId: data.workspace_id,
     connectionId: data.connection_id,
     secret: new Secret(parsed.data.secret),
+    connectionRevoked: data.connections.status === "revoked",
   };
 }
 
@@ -252,7 +258,11 @@ export async function getConnectionWebhook(workspaceId: string, connectionId: st
   };
 }
 
-/** How many endpoints the workspace holds, for the setup panel to say when it is at its limit. */
+/**
+ * How many endpoints the workspace holds, for the setup panel to say when it is at its limit. Like
+ * webhook_endpoints_enforce_limit, it counts an endpoint kept on a disconnected connection (#534):
+ * a reconnect makes it live again without the trigger seeing it.
+ */
 export async function countWorkspaceWebhookEndpoints(workspaceId: string): Promise<number> {
   const { count, error } = await createAdminClient()
     .from("webhook_endpoints")
@@ -332,14 +342,19 @@ export async function saveCreatedWebhookSource({
 }
 
 /**
- * Lists a source automatic setup could not give a webhook, so the panel shows it without one and
- * the next sync tries it again. Keeps a row that exists. False when the source is new and the
- * endpoint is at its limit.
+ * Lists the sources automatic setup could not give a webhook, or did not reach before its time ran
+ * out, so the panel shows them without one and the next sync tries them again. One statement for
+ * them all; keeps a row that exists. False when a source is new and the endpoint would pass its
+ * limit, which leaves every one of them unlisted.
  */
-export async function noteSourceWithoutWebhook({ endpointId, source }: Readonly<{ endpointId: string; source: WebhookSource }>): Promise<boolean> {
+export async function noteSourcesWithoutWebhook({
+  endpointId,
+  sources,
+}: Readonly<{ endpointId: string; sources: readonly WebhookSource[] }>): Promise<boolean> {
+  const rows = sources.map((source) => ({ endpoint_id: endpointId, source_id: source.id, source_name: source.name }));
   const { error } = await createAdminClient()
     .from("webhook_sources")
-    .upsert({ endpoint_id: endpointId, source_id: source.id, source_name: source.name }, { onConflict: "endpoint_id,source_id", ignoreDuplicates: true });
+    .upsert(rows, { onConflict: "endpoint_id,source_id", ignoreDuplicates: true });
   if (error?.code === PROGRAM_LIMIT_EXCEEDED) return false;
   if (error) throw new Error(`webhook_sources insert failed (code ${error.code}).`);
   return true;
@@ -368,10 +383,48 @@ export async function recordWebhookSource({
 /** A webhook StackDash created on a source, as disconnect deletes it. */
 export type SourceWebhook = Readonly<{ sourceId: string; name: string; providerWebhookId: string }>;
 
+/**
+ * Forgets the webhooks disconnect has deleted at the provider (#534), each matched on its source
+ * and its webhook id, so the endpoint's rows keep naming only those still there. One statement
+ * for them all.
+ */
+export async function forgetSourceWebhooks({ endpointId, hooks }: Readonly<{ endpointId: string; hooks: readonly SourceWebhook[] }>): Promise<void> {
+  if (hooks.length === 0) return;
+  const { error } = await createAdminClient()
+    .from("webhook_sources")
+    .delete()
+    .eq("endpoint_id", endpointId)
+    .in("source_id", hooks.map((hook) => hook.sourceId))
+    .in("provider_webhook_id", hooks.map((hook) => hook.providerWebhookId));
+  if (error) throw new Error(`webhook_sources delete failed (code ${error.code}).`);
+}
+
+/**
+ * The webhooks a disconnect returned to delete and that are still recorded (kept_on_disconnect,
+ * #534), by name: the pass after a sync deletes and replaces them, so a reconnect never trusts a
+ * row naming a webhook the user may have deleted by hand since.
+ */
+export async function listKeptSourceWebhooks(endpointId: string): Promise<SourceWebhook[]> {
+  const { data, error } = await createAdminClient()
+    .from("webhook_sources")
+    .select("source_id, source_name, provider_webhook_id")
+    .eq("endpoint_id", endpointId)
+    .eq("kept_on_disconnect", true)
+    .not("provider_webhook_id", "is", null)
+    .order("source_name", { ascending: true })
+    .order("source_id", { ascending: true })
+    .limit(WEBHOOK_SOURCES_PER_ENDPOINT);
+  if (error) throw new Error(`webhook_sources select failed (code ${error.code}).`);
+  return data.flatMap((row) =>
+    row.provider_webhook_id === null ? [] : [{ sourceId: row.source_id, name: row.source_name, providerWebhookId: row.provider_webhook_id }],
+  );
+}
+
 export type RemovedWebhookEndpoint = Readonly<{
   setupMode: WebhookSetupMode;
   providerWebhookId: string | null;
-  // The webhooks StackDash created per source, to delete at the provider.
+  // The webhooks StackDash created per source and has not deleted at the provider yet. Empty
+  // exactly when the endpoint was deleted.
   sourceWebhooks: readonly SourceWebhook[];
 }>;
 
@@ -385,9 +438,12 @@ const RemovedEndpointSchema = z
 
 /**
  * Deletes the connection's endpoint, so its URL answers like an unknown one and any delivery still
- * sent to it is dropped. Returns what was deleted, with the webhooks StackDash created on each
- * source, or null when there was none. One transaction (delete_webhook_endpoint): the sources go
- * with the endpoint by cascade only once their webhooks have been read, so a failure loses nothing.
+ * sent to it is dropped, unless one of its sources still holds a webhook StackDash created (#534):
+ * then the endpoint and its sources stay, those sources are marked kept_on_disconnect, so a
+ * disconnect cut off partway leaves rows naming every webhook still at the provider, and returns
+ * those webhooks to delete first. Returns the endpoint's setup, or null when there was none. One
+ * transaction (delete_webhook_endpoint), serialized with the recording of a new source webhook on
+ * the endpoint row.
  */
 export async function deleteWebhookEndpoint(workspaceId: string, connectionId: string): Promise<RemovedWebhookEndpoint | null> {
   const { data, error } = await createAdminClient().rpc("delete_webhook_endpoint", {
@@ -397,8 +453,8 @@ export async function deleteWebhookEndpoint(workspaceId: string, connectionId: s
   if (error) throw failure("delete", error);
   const parsed = RemovedEndpointSchema.safeParse(data);
   if (!parsed.success) {
-    // The endpoint is already deleted, so the webhook ids it returned exist only in `data` now. Log
-    // how many sources it named (never their values, which issues would echo) as a reference.
+    // The endpoint may be deleted already, so the webhook ids it returned may exist only in `data`
+    // now. Log how many sources it named (never their values, which issues would echo) as a reference.
     const sources = typeof data === "object" && data !== null && !Array.isArray(data) && Array.isArray(data.sources) ? data.sources.length : null;
     log.error("webhook_endpoint.delete_shape_unexpected", { workspaceId, connectionId, sources });
     throw new Error("delete_webhook_endpoint returned an unexpected shape.");

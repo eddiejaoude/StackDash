@@ -303,6 +303,10 @@ export function checkAdapterDeclaration(adapter: ProviderAdapter<string>): strin
     ] as const) {
       if (steps.length === 0 || steps.some(blank)) problems.push(`webhooks.registration.setup.${field} must list the steps, one non-empty step each`);
     }
+    // Shown above the sources a disconnect left webhooks in (#534), where no other steps apply.
+    if (automatic?.per === "source" && (automatic.removalSteps.length === 0 || automatic.removalSteps.some(blank))) {
+      problems.push("webhooks.registration.setup.automatic.removalSteps must list the steps, one non-empty step each");
+    }
     const extraScopes = new Set<string>();
     for (const permission of automatic?.extraPermissions ?? []) {
       const label = `automatic webhook setup permission ${permission.scope}`;

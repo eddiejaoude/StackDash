@@ -11,8 +11,10 @@ import type { Database } from "@/lib/supabase/database.types";
 import { fakeSupabase, type Row } from "@/lib/supabase/fake-postgrest";
 
 import {
+  forgetSourceWebhooks,
   getConnectionWebhook,
   insertWebhookEndpoint,
+  listKeptSourceWebhooks,
   listWebhookSources,
   loadWebhookEndpoint,
   markSourceWebhookCurrent,
@@ -75,6 +77,19 @@ function readFrom(rows: readonly Row[], deliveries: readonly Row[] = []) {
   return requests;
 }
 
+/**
+ * Serves loadWebhookEndpoint's read of `row`, with its connection's `status` embedded as PostgREST
+ * answers `connections!inner(status)`; the fake PostgREST does not embed.
+ */
+function readEndpoint(row: Row, status: "active" | "revoked") {
+  const { db } = fakeSupabase({}, {}, ({ table, filters }) =>
+    table === "webhook_endpoints" && filters.some(([column, filter]) => column === "id" && filter === `eq.${String(row.id)}`)
+      ? Response.json([{ ...row, connections: { status } }])
+      : undefined,
+  );
+  vi.mocked(createAdminClient).mockReturnValue(db);
+}
+
 const newEndpoint = (secret: string): NewWebhookEndpoint => ({
   id: ENDPOINT_ID,
   workspaceId: WORKSPACE_ID,
@@ -112,12 +127,25 @@ describe("insertWebhookEndpoint and loadWebhookEndpoint (#28)", () => {
     // Neither the secret nor its bytes (bytea travels as hex) are stored in the clear.
     expect(JSON.stringify(row)).not.toContain(secret);
     expect(JSON.stringify(row)).not.toContain(Buffer.from(secret).toString("hex"));
-    readFrom([row]);
+    readEndpoint(row, "active");
 
     const endpoint = await loadWebhookEndpoint(ENDPOINT_ID);
 
-    expect(endpoint).toEqual({ id: ENDPOINT_ID, provider: "fake", workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, secret: expect.any(Secret) });
+    expect(endpoint).toEqual({
+      id: ENDPOINT_ID,
+      provider: "fake",
+      workspaceId: WORKSPACE_ID,
+      connectionId: CONNECTION_ID,
+      secret: expect.any(Secret),
+      connectionRevoked: false,
+    });
     expect(endpoint?.secret.reveal()).toBe(secret);
+  });
+
+  it("says when the endpoint's connection is disconnected, so the route refuses its deliveries (#534)", async () => {
+    readEndpoint(await sealed("whsec-test"), "revoked");
+
+    expect((await loadWebhookEndpoint(ENDPOINT_ID))?.connectionRevoked).toBe(true);
   });
 
   it.each([
@@ -270,9 +298,61 @@ describe("webhook sources (#428)", () => {
     ]);
   });
 
+  it("forgets only the deleted webhooks of this endpoint, in one request (#534, boundary: same source on another endpoint)", async () => {
+    const OTHER_ENDPOINT = "28100000-0000-4000-8000-000000000009";
+    const { db, requests } = fakeSupabase({
+      webhook_sources: [
+        source("9", ENDPOINT_ID, "group1/api", "17", null),
+        source("10", ENDPOINT_ID, "group1/web", "21", null),
+        source("11", ENDPOINT_ID, "group1/docs", "22", null),
+        source("9", OTHER_ENDPOINT, "group1/api", "17", null),
+      ],
+    });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+
+    await forgetSourceWebhooks({
+      endpointId: ENDPOINT_ID,
+      hooks: [
+        { sourceId: "9", name: "group1/api", providerWebhookId: "17" },
+        { sourceId: "10", name: "group1/web", providerWebhookId: "21" },
+      ],
+    });
+
+    // The fake answers a delete with the rows it matches: 9 and 10 of this endpoint, not 11 still
+    // holding its webhook, nor 9 of the other endpoint.
+    expect(requests.map((request) => [request.table, request.returned])).toEqual([["webhook_sources", 2]]);
+  });
+
+  it("sends nothing when a batch deleted no webhook (boundary: empty)", async () => {
+    const { db, requests } = fakeSupabase({ webhook_sources: [] });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+    await forgetSourceWebhooks({ endpointId: ENDPOINT_ID, hooks: [] });
+    expect(requests).toEqual([]);
+  });
+
   it("lists none for an endpoint without sources (boundary: empty)", async () => {
     const { db } = fakeSupabase({ webhook_sources: [] });
     vi.mocked(createAdminClient).mockReturnValue(db);
     expect(await listWebhookSources(ENDPOINT_ID)).toEqual([]);
+  });
+
+  it("lists only the webhooks a disconnect kept on this endpoint, by name, for the after-sync pass to replace (#534)", async () => {
+    const kept = (row: Row): Row => ({ ...row, kept_on_disconnect: true });
+    const { db } = fakeSupabase({
+      webhook_sources: [
+        kept(source("10", ENDPOINT_ID, "group1/web", "21", null)),
+        kept(source("9", ENDPOINT_ID, "group1/api", "17", null)),
+        { ...source("11", ENDPOINT_ID, "group1/docs", "22", null), kept_on_disconnect: false },
+        // Marked, but known only from its deliveries: no webhook of StackDash's to delete.
+        kept(source("12", ENDPOINT_ID, "group1/site", null, null)),
+        kept(source("9", "28100000-0000-4000-8000-000000000009", "group1/api", "17", null)),
+      ],
+    });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+
+    expect(await listKeptSourceWebhooks(ENDPOINT_ID)).toEqual([
+      { sourceId: "9", name: "group1/api", providerWebhookId: "17" },
+      { sourceId: "10", name: "group1/web", providerWebhookId: "21" },
+    ]);
   });
 });

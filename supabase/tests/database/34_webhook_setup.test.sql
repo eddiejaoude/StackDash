@@ -1,14 +1,15 @@
 -- Webhook setup (#426): a workspace holds at most 5 webhook endpoints, enforced by
 -- webhook_endpoints_enforce_limit, while re-sealing an endpoint the workspace already has and other
--- workspaces are unaffected; an automatic endpoint names the provider's webhook and a manual one
--- does not; only a manual endpoint can wait for the provider's secret; new columns default so code
--- written before them keeps working; the last delivery is read through its own index.
+-- workspaces are unaffected, and an endpoint kept on a revoked connection still takes a place
+-- (#534); an automatic endpoint names the provider's webhook and a manual one does not; only a
+-- manual endpoint can wait for the provider's secret; new columns default so code written before
+-- them keeps working; the last delivery is read through its own index.
 -- Rows are seeded as postgres (the migration owner, which bypasses RLS).
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(14);
+select plan(15);
 
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
@@ -69,6 +70,16 @@ select lives_ok(
   $$ delete from public.webhook_endpoints where connection_id = 'c3400003-0000-4000-8000-000000000005';
      select pg_temp.add_endpoint('c3400003-0000-4000-8000-000000000006') $$,
   'deleting an endpoint frees its place'
+);
+-- A disconnect that left GitLab webhooks keeps connection 2's endpoint on a revoked connection. It
+-- still counts: a reconnect makes it live again without touching the endpoint row, so the trigger
+-- would not see the workspace go past five then.
+update public.connections set status = 'revoked' where id = 'c3400003-0000-4000-8000-000000000002';
+select throws_ok(
+  $$ select pg_temp.add_endpoint('c3400003-0000-4000-8000-000000000007') $$,
+  '54000',
+  null,
+  'an endpoint kept on a disconnected connection still takes a place (boundary: one over, one of the five revoked)'
 );
 
 select is(

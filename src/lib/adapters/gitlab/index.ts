@@ -848,6 +848,11 @@ export const webhookRemovalSteps = [
   "In GitLab, open each project you added it to, then Settings, then Webhooks, and choose Delete next to the StackDash webhook.",
 ] as const;
 
+/** Deleting the project webhooks StackDash added that a disconnect could not delete, listed below them (#534). */
+export const webhookLeftRemovalSteps = [
+  "In GitLab, open each project listed below, then Settings, then Webhooks, and choose Delete next to the StackDash webhook.",
+] as const;
+
 /** A GitLab id taken from our own stored values, checked before it goes into a URL path. */
 function numericId(value: string, what: string): string {
   if (!/^\d+$/.test(value)) throw new TypeError(`GitLab ${what} must be a numeric id`);
@@ -1080,6 +1085,7 @@ const webhooks: WebhookDescriptor = {
         listSources: listWebhookSources,
         create: createProjectWebhook,
         remove: removeProjectWebhook,
+        removalSteps: webhookLeftRemovalSteps,
         update: updateProjectWebhook,
       },
     },

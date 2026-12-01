@@ -52,13 +52,41 @@ export function pollingCopy(provider: string): string {
   return `Until a webhook is set up, StackDash checks ${provider} for changes on a schedule.`;
 }
 
+/**
+ * Why setup is not offered at the limit. A disconnected connection whose disconnect left webhooks
+ * keeps its endpoint, which counts (webhook_endpoints_enforce_limit, #534), so the copy says where
+ * the place went.
+ */
 export function endpointLimitCopy(provider: string): string {
-  return `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have. To set one up here, first disconnect a connection whose webhook you no longer need. ${pollingCopy(provider)}`;
+  return `This workspace already has ${WEBHOOK_ENDPOINTS_PER_WORKSPACE} webhooks, the most one workspace can have. To set one up here, first disconnect a connection whose webhook you no longer need. A disconnected connection that still lists webhooks left in its provider is one of the ${WEBHOOK_ENDPOINTS_PER_WORKSPACE}, and deleting that connection frees its place. ${pollingCopy(provider)}`;
 }
 
 /** Write access left from an automatic setup that did not finish, and how to give it up. */
 export function leftoverWriteAccessCopy(provider: string): string {
   return `StackDash still holds write access from automatic setup, but no webhook uses it. Reconnect ${provider} to return to read-only access.`;
+}
+
+/** The heading of a disconnected connection's list of the webhooks its disconnect could not delete (#534). */
+export function webhooksLeftHeading(provider: string): string {
+  return `Webhooks left in ${provider}`;
+}
+
+/**
+ * The disconnect message's pointer to that list: a count, since the list can name up to 100
+ * sources, which is too long for a status message a screen reader reads out at once.
+ */
+export function webhooksLeftMessage(provider: string, count: number, noun: Readonly<{ one: string; many: string }>): string {
+  const where = count === 1 ? `1 ${noun.one}` : `${count} ${noun.many}`;
+  return `They are still in ${where}, listed on this page under "${webhooksLeftHeading(provider)}" with the steps to delete them.`;
+}
+
+/**
+ * What the list says above its sources: why they are there, what their deliveries do, and how to
+ * remove them. `removalSteps` are the per-source setup's own (PerSourceWebhookSetup), which point at
+ * the sources listed below rather than at ones the user added a webhook to.
+ */
+export function webhooksLeftCopy(provider: string, removalSteps: readonly string[]): string {
+  return `StackDash could not delete these webhooks before it disconnected, so they are still in ${provider}. StackDash refuses everything they send. ${removalSteps.join(" ")} If you reconnect ${provider} instead, the first sync deletes them and adds new ones.`;
 }
 
 /** How to move from automatic setup to setup by hand, shown on every automatic webhook. */
@@ -72,7 +100,7 @@ export function switchToManualCopy(provider: string, setup: ConnectionWebhookSet
 }
 
 /** The source nouns when automatic setup adds one webhook per source (#428), or null. */
-function perSourceNoun(setup: ConnectionWebhookSetup | null): Readonly<{ one: string; many: string }> | null {
+export function perSourceNoun(setup: ConnectionWebhookSetup | null): Readonly<{ one: string; many: string }> | null {
   return setup?.automatic?.per === "source" ? (setup.sourceNoun ?? null) : null;
 }
 

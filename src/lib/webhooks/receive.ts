@@ -161,7 +161,10 @@ async function resolveSecrets(
   }
   if (endpointId === null) return { ok: false, response: notFound() };
   const endpoint = await deps.loadWebhookEndpoint(endpointId);
-  if (endpoint === null || endpoint.provider !== provider) return { ok: false, response: notFound() };
+  // A disconnected connection's endpoint (kept while GitLab webhooks a disconnect could not delete
+  // are recorded, #534) answers like an unknown one, before the rate limit or any write: the user
+  // revoked StackDash, so nothing it sends is stored, and the provider stops sending after failures.
+  if (endpoint === null || endpoint.provider !== provider || endpoint.connectionRevoked) return { ok: false, response: notFound() };
   return { ok: true, secrets: [{ secret: endpoint.secret, testModeOnly: false }], endpoint };
 }
 
