@@ -396,7 +396,8 @@ function dailyTotals(days: BillingDays, fromDate: string, toDate: string, base: 
 
 /**
  * The days before the month, read on an account's first sync only: `[backfillFrom, monthStart)`.
- * Null when Vercel refuses it, which leaves those days out and keeps the month that was read.
+ * Null when Vercel refuses it or answers with something a retry cannot change, which leaves those
+ * days out and keeps the month that was read.
  */
 async function readEarlierCharges(
   scope: VercelScope,
@@ -413,6 +414,18 @@ async function readEarlierCharges(
     if (error instanceof InvalidResponseError && error.status === 404) return [];
     if (error instanceof PermissionMissingError) {
       ctx.logger.warn("vercel.billing.backfill_refused", { status: error.status });
+      return null;
+    }
+    // A retry can clear a rate limit, an outage, or a timeout, and a revoked token fails every
+    // request: those fail the first sync, so it is retried with its backfill. Any other invalid
+    // response (a 400 or 410, a row the schema rejects) would fail every retry, and with it the
+    // deployments and the month.
+    if (error instanceof InvalidResponseError) {
+      ctx.logger.error("vercel.billing.backfill_invalid_response", {
+        status: error.status,
+        from: from.toISOString(),
+        to: to.toISOString(),
+      });
       return null;
     }
     throw error;
