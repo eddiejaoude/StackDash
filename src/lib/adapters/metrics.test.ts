@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { backfillFrom } from "./backfill";
 import { validateAdapterMetrics, type AdapterMetric } from "./metrics";
 
 const retrievedAt = new Date("2026-10-31T12:00:00Z");
@@ -127,5 +128,153 @@ describe("validateAdapterMetrics", () => {
 
   it("accepts an empty batch", () => {
     expect(validateAdapterMetrics("resend", [])).toEqual({ ok: true, items: [] });
+  });
+});
+
+describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
+  // Read on 2026-10-31, so past days may be stated from 2026-08-30 to 2026-10-30.
+  const backfill = { backfillFrom: backfillFrom(retrievedAt) };
+  const day = (date: string) => new Date(`${date}T00:00:00.000Z`);
+  const dayOf = (date: string, days = 1) => ({ type: "period", start: day(date), end: new Date(day(date).getTime() + days * 86_400_000) }) as const;
+
+  // The live month to date spend, and what it gained on 2026-10-30.
+  const dailyAmount: AdapterMetric = { ...verifiedSpend, forDate: "2026-10-30", timeframe: dayOf("2026-10-30"), amountMinor: 70 };
+  const provenance = { source: "provider_api" } as const;
+  // PostHog's daily signups for 2026-10-29, stated as the live reading of 2026-10-30 would have been.
+  const finishedDay: AdapterMetric = {
+    kind: "usage",
+    metricKey: "resend.signups.daily",
+    label: "Signups",
+    value: 4,
+    unit: "signups",
+    timeframe: dayOf("2026-10-29"),
+    externalAccountId: "team_1",
+    retrievedAt,
+    provenance,
+    forDate: "2026-10-30",
+  };
+  // A star count read at an instant, live today and on 2026-10-30.
+  const liveStars: AdapterMetric = {
+    kind: "usage",
+    metricKey: "resend.stars.count",
+    label: "Stars",
+    value: 12,
+    unit: "stars",
+    timeframe: { type: "point", at: retrievedAt },
+    externalAccountId: "team_1",
+    retrievedAt,
+    provenance,
+  };
+  const pastStars: AdapterMetric = { ...liveStars, value: 10, forDate: "2026-10-30", timeframe: { type: "point", at: new Date("2026-10-30T12:00:00Z") } };
+
+  it.each([
+    { name: "a daily amount beside its live month to date reading", metrics: [verifiedSpend, dailyAmount] },
+    { name: "a finished day with no live reading", metrics: [finishedDay] },
+    { name: "a point beside its live reading", metrics: [liveStars, pastStars] },
+    {
+      name: "the first day the backfill reaches (boundary: backfillFrom)",
+      metrics: [verifiedSpend, { ...dailyAmount, forDate: "2026-08-30", timeframe: dayOf("2026-08-30") }],
+    },
+    {
+      name: "a point at the first instant of its day (boundary)",
+      metrics: [liveStars, { ...pastStars, timeframe: { type: "point", at: day("2026-10-30") } }],
+    },
+  ])("accepts $name", ({ metrics }) => {
+    expect(validateAdapterMetrics("resend", metrics, backfill)).toEqual({ ok: true, items: metrics });
+  });
+
+  it.each([
+    {
+      name: "a past day when backfillFrom is unset (not the account's first sync)",
+      metrics: [verifiedSpend, dailyAmount],
+      options: {},
+      path: "forDate",
+      message: "a past day is stated only on an account's first sync",
+    },
+    {
+      name: "a day before backfillFrom (boundary: 63 days back)",
+      metrics: [verifiedSpend, { ...dailyAmount, forDate: "2026-08-29", timeframe: dayOf("2026-08-29") }],
+      options: backfill,
+      path: "forDate",
+      message: "must fall from 2026-08-30 to the UTC day before retrievedAt",
+    },
+    {
+      name: "the day it was read (boundary: not a past day)",
+      metrics: [verifiedSpend, { ...dailyAmount, forDate: "2026-10-31", timeframe: dayOf("2026-10-31") }],
+      options: backfill,
+      path: "forDate",
+      message: "must fall from 2026-08-30 to the UTC day before retrievedAt",
+    },
+    {
+      name: "a timeframe of two days, which is none of the three shapes",
+      metrics: [verifiedSpend, { ...dailyAmount, timeframe: dayOf("2026-10-29", 2) }],
+      options: backfill,
+      path: "timeframe",
+      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+    },
+    {
+      name: "a point on the next day (boundary: 00:00 after forDate)",
+      metrics: [liveStars, { ...pastStars, timeframe: { type: "point", at: day("2026-10-31") } }],
+      options: backfill,
+      path: "timeframe",
+      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+    },
+    {
+      name: "a daily amount with no live reading in the batch",
+      metrics: [dailyAmount],
+      options: backfill,
+      path: "metricKey",
+      message: "has no live reading of the same kind and currency or unit in this batch",
+    },
+    {
+      name: "a daily amount whose live reading is in another currency",
+      metrics: [{ ...verifiedSpend, currency: "EUR" }, dailyAmount],
+      options: backfill,
+      path: "metricKey",
+      message: "has no live reading of the same kind and currency or unit in this batch",
+    },
+    {
+      name: "a point whose live reading is another kind",
+      metrics: [{ ...liveStars, kind: "remaining_allowance" }, pastStars],
+      options: backfill,
+      path: "metricKey",
+      message: "has no live reading of the same kind and currency or unit in this batch",
+    },
+    {
+      name: "a daily amount whose live running total starts mid-month",
+      metrics: [{ ...verifiedSpend, timeframe: { type: "period", start: day("2026-10-15"), end: day("2026-11-15") } }, dailyAmount],
+      options: backfill,
+      path: "timeframe",
+      message: "a daily amount's live running total must start on the first day of a UTC month",
+    },
+    {
+      name: "a past day that sets resetsAt",
+      metrics: [verifiedSpend, { ...dailyAmount, resetsAt: october.end }],
+      options: backfill,
+      path: "resetsAt",
+      message: "a past day never sets resetsAt",
+    },
+    {
+      name: "a past included allowance",
+      metrics: [{ ...liveStars, kind: "included_allowance" }, { ...pastStars, kind: "included_allowance" }],
+      options: backfill,
+      path: "kind",
+      message: "an allowance is never stated for a past day",
+    },
+    {
+      name: "a past remaining allowance",
+      metrics: [{ ...liveStars, kind: "remaining_allowance" }, { ...pastStars, kind: "remaining_allowance" }],
+      options: backfill,
+      path: "kind",
+      message: "an allowance is never stated for a past day",
+    },
+  ])("rejects the whole batch for $name", ({ metrics, options, path, message }) => {
+    const result = validateAdapterMetrics("resend", metrics, options);
+    expect(result).toEqual({ ok: false, issues: expect.arrayContaining([{ index: metrics.length - 1, path, message }]) });
+  });
+
+  it("rejects a forDate that is not a calendar date", () => {
+    const result = validateAdapterMetrics("resend", [verifiedSpend, { ...dailyAmount, forDate: "2026-10-30T00:00:00Z" }], backfill);
+    expect(result).toEqual({ ok: false, issues: [expect.objectContaining({ index: 1, path: "forDate" })] });
   });
 });

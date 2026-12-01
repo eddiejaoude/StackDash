@@ -443,6 +443,10 @@ export type SyncInput = Readonly<{
   externalAccountId: string;
   // Opaque value from the previous sync's result. Absent on the first sync.
   cursor?: string;
+  // Set only on the account's first sync: the first UTC date (`YYYY-MM-DD`) the adapter may
+  // state a past day for (`AdapterMetric.forDate`), 62 days back (src/lib/adapters/backfill.ts).
+  // Optional to use: an adapter that cannot read past days ignores it.
+  backfillFrom?: string;
 }>;
 
 export type SyncResult = {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Achievement, AchievementRule } from "./achievements";
+import { backfillFrom } from "./backfill";
 import { PermissionMissingError } from "./errors";
 import { eventTypes, exampleAdapter, metricKeys } from "./example";
 import { fakeAdapter } from "./fake";
@@ -778,5 +779,69 @@ describe("createAdapterHarness and checkTraffic", () => {
       "log 5 (example.error) contains a secret",
       "log 6 (example.cause) contains a secret",
     ]);
+  });
+});
+
+describe("checkSyncResult: past days on the first sync (#706)", () => {
+  // NOW is 2026-11-16, so a first sync may state 2026-09-15 to 2026-11-15.
+  const backfill = { backfillFrom: backfillFrom(NOW) };
+  const dayOf = (date: string) =>
+    ({ type: "period", start: new Date(`${date}T00:00:00.000Z`), end: new Date(Date.parse(`${date}T00:00:00.000Z`) + 86_400_000) }) as const;
+  const monthToDate: AdapterMetric = {
+    kind: "verified_spend",
+    metricKey: metricKeys.spendMonthToDate,
+    label: "Spend this month",
+    amountMinor: 4_500,
+    currency: "USD",
+    timeframe: { type: "period", start: new Date("2026-11-01T00:00:00.000Z"), end: NOW },
+    externalAccountId: ACCOUNT,
+    retrievedAt: NOW,
+    provenance: { source: "provider_api" },
+  };
+  const pastDay: AdapterMetric = { ...monthToDate, amountMinor: 300, forDate: "2026-11-15", timeframe: dayOf("2026-11-15") };
+
+  it("passes a first sync's daily amount beside its live running total", () => {
+    expect(checkSyncResult(exampleAdapter, ACCOUNT, { metrics: [monthToDate, pastDay], events: [] }, backfill)).toEqual([]);
+  });
+
+  it.each<[string, AdapterMetric[], { backfillFrom?: string }, string]>([
+    ["a past day on a later sync, with no backfillFrom", [monthToDate, pastDay], {}, "metrics[1].forDate: a past day is stated only on an account's first sync"],
+    [
+      "a day before backfillFrom (boundary)",
+      [monthToDate, { ...pastDay, forDate: "2026-09-14", timeframe: dayOf("2026-09-14") }],
+      backfill,
+      "metrics[1].forDate: must fall from 2026-09-15 to the UTC day before retrievedAt",
+    ],
+    [
+      "the day it was read (boundary)",
+      [monthToDate, { ...pastDay, forDate: "2026-11-16", timeframe: dayOf("2026-11-16") }],
+      backfill,
+      "metrics[1].forDate: must fall from 2026-09-15 to the UTC day before retrievedAt",
+    ],
+    [
+      "none of the three shapes",
+      [monthToDate, { ...pastDay, timeframe: { type: "period", start: new Date("2026-11-14T00:00:00.000Z"), end: NOW } }],
+      backfill,
+      "metrics[1].timeframe: a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+    ],
+    ["no live reading", [pastDay], backfill, "metrics[0].metricKey: has no live reading of the same kind and currency or unit in this batch"],
+    [
+      "a live running total that starts mid-month",
+      [{ ...monthToDate, timeframe: { type: "period", start: new Date("2026-11-02T00:00:00.000Z"), end: NOW } }, pastDay],
+      backfill,
+      "metrics[1].timeframe: a daily amount's live running total must start on the first day of a UTC month",
+    ],
+    ["a reset time", [monthToDate, { ...pastDay, resetsAt: NOW }], backfill, "metrics[1].resetsAt: a past day never sets resetsAt"],
+    [
+      "an allowance",
+      [
+        { ...usage, kind: "included_allowance", metricKey: metricKeys.requestsIncluded },
+        { ...usage, kind: "included_allowance", metricKey: metricKeys.requestsIncluded, forDate: "2026-11-15", timeframe: { type: "point", at: new Date("2026-11-15T12:00:00.000Z") } },
+      ],
+      backfill,
+      "metrics[1].kind: an allowance is never stated for a past day",
+    ],
+  ])("reports %s", (_case, metrics, options, problem) => {
+    expect(checkSyncResult(exampleAdapter, ACCOUNT, { metrics, events: [] }, options)).toContain(problem);
   });
 });
