@@ -65,6 +65,7 @@ export function simulatedConnectionSetup(
       listSources: async ({ credential, externalAccountIds }) => [...(sources?.(credential, externalAccountIds) ?? [])],
       create: async () => ({ webhookId: newWebhookId() }),
       remove: removeNothing,
+      removalSteps: live.automatic.removalSteps,
     },
   };
 }

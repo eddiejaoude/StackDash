@@ -59,6 +59,7 @@ function perProjectSetup(): ConnectionWebhookSetup {
       listSources: () => Promise.resolve([]),
       create: () => Promise.resolve({ webhookId: "hook_1" }),
       remove,
+      removalSteps: ["Open each project listed below and delete the StackDash webhook."],
     },
   };
 }

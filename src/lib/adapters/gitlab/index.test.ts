@@ -158,8 +158,12 @@ describe("gitlabAdapter declaration", () => {
     expect(setup.automatic?.per).toBe("source");
     expect(setup.automatic?.extraPermissions.map((permission) => [permission.scope, permission.access])).toEqual([["api", "full"]]);
     expect(gitlabAdapter.webhooks?.subscriptions).toEqual(["Pipeline Hook", "Deployment Hook", "Release Hook", "Merge Request Hook"]);
+    // The webhooks a disconnect left are StackDash's, in the projects the page lists below the steps.
+    const leftSteps = setup.automatic?.per === "source" ? setup.automatic.removalSteps : [];
+    expect(leftSteps.join(" ")).toMatch(/each project listed below/);
+    expect(leftSteps.join(" ")).not.toMatch(/you added/);
     // Plain words for the panel: no dashes.
-    expect([...setup.manualSteps, ...setup.removalSteps].join(" ")).not.toMatch(/[\u2013\u2014]/);
+    expect([...setup.manualSteps, ...setup.removalSteps, ...leftSteps].join(" ")).not.toMatch(/[\u2013\u2014]/);
   });
 });
 

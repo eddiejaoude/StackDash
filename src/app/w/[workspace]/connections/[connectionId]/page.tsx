@@ -99,6 +99,7 @@ async function ConnectionContent({
   // it only to record webhooks per source it could not delete (#534), which are listed instead.
   const webhookSetup = adapter === undefined || revoked ? null : connectionWebhookSetup(adapter);
   const leftSetup = adapter === undefined || !revoked ? null : connectionWebhookSetup(adapter);
+  const leftAutomatic = leftSetup?.automatic?.per === "source" ? leftSetup.automatic : null;
   const leftNoun = perSourceNoun(leftSetup);
   const [accounts, projects, webhook, endpointCount, origin, leftEndpoint] = await Promise.all([
     listExternalAccounts(workspace.id, connection.id),
@@ -289,13 +290,13 @@ async function ConnectionContent({
         </dl>
       </section>
 
-      {leftSetup === null || leftNoun === null || leftSources.length === 0 ? null : (
+      {leftAutomatic === null || leftNoun === null || leftSources.length === 0 ? null : (
         <section aria-labelledby="webhooks-left-title" className="mt-6 rounded-xl border border-warning/50 bg-panel">
           <h2 id="webhooks-left-title" className="border-b border-line px-6 py-4 text-sm font-semibold text-warning">
             {webhooksLeftHeading(providerName)}
           </h2>
           <div className="px-6 py-4 text-sm">
-            <p className="leading-6">{webhooksLeftCopy(providerName, leftSetup.removalSteps)}</p>
+            <p className="leading-6">{webhooksLeftCopy(providerName, leftAutomatic.removalSteps)}</p>
             <WebhookSourceList
               sources={{
                 ...sourceListCopy(providerName, leftNoun, "automatic"),

@@ -80,7 +80,11 @@ export function webhooksLeftMessage(provider: string, count: number, noun: Reado
   return `They are still in ${where}, listed on this page under "${webhooksLeftHeading(provider)}" with the steps to delete them.`;
 }
 
-/** What the list says above its sources: why they are there, what their deliveries do, and how to remove them. */
+/**
+ * What the list says above its sources: why they are there, what their deliveries do, and how to
+ * remove them. `removalSteps` are the per-source setup's own (PerSourceWebhookSetup), which point at
+ * the sources listed below rather than at ones the user added a webhook to.
+ */
 export function webhooksLeftCopy(provider: string, removalSteps: readonly string[]): string {
   return `StackDash could not delete these webhooks before it disconnected, so they are still in ${provider}. StackDash refuses everything they send. ${removalSteps.join(" ")} If you reconnect ${provider} instead, the first sync deletes them and adds new ones.`;
 }

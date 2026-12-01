@@ -97,6 +97,30 @@ function withConnectionSetup(
   };
 }
 
+/** The example adapter with one webhook per source (#428), as GitLab declares it. */
+function withPerSourceSetup(
+  change: Readonly<{ sourceNoun?: Readonly<{ one: string; many: string }>; leftRemovalSteps?: readonly string[] }> = {},
+): Partial<ProviderAdapter<string>> {
+  const base = withConnectionSetup();
+  const registration = base.webhooks?.registration;
+  if (registration?.kind !== "connection") throw new Error("expected a per-connection webhook");
+  const setup: ConnectionWebhookSetup = {
+    secretSource: "stackdash",
+    manualSteps: registration.setup.manualSteps,
+    removalSteps: registration.setup.removalSteps,
+    ...(change.sourceNoun === undefined ? {} : { sourceNoun: change.sourceNoun }),
+    automatic: {
+      per: "source",
+      extraPermissions: [writeHooks],
+      listSources: () => Promise.resolve([]),
+      create: () => Promise.resolve({ webhookId: "hook_1" }),
+      remove: () => Promise.resolve(),
+      removalSteps: change.leftRemovalSteps ?? ["Open each project listed below and delete the StackDash webhook."],
+    },
+  };
+  return { ...base, webhooks: webhooksWith({ registration: { kind: "connection", setup } }) };
+}
+
 describe("checkAdapterDeclaration", () => {
   // The live adapters whatever the developer's shell exports: with simulation on, `getAdapter`
   // hands out the simulated twins, which are checked on their own below.
@@ -335,25 +359,13 @@ describe("checkAdapterDeclaration", () => {
       ],
       [
         "a per-source automatic setup with no noun for its sources",
-        (() => {
-          const base = withConnectionSetup();
-          const registration = base.webhooks?.registration;
-          if (registration?.kind !== "connection") throw new Error("expected a per-connection webhook");
-          const setup: ConnectionWebhookSetup = {
-            secretSource: "stackdash",
-            manualSteps: registration.setup.manualSteps,
-            removalSteps: registration.setup.removalSteps,
-            automatic: {
-              per: "source",
-              extraPermissions: [writeHooks],
-              listSources: () => Promise.resolve([]),
-              create: () => Promise.resolve({ webhookId: "hook_1" }),
-              remove: () => Promise.resolve(),
-            },
-          };
-          return { ...base, webhooks: webhooksWith({ registration: { kind: "connection", setup } }) };
-        })(),
+        withPerSourceSetup(),
         "webhooks.registration.setup.sourceNoun must name the sources of a per-source automatic setup",
+      ],
+      [
+        "a per-source automatic setup with a blank step for the webhooks a disconnect leaves",
+        withPerSourceSetup({ sourceNoun: { one: "project", many: "projects" }, leftRemovalSteps: [" "] }),
+        "webhooks.registration.setup.automatic.removalSteps must list the steps, one non-empty step each",
       ],
     ])("reports %s (boundary)", (_case, change, problem) => {
       expect(checkAdapterDeclaration(adapterWith(change))).toContain(problem);

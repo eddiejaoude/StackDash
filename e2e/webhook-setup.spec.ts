@@ -465,7 +465,7 @@ ownerTest.describe("webhook setup panel", () => {
     const left = page.getByRole("region", { name: "Webhooks left in GitLab" });
     await expect(
       left.getByText(
-        "StackDash could not delete these webhooks before it disconnected, so they are still in GitLab. StackDash refuses everything they send. In GitLab, open each project",
+        "StackDash could not delete these webhooks before it disconnected, so they are still in GitLab. StackDash refuses everything they send. In GitLab, open each project listed below, then Settings, then Webhooks, and choose Delete next to the StackDash webhook.",
         { exact: false },
       ),
     ).toBeVisible();

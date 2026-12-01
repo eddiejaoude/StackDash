@@ -224,6 +224,10 @@ export type PerSourceWebhookSetup = Readonly<{
     ctx: OAuthContext,
   ): Promise<Readonly<{ webhookId: string }>>;
   remove(input: RemoveWebhookInput & Readonly<{ sourceId: string }>, ctx: OAuthContext): Promise<void>;
+  // Deleting by hand the webhooks `create` added that a disconnect could not delete (#534), one
+  // plain-language step each, in order. The disconnected connection's page shows them above the list
+  // of those sources, so they refer to "each <source> listed below", never to a webhook the user added.
+  removalSteps: readonly string[];
   // Optional (#617). Brings a webhook an older build created up to what `create` makes now (GitLab:
   // a signing token in place of the secret token). Called after a sync for each webhook the
   // database marks outdated (`webhook_sources.provider_webhook_outdated`), with the secret and the
