@@ -1,0 +1,179 @@
+-- Sample data built by a queued job (#676): sample_data_requests is service only;
+-- enqueue_sample_data_build queues one build per workspace while one is open, with its request,
+-- and again once the last one finished; claim_sync_jobs holds a workspace's other jobs while its
+-- build is open and lets them go once it is not; a build always names its workspace; only the
+-- service role reaches the function. Rows are seeded as postgres (the migration owner, which
+-- bypasses RLS). claim_sync_jobs claims due jobs across the database, so every check filters to
+-- these ids, and the rollback returns anything else it claimed.
+begin;
+
+create extension if not exists pgtap with schema extensions;
+
+select plan(17);
+
+insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
+values
+  ('c4500001-0000-4000-8000-000000000001', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+   'sample-data-owner@example.com', '{"user_name": "sample-data-owner"}', '{"provider": "github", "providers": ["github"]}', now(), now());
+
+-- W gets sample data; V is another workspace whose jobs are never held by W's build.
+insert into public.workspaces (id, name, created_by)
+values
+  ('c4500002-0000-4000-8000-000000000001', 'Sample data W', 'c4500001-0000-4000-8000-000000000001'),
+  ('c4500002-0000-4000-8000-000000000002', 'Sample data V', 'c4500001-0000-4000-8000-000000000001');
+
+insert into public.workspace_members (workspace_id, user_id, role)
+values
+  ('c4500002-0000-4000-8000-000000000001', 'c4500001-0000-4000-8000-000000000001', 'owner'),
+  ('c4500002-0000-4000-8000-000000000002', 'c4500001-0000-4000-8000-000000000001', 'owner');
+
+insert into public.connections (id, workspace_id, provider, status, display_name, poll_interval_seconds)
+values
+  ('c4500003-0000-4000-8000-000000000001', 'c4500002-0000-4000-8000-000000000001', 'vercel', 'active', 'Vercel W', 60),
+  ('c4500003-0000-4000-8000-000000000002', 'c4500002-0000-4000-8000-000000000002', 'vercel', 'active', 'Vercel V', 60);
+
+-- ── sample_data_requests: service only ──────────────────────────────────────────
+select is(
+  (select relrowsecurity from pg_class where oid = 'public.sample_data_requests'::regclass),
+  true,
+  'sample_data_requests has row level security on'
+);
+
+-- ── enqueue_sample_data_build ───────────────────────────────────────────────────
+select is(
+  public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', timestamptz '2026-11-26 14:23:17+00'),
+  true,
+  'an empty queue takes the workspace''s build'
+);
+
+select results_eq(
+  $$ select kind::text, status::text, connection_id, attempts from public.sync_jobs
+     where workspace_id = 'c4500002-0000-4000-8000-000000000001' $$,
+  $$ values ('sample_data', 'queued', null::uuid, 0) $$,
+  'it is one queued sample_data job for the workspace, naming no connection'
+);
+
+select is(
+  (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
+  timestamptz '2026-11-26 14:23:17+00',
+  'with its request, in the same call'
+);
+
+select is(
+  public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', timestamptz '2026-11-26 14:30:00+00'),
+  false,
+  'a second build is refused while one is open (boundary: two submits)'
+);
+
+select is(
+  (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
+  timestamptz '2026-11-26 14:23:17+00',
+  'and the open build''s request is left as it was'
+);
+
+select throws_ok(
+  $$ insert into public.sync_jobs (kind) values ('sample_data') $$,
+  '23514',
+  null,
+  'a build without a workspace is refused'
+);
+
+select throws_ok(
+  $$ select public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', null) $$,
+  '22023',
+  null,
+  'a build without a request time is refused (boundary: null)'
+);
+
+-- ── claim_sync_jobs: the hold ───────────────────────────────────────────────────
+-- Due long ago, so they come first in the claim's run_after order. The build itself is not due
+-- yet, so only the hold decides whether W's sync is claimed.
+update public.sync_jobs
+set run_after = now() + interval '1 hour'
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
+
+insert into public.sync_jobs (id, workspace_id, connection_id, kind, run_after)
+values
+  ('c4500004-0000-4000-8000-000000000001', 'c4500002-0000-4000-8000-000000000001', 'c4500003-0000-4000-8000-000000000001', 'sync',
+   timestamptz '1970-01-01 00:00:00+00'),
+  ('c4500004-0000-4000-8000-000000000002', 'c4500002-0000-4000-8000-000000000001', null, 'alert_dispatch',
+   timestamptz '1970-01-01 00:00:00+00'),
+  ('c4500004-0000-4000-8000-000000000003', 'c4500002-0000-4000-8000-000000000002', 'c4500003-0000-4000-8000-000000000002', 'sync',
+   timestamptz '1970-01-01 00:00:00+00');
+
+create temp table first_claim as select * from public.claim_sync_jobs(100, 60);
+
+select results_eq(
+  $$ select id from first_claim where id::text like 'c4500004-%' order by id $$,
+  $$ values ('c4500004-0000-4000-8000-000000000003'::uuid) $$,
+  'while W''s build is queued, W''s sync and alert dispatch wait, and V''s sync is claimed'
+);
+
+-- The build is due and claimed, so it is running: the hold stays.
+update public.sync_jobs
+set run_after = timestamptz '1970-01-01 00:00:00+00'
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
+
+create temp table second_claim as select * from public.claim_sync_jobs(100, 60);
+
+select results_eq(
+  $$ select kind::text from second_claim where workspace_id = 'c4500002-0000-4000-8000-000000000001' $$,
+  $$ values ('sample_data') $$,
+  'the build itself is claimed, and nothing else of W'
+);
+
+select is_empty(
+  $$ select id from public.claim_sync_jobs(100, 60) where id::text like 'c4500004-%' $$,
+  'while the build is running, W''s jobs still wait'
+);
+
+update public.sync_jobs
+set status = 'succeeded', finished_at = now(), locked_until = null
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
+
+select results_eq(
+  $$ select id from public.claim_sync_jobs(100, 60) where id::text like 'c4500004-%' order by id $$,
+  $$ values ('c4500004-0000-4000-8000-000000000001'::uuid), ('c4500004-0000-4000-8000-000000000002'::uuid) $$,
+  'once the build is done, W''s held jobs are claimed'
+);
+
+-- ── After a finished build ──────────────────────────────────────────────────────
+select is(
+  public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', timestamptz '2026-12-01 09:00:00+00'),
+  true,
+  'a workspace whose last build finished gets a new one (boundary: sample data added again)'
+);
+
+select is(
+  (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
+  timestamptz '2026-12-01 09:00:00+00',
+  'and the new request replaces one an earlier build left'
+);
+
+-- ── Who may call it ─────────────────────────────────────────────────────────────
+set local role anon;
+select throws_ok(
+  $$ select requested_at from public.sample_data_requests $$,
+  '42501',
+  null,
+  'a signed-out visitor cannot read sample data requests'
+);
+reset role;
+
+set local role authenticated;
+select throws_ok(
+  $$ select public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000002', now()) $$,
+  '42501',
+  null,
+  'a signed-in user cannot queue a build'
+);
+select throws_ok(
+  $$ select requested_at from public.sample_data_requests $$,
+  '42501',
+  null,
+  'a signed-in user cannot read sample data requests'
+);
+reset role;
+
+select * from finish();
+rollback;
