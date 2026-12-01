@@ -32,6 +32,9 @@ export type MetricReading = Readonly<{
   value: number;
   // When the value held: `point_at` for a point in time reading (a star count), else `retrieved_at`.
   observedAt: Date;
+  // Stored by an account's first sync for a day before the one it was read on (`forDate`, #706):
+  // a value worked out for the day, so it is known to the day, never to a time.
+  pastDay: boolean;
   // The start of the reading's period, which for a daily total is the UTC day it counts; null for
   // a point in time reading.
   periodStart: Date | null;
@@ -210,10 +213,13 @@ function consecutiveDays(
 // ── Metric rules ───────────────────────────────────────────────────────────────
 
 type CombinedReading = Readonly<{
+  snapshotDate: string;
   observedAt: Date;
   value: number;
   // Accounts whose first stored reading is part of this one.
   newAccounts: ReadonlySet<string>;
+  // Any of the day's rows is a past day, so the sum is known to the day only.
+  pastDay: boolean;
 }>;
 
 /**
@@ -233,7 +239,9 @@ function combinedReadings(readings: readonly MetricReading[], metricKey: string)
   let index = 0;
   while (index < rows.length) {
     const date = rows[index]?.snapshotDate;
+    if (date === undefined) break;
     let observedAt = 0;
+    let pastDay = false;
     const newAccounts = new Set<string>();
     for (; index < rows.length && rows[index]?.snapshotDate === date; index += 1) {
       const row = rows[index];
@@ -241,10 +249,11 @@ function combinedReadings(readings: readonly MetricReading[], metricKey: string)
       if (!carried.has(row.accountId)) newAccounts.add(row.accountId);
       carried.set(row.accountId, row.value);
       observedAt = Math.max(observedAt, row.observedAt.getTime());
+      pastDay ||= row.pastDay;
     }
     let value = 0;
     for (const accountValue of carried.values()) value += accountValue;
-    combined.push({ observedAt: new Date(observedAt), value, newAccounts });
+    combined.push({ snapshotDate: date, observedAt: new Date(observedAt), value, newAccounts, pastDay });
   }
   return combined;
 }
@@ -253,17 +262,20 @@ function combinedReadings(readings: readonly MetricReading[], metricKey: string)
  * The first combined reading at or above `value`. The crossing counts as observed only when the
  * reading before it was below `value` and no account's first reading is part of it: an account's
  * first reading, like the very first reading, shows a level StackDash never saw being reached, so
- * that achievement is recorded "at least" `value` instead.
+ * that achievement is recorded "at least" `value` instead. A reading that holds a past day (an
+ * account's first sync working out a star count for each day before it) proves only its UTC day, so
+ * the achievement is dated to that day, never to the day's last millisecond it was stated at.
  */
 function metricThreshold(readings: readonly MetricReading[], metricKey: string, value: number): Proof | null {
   const combined = combinedReadings(readings, metricKey);
   const index = combined.findIndex((reading) => reading.value >= value);
   const reading = combined[index];
   if (reading === undefined) return null;
+  const when: Pick<Proof, "earnedAt" | "precision"> = reading.pastDay
+    ? { earnedAt: new Date(`${reading.snapshotDate}T00:00:00.000Z`), precision: "day" }
+    : { earnedAt: reading.observedAt, precision: "instant" };
   const observed = index > 0 && reading.newAccounts.size === 0;
-  return observed
-    ? crossedAt(reading.observedAt)
-    : { earnedAt: reading.observedAt, precision: "instant", evidence: "at_least", threshold: value };
+  return observed ? { ...when, evidence: "crossed", threshold: null } : { ...when, evidence: "at_least", threshold: value };
 }
 
 /**

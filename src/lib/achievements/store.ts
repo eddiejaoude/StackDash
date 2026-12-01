@@ -4,6 +4,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { afterCursorFilter } from "@/lib/data/cursor";
+import { utcDate } from "@/lib/jobs/ingest";
 import { log } from "@/lib/log/logger";
 import type { Database, Tables } from "@/lib/supabase/database.types";
 import { MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
@@ -255,6 +256,7 @@ export async function loadReadings(
             value: row.value,
             // A point in time reading held at point_at; any other at the moment it was read.
             observedAt: new Date(row.point_at ?? row.retrieved_at),
+            pastDay: row.snapshot_date < utcDate(new Date(row.retrieved_at)),
             periodStart: row.period_start === null ? null : new Date(row.period_start),
           },
         ],

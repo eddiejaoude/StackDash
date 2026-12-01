@@ -249,7 +249,7 @@ The evidence decides the wording and the date:
 
 - An event achievement says "recorded", because an adapter may backfill limited history or set a baseline on its first sync. StackDash never claims it saw a project's first-ever deployment, signup, payment, or fork.
 - An event threshold is dated to the event that reached it.
-- A snapshot threshold is dated to the first stored reading that proves it. When no earlier reading below the threshold is stored, its evidence is "at least" and it is shown as "Recorded at least 100" (for a threshold of 100), rather than claiming the crossing happened then.
+- A snapshot threshold is dated to the first stored reading that proves it. When no earlier reading below the threshold is stored, its evidence is "at least" and it is shown as "Recorded at least 100" (for a threshold of 100), rather than claiming the crossing happened then. A past day an account's first sync stored (`forDate`) proves only its UTC day, so a threshold it proves is dated to that day, never to a time, and can fall before the account connected.
 - A daily total threshold is dated to the day, never to a time.
 - Once earned, an achievement stays earned when a rolling window moves on, and keeps its stored title if its definition is later removed from the adapter.
 

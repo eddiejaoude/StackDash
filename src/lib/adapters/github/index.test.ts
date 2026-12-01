@@ -1,7 +1,7 @@
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { evaluateAchievements } from "@/lib/achievements/evaluate";
+import { evaluateAchievements, type MetricReading } from "@/lib/achievements/evaluate";
 import { addUtcDays, checkedRows, findAnomalies } from "@/lib/alerts/anomaly";
 import type { ConnectionInput } from "@/lib/dashboard/aggregate";
 import { buildHeadline, headlineEventTypes, headlineWindows, type HeadlineWindowKind } from "@/lib/dashboard/headline";
@@ -171,6 +171,22 @@ function personalRoutes(): Routes {
 
 function metric(metrics: readonly AdapterMetric[], metricKey: string): AdapterMetric | undefined {
   return metrics.find((candidate) => candidate.metricKey === metricKey);
+}
+
+/** `metrics` as stored (`toSnapshotRow`) and read back for achievements, the way `loadReadings` reads them. */
+function storedReadings(metrics: readonly AdapterMetric[]): MetricReading[] {
+  return metrics.map((item) => {
+    const row = toSnapshotRow(item, { id: "connection-1", workspace_id: "workspace-1" }, { id: "account-1" });
+    return {
+      accountId: row.external_account_id,
+      metricKey: row.metric_key,
+      snapshotDate: row.snapshot_date,
+      value: row.value ?? 0,
+      observedAt: new Date(row.point_at ?? row.retrieved_at),
+      pastDay: row.snapshot_date < row.retrieved_at.slice(0, 10),
+      periodStart: row.period_start === null ? null : new Date(row.period_start),
+    };
+  });
 }
 
 function decodeJwtPart(part: string | undefined): Record<string, unknown> {
@@ -1948,16 +1964,7 @@ describe("sync: new stars over one UTC day", () => {
       achievements: (githubAdapter.achievements ?? []).filter((achievement) => achievement.id === "github.stars.hot_day"),
       earnedIds: new Set(),
       events: [],
-      readings: [
-        {
-          accountId: row.external_account_id,
-          metricKey: row.metric_key,
-          snapshotDate: row.snapshot_date,
-          value: row.value ?? 0,
-          observedAt: new Date(row.retrieved_at),
-          periodStart: row.period_start === null ? null : new Date(row.period_start),
-        },
-      ],
+      readings: storedReadings([reading]),
     });
     expect(earned).toMatchObject([{ achievementId: "github.stars.hot_day", earnedAt: new Date("2026-10-30T00:00:00Z"), earnedPrecision: "day" }]);
   });

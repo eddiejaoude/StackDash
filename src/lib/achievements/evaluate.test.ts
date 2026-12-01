@@ -31,6 +31,7 @@ function reading(fields: Partial<MetricReading> & Pick<MetricReading, "snapshotD
     accountId: "account-a",
     metricKey: STARS,
     observedAt: new Date(`${fields.snapshotDate}T12:00:00.000Z`),
+    pastDay: false,
     periodStart: null,
     ...fields,
   };
@@ -274,6 +275,15 @@ describe("metric_threshold", () => {
     const readings = [reading({ snapshotDate: "2026-05-01", value: 10 }), reading({ snapshotDate: "2026-05-02", value: 500, metricKey: "acme.forks.total" })];
     expect(evaluate(hundred, { readings })).toBeUndefined();
   });
+
+  it("is dated to the UTC day, never a time, when a first sync's past day proves it (boundary: backfilled day)", () => {
+    // Counts a first sync worked out for the end of each day before it, read on 2026-05-04.
+    const past = (snapshotDate: string, value: number) => reading({ snapshotDate, value, observedAt: new Date(`${snapshotDate}T23:59:59.999Z`), pastDay: true });
+    const crossed = [past("2026-05-01", 90), past("2026-05-02", 100), reading({ snapshotDate: "2026-05-04", value: 120 })];
+    expect(evaluate(hundred, { readings: crossed })).toMatchObject({ earnedAt: new Date("2026-05-02T00:00:00.000Z"), earnedPrecision: "day", evidence: "crossed", threshold: null });
+    const atLeast = [past("2026-05-01", 140), reading({ snapshotDate: "2026-05-04", value: 150 })];
+    expect(evaluate(hundred, { readings: atLeast })).toMatchObject({ earnedAt: new Date("2026-05-01T00:00:00.000Z"), earnedPrecision: "day", evidence: "at_least", threshold: 100 });
+  });
 });
 
 describe("daily_total_threshold", () => {
@@ -281,7 +291,7 @@ describe("daily_total_threshold", () => {
   function day(date: string, value: number, accountId = "account-a"): MetricReading {
     const start = new Date(`${date}T00:00:00.000Z`);
     const readOn = new Date(start.getTime() + DAY_MS + 6 * HOUR_MS);
-    return { accountId, metricKey: SIGNUPS, snapshotDate: readOn.toISOString().slice(0, 10), value, observedAt: readOn, periodStart: start };
+    return { accountId, metricKey: SIGNUPS, snapshotDate: readOn.toISOString().slice(0, 10), value, observedAt: readOn, pastDay: false, periodStart: start };
   }
 
   it("sums the days in order and is dated to the day it counts, at 00:00 UTC with day precision", () => {

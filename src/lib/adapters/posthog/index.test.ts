@@ -746,6 +746,7 @@ describe("sync on an account's first sync (backfillFrom)", () => {
         snapshotDate: row.snapshot_date,
         value: row.value ?? 0,
         observedAt: new Date(row.retrieved_at),
+        pastDay: row.snapshot_date < row.retrieved_at.slice(0, 10),
         periodStart: row.period_start === null ? null : new Date(row.period_start),
       })),
     });
