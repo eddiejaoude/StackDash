@@ -143,7 +143,7 @@ What the rotation trades away: on the legacy secret, Auth checks the session on 
 
 ### Audit logs
 
-Supabase Auth logs every sign-up, sign-in, session renewal, sign-out, and account deletion, and each entry names the person's email address. It always keeps this log in Supabase's own log storage, for as long as your Supabase plan keeps logs, where neither you nor StackDash can delete it. It also writes a copy to the `auth.audit_log_entries` table in your database while **Write audit logs to the database** is on ([Auth audit logs](https://supabase.com/docs/guides/auth/audit-logs)). StackDash never reads that table and nothing in StackDash deletes from it, so deleting an account on the account page leaves the person's entries there.
+Supabase Auth logs every sign-up, sign-in, session renewal, sign-out, and account deletion, and each entry names the person's email address. On a project hosted on supabase.com, it always keeps this log in Supabase's own log storage, for as long as your Supabase plan keeps logs, where neither you nor StackDash can delete it. It also writes a copy to the `auth.audit_log_entries` table in your database while **Write audit logs to the database** is on ([Auth audit logs](https://supabase.com/docs/guides/auth/audit-logs)). StackDash never reads that table and nothing in StackDash deletes from it, so deleting an account on the account page leaves the person's entries there.
 
 **Authentication, Audit Logs** (under **Configuration**): turn off **Write audit logs to the database** and save. From then on Auth writes no row to the table, and the events still appear in the dashboard's Auth logs. Do it on a new project right away, and on an existing project at any time: nothing in StackDash depends on the table. The switch belongs to each project, so turn it off on the staging project that previews use too (see step 5).
 
@@ -179,9 +179,9 @@ Then sign in to StackDash once and run the count again: it stays at `0` while th
 
 #### Self-hosted Supabase and the local stack
 
-Both write rows to `auth.audit_log_entries` unless they are configured not to:
+Supabase's Docker setup writes rows to `auth.audit_log_entries` until you set the variable below, and the local stack always writes them:
 
-- **Supabase you run yourself** with Supabase's Docker setup, rather than a project on supabase.com, takes the setting from its environment: set `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES=true` on its Auth service, which defaults to `false` ([Supabase's self-hosting configuration reference](https://github.com/supabase/supabase/blob/master/docker/CONFIG.md)). Then remove the earlier rows as above.
+- **Supabase you run yourself** with Supabase's Docker setup, rather than a project on supabase.com: Auth takes the switch from `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES`, which defaults to `false` ([Supabase's self-hosting configuration reference](https://github.com/supabase/supabase/blob/master/docker/CONFIG.md)). Supabase's `docker/docker-compose.yml` does not pass that variable to the Auth container, so setting it in `docker/.env` alone does nothing. Add `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES: "true"` under the `auth` service's `environment:` in `docker/docker-compose.yml`, then recreate that container with `sh run.sh recreate auth` (Supabase's script in `docker/`). Then remove the earlier rows as above. On this setup the log storage described above is not Supabase's: Auth's log goes to the container's output, and to your own stack's Logflare service if you run Supabase's optional logs setup (`docker/docker-compose.logs.yml`), so how long it is kept, and deleting it, are up to you.
 - **The local stack** (`supabase start`) always writes them: `supabase/config.toml` has no setting for the switch, so nothing in this repository can turn it off. Its entries name whoever signed in to it: the seed's and the end-to-end suite's synthetic users, and your own email if you sign in with GitHub locally. The same `delete` clears them.
 
 ## 4. Invite testers
