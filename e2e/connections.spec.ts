@@ -1,5 +1,8 @@
 import { test, type APIResponse, type Locator, type Page } from "@playwright/test";
 
+import { liveProviderIds } from "../src/lib/adapters/types";
+import { PROVIDER_NAMES } from "../src/lib/providers";
+
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { makeConnectionsNotDue } from "./fixtures/connections";
@@ -23,6 +26,17 @@ import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
  */
 
 const PROVIDER_NAME = "Example provider";
+// The catalog's connect link, as "Connect another Example provider account" once one is connected.
+const CONNECT_FAKE = /^Connect (?:another )?Example provider(?: account)?$/;
+const START_HERE = ["Vercel", "GitHub", "Stripe"];
+
+/** The catalog's card for `provider`, in whichever group it is listed. */
+function catalogCard(page: Page, provider: string): Locator {
+  return page
+    .getByRole("region", { name: "Add a provider" })
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("heading", { level: 4, name: provider, exact: true }) });
+}
 
 function connectionIdFrom(page: Page): string {
   const id = CONNECTION_URL.exec(page.url())?.[1];
@@ -50,15 +64,15 @@ function seedConnection(workspaceId: string): Promise<string> {
   return insertUnheard("connections", workspaceId, () => insertConnection(workspaceId));
 }
 
-async function insertConnection(workspaceId: string): Promise<string> {
+async function insertConnection(workspaceId: string, provider: "fake" | "vercel" = "fake"): Promise<string> {
   const { data, error } = await adminClient()
     .from("connections")
     .insert({
       workspace_id: workspaceId,
-      provider: "fake",
+      provider,
       status: "active",
       granted_at: new Date().toISOString(),
-      display_name: `${PROVIDER_NAME} (Seeded team)`,
+      display_name: `${PROVIDER_NAMES[provider]} (Seeded team)`,
       authorized_account_label: "Seeded team",
       poll_interval_seconds: 3600,
       next_sync_at: notDueForAMonth(),
@@ -152,7 +166,7 @@ async function startFakeConnect(page: Page, slug: string, edit: (url: URL) => vo
  */
 async function connectThroughUi(page: Page, workspace: TestWorkspace): Promise<string> {
   await page.goto(`/w/${workspace.slug}/connections`);
-  await page.getByRole("link", { name: `Connect ${PROVIDER_NAME}` }).click();
+  await page.getByRole("link", { name: CONNECT_FAKE }).click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(`Connect ${PROVIDER_NAME}`);
   const consent = page.getByRole("checkbox", {
     name: `I understand StackDash gets full access to my ${PROVIDER_NAME} account`,
@@ -179,8 +193,11 @@ ownerTest.describe("connecting a provider as the owner", () => {
       // page's own content.
       await expect(page.getByRole("main").getByText("No connections yet")).toBeVisible();
 
-      const card = page.getByRole("list", { name: "Providers" }).getByRole("listitem").filter({ hasText: PROVIDER_NAME }).first();
-      await expect(card.getByText("Requests per month and the requests included in the plan")).toBeVisible();
+      const card = page.getByRole("list", { name: "More providers" }).getByRole("listitem").filter({ hasText: PROVIDER_NAME }).first();
+      const requests = card.getByText("Requests per month and the requests included in the plan");
+      await expect(requests).toBeHidden();
+      await card.getByText("Data collected (3)").click();
+      await expect(requests).toBeVisible();
       await card.getByRole("link", { name: `Connect ${PROVIDER_NAME}` }).click();
 
       // Disclosure: every permission with its access label, and the reason for full access.
@@ -249,23 +266,114 @@ ownerTest.describe("connecting a provider as the owner", () => {
     const workspace = await createTestWorkspace("Beta badge");
     try {
       await page.goto(`/w/${workspace.slug}/connections`);
-      const providers = page.getByRole("list", { name: "Providers" });
-      const cards = providers.getByRole("listitem");
+      const catalog = page.getByRole("region", { name: "Add a provider" });
       const reason = "StackDash is still checking how Resend returns you here after you approve access, so connecting may fail.";
 
-      // The word and the reason as visible text, and the reason as the connect link's description.
-      const resend = cards.filter({ has: page.getByRole("heading", { level: 3, name: "Resend", exact: true }) });
+      // The word and the reason as visible text with Data collected closed, and the reason as the
+      // connect link's description.
+      const resend = catalogCard(page, "Resend");
+      await expect(resend.getByText("Domain names and their verification status")).toBeHidden();
       await expect(resend.getByText("Beta", { exact: true })).toBeVisible();
       await expect(resend.getByText(reason)).toBeVisible();
+      await expect(resend.getByText("Read access only.")).toBeVisible();
       await expect(resend.getByRole("link", { name: "Connect Resend" })).toHaveAccessibleDescription(reason);
 
       // Declared by the Resend adapter only: another card has neither.
-      const vercel = cards.filter({ has: page.getByRole("heading", { level: 3, name: "Vercel", exact: true }) });
+      const vercel = catalogCard(page, "Vercel");
       await expect(vercel.getByRole("link", { name: "Connect Vercel" })).toBeVisible();
       await expect(vercel.getByText("Beta", { exact: true })).toHaveCount(0);
       await expect(vercel.getByRole("link", { name: "Connect Vercel" })).toHaveAccessibleDescription("");
-      await expect(providers.getByText("Beta", { exact: true })).toHaveCount(1);
+      await expect(catalog.getByText("Beta", { exact: true })).toHaveCount(1);
 
+      await expectNoAxeViolations(page);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("opens the catalog with Start here, then the other providers in catalog order", async ({ page }) => {
+    const workspace = await createTestWorkspace("Catalog groups");
+    try {
+      await page.goto(`/w/${workspace.slug}/connections`);
+      const catalog = page.getByRole("region", { name: "Add a provider" });
+      await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
+      await expect(catalog.getByRole("heading", { level: 2 })).toHaveText(["Add a provider"]);
+      await expect(catalog.getByRole("heading", { level: 3 })).toHaveText(["Start here", "More providers"]);
+
+      const startHere = page.getByRole("list", { name: "Start here" });
+      await expect(startHere.getByRole("heading", { level: 4 })).toHaveText(START_HERE);
+      // The rest in liveProviderIds order, and the fake provider last (the e2e server enables it).
+      const others = liveProviderIds.map((id) => PROVIDER_NAMES[id]).filter((name) => !START_HERE.includes(name));
+      await expect(page.getByRole("list", { name: "More providers" }).getByRole("heading", { level: 4 })).toHaveText([
+        ...others,
+        PROVIDER_NAME,
+      ]);
+
+      // Every Data collected starts closed: the two group lists are the only lists in view.
+      await expect(catalog.getByText(/^Data collected \(\d+\)/)).toHaveCount(START_HERE.length + others.length + 1);
+      await expect(catalog.getByRole("list")).toHaveCount(2);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("opens and closes Data collected from the keyboard, between a card's name and its connect link", async ({ page }) => {
+    const workspace = await createTestWorkspace("Catalog disclosure");
+    try {
+      await page.goto(`/w/${workspace.slug}/connections`);
+      const github = catalogCard(page, "GitHub");
+      const summary = github.getByText("Data collected (6)");
+      const bullets = github.getByRole("list");
+      const firstBullet = github.getByText("Spend per product and SKU this month (Actions, larger runners, storage, Copilot)");
+      await expect(firstBullet).toBeHidden();
+
+      // Tab from the card before it lands on the summary, never on the hidden bullets.
+      await catalogCard(page, "Vercel").getByRole("link", { name: "Connect Vercel" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(summary).toBeFocused();
+
+      await page.keyboard.press("Enter");
+      await expect(firstBullet).toBeVisible();
+      await expect(bullets.getByRole("listitem")).toHaveCount(6);
+      await expectNoAxeViolations(page);
+      await page.keyboard.press("Enter");
+      await expect(firstBullet).toBeHidden();
+
+      await page.keyboard.press("Space");
+      await expect(firstBullet).toBeVisible();
+      await page.keyboard.press("Space");
+      await expect(firstBullet).toBeHidden();
+
+      // The access line stays outside the disclosure, and the connect link follows the summary.
+      await expect(github.getByText("Read access only.")).toBeVisible();
+      await page.keyboard.press("Tab");
+      await expect(github.getByRole("link", { name: "Connect GitHub" })).toBeFocused();
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("marks a connected provider in its own group and offers another account", async ({ page }) => {
+    const workspace = await createTestWorkspace("Catalog connected");
+    try {
+      await insertConnection(workspace.id, "vercel");
+      await connectThroughUi(page, workspace);
+      await page.goto(`/w/${workspace.slug}/connections`);
+
+      // A connected Start here provider keeps its place, so the group never reshuffles.
+      const startHere = page.getByRole("list", { name: "Start here" });
+      await expect(startHere.getByRole("heading", { level: 4 })).toHaveText(START_HERE);
+      const vercel = catalogCard(page, "Vercel");
+      await expect(vercel.getByText("Connected", { exact: true })).toBeVisible();
+      await expect(vercel.getByRole("link")).toHaveAccessibleName("Connect another Vercel account");
+      const github = catalogCard(page, "GitHub");
+      await expect(github.getByText("Connected", { exact: true })).toHaveCount(0);
+      await expect(github.getByRole("link")).toHaveAccessibleName("Connect GitHub");
+
+      // The fake provider, connected through the catalog, stays under More providers.
+      const fake = page.getByRole("list", { name: "More providers" }).getByRole("listitem").filter({ hasText: PROVIDER_NAME });
+      await expect(fake.getByText("Connected", { exact: true })).toBeVisible();
+      await expect(fake.getByRole("link")).toHaveAccessibleName(`Connect another ${PROVIDER_NAME} account`);
       await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
@@ -488,6 +596,12 @@ ownerTest.describe("connecting a provider as the owner", () => {
       expect(credential).toBeNull();
       expect(connection?.status).toBe("revoked");
       expect(accounts).toBe(2);
+
+      // A disconnected connection no longer counts as connected in the catalog.
+      await page.goto(`/w/${workspace.slug}/connections`);
+      const card = catalogCard(page, PROVIDER_NAME);
+      await expect(card.getByRole("link")).toHaveAccessibleName(`Connect ${PROVIDER_NAME}`);
+      await expect(card.getByText("Connected", { exact: true })).toHaveCount(0);
     } finally {
       await deleteTestWorkspace(workspace);
     }

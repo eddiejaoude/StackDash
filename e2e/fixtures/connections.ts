@@ -26,12 +26,13 @@ export async function connectSimulated(
 ): Promise<void> {
   await page.goto(`/w/${slug}/connections`);
   const card = page
-    .getByRole("list", { name: "Providers" })
+    .getByRole("region", { name: "Add a provider" })
     .getByRole("listitem")
     .filter({ has: page.getByRole("heading", { name: provider, exact: true }) });
   await expect(card.getByText("Simulated", { exact: true })).toBeVisible();
   await checks.catalog?.();
-  await card.getByRole("link", { name: `Connect ${provider}` }).focus();
+  // "Connect another <provider> account" once the workspace has one.
+  await card.getByRole("link", { name: new RegExp(`^Connect (?:another )?${provider}(?: account)?$`) }).focus();
   await page.keyboard.press("Enter");
 
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(`Connect ${provider}`);
