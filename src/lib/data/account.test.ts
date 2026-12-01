@@ -6,8 +6,8 @@ import { deleteUserAccount } from "./account";
  * Account deletion, the support images in the account's folder (#680), and the account's invite
  * (#359). No cascade reaches Storage, so deleteUserAccount deletes the folder's objects before the
  * auth user; a Storage failure must not keep the account, because the retention job deletes objects
- * no row names. No foreign key ties the invite to the auth user, so it is deleted by email once the
- * auth user is gone; a failure there is logged and the account stays deleted. The service role
+ * no row names. No foreign key ties the invite to the auth user, so it is deleted by email before
+ * anything else; a failure there stops the deletion, so the person can retry. The service role
  * client, the Storage helper, and the logger are replaced; the plan is the real one.
  */
 
@@ -90,41 +90,40 @@ describe("deleteUserAccount and the account's support images", () => {
     expect(result.ok).toBe(false);
     expect(deleteOwnerObjects).not.toHaveBeenCalled();
     expect(deleteUser).not.toHaveBeenCalled();
-    expect(getUserById).not.toHaveBeenCalled();
     expect(deleteInvite).not.toHaveBeenCalled();
   });
 });
 
 describe("deleteUserAccount and the account's invite", () => {
-  it("deletes the invite by the lowercased email once the auth user is deleted", async () => {
+  it("deletes the invite by the lowercased email before the support images and the auth user", async () => {
     deleteOwnerObjects.mockResolvedValue(0);
 
     await expect(deleteUserAccount(USER_ID)).resolves.toEqual({ ok: true, outcome: { manual: [], failed: [] } });
 
     expect(getUserById).toHaveBeenCalledExactlyOnceWith(USER_ID);
     expect(deleteInvite).toHaveBeenCalledExactlyOnceWith("email", "ada.example@example.com");
-    expect(deleteUser.mock.invocationCallOrder[0]).toBeLessThan(deleteInvite.mock.invocationCallOrder[0] ?? 0);
+    const inviteDeleted = deleteInvite.mock.invocationCallOrder[0] ?? Infinity;
+    expect(inviteDeleted).toBeLessThan(deleteOwnerObjects.mock.invocationCallOrder[0] ?? 0);
+    expect(inviteDeleted).toBeLessThan(deleteUser.mock.invocationCallOrder[0] ?? 0);
     expect(logError).not.toHaveBeenCalled();
   });
 
-  it("logs a failed invite delete with a reference id and still reports the account deleted", async () => {
-    deleteOwnerObjects.mockResolvedValue(0);
+  it("rejects when deleting the invite fails, and deletes no image and no auth user, so the person can retry", async () => {
     deleteInvite.mockResolvedValueOnce({ error: { code: "57014" } });
 
-    await expect(deleteUserAccount(USER_ID)).resolves.toEqual({ ok: true, outcome: { manual: [], failed: [] } });
+    await expect(deleteUserAccount(USER_ID)).rejects.toThrow(new Error("Deleting the invite failed (code 57014)."));
 
-    expect(deleteUser).toHaveBeenCalledExactlyOnceWith(USER_ID);
-    expect(logError).toHaveBeenCalledExactlyOnceWith("account.invite_delete_failed", expect.any(Error));
-    expect(JSON.stringify(logError.mock.calls)).not.toContain("example.com");
+    expect(deleteOwnerObjects).not.toHaveBeenCalled();
+    expect(deleteUser).not.toHaveBeenCalled();
   });
 
-  it("keeps the invite when deleting the auth user fails, so the person can still sign in", async () => {
+  it("still rejects when deleting the auth user fails after the invite is deleted", async () => {
     deleteOwnerObjects.mockResolvedValue(0);
     deleteUser.mockResolvedValueOnce({ error: { status: 500 } });
 
-    await expect(deleteUserAccount(USER_ID)).rejects.toThrow("Deleting the auth user failed (status 500).");
+    await expect(deleteUserAccount(USER_ID)).rejects.toThrow(new Error("Deleting the auth user failed (status 500)."));
 
-    expect(deleteInvite).not.toHaveBeenCalled();
+    expect(deleteInvite).toHaveBeenCalledExactlyOnceWith("email", "ada.example@example.com");
   });
 
   it("deletes no invite for an auth user without an email address", async () => {

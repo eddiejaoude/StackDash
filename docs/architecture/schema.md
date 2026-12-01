@@ -172,7 +172,7 @@ erDiagram
   }
 ```
 
-`access_invites` stands alone: the before-user-created hook reads it to admit an invited email. No foreign key ties it to `auth.users`, so account deletion deletes the account's row by its lowercased email once the auth user is gone (`deleteUserAccount` in `src/lib/data/account.ts`).
+`access_invites` stands alone: the before-user-created hook reads it to admit an invited email when an account is created. No foreign key ties it to `auth.users`, so account deletion deletes the account's row by its lowercased email before it deletes anything else, the auth user included (`deleteUserAccount` in `src/lib/data/account.ts`). A failure there stops the deletion with nothing else deleted, so the person can try again; an existing account signs in without its invite.
 
 References between two tenant rows are composite foreign keys on `(workspace_id, x_id)`, so the database refuses a budget, rule, mapping, or snapshot that points at another workspace's row even if a caller learns its UUID.
 
