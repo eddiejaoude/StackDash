@@ -192,6 +192,16 @@ ownerTest.describe("sample data as the owner", () => {
       await page.keyboard.press("Enter");
 
       await expect(page).toHaveURL(`/w/${workspace.slug}/timeline?sample=added`, { timeout: 60_000 });
+      // The action connected the providers and queued their history: nothing is built yet (#676).
+      const building = page.getByRole("region", { name: "Events are on their way" });
+      const status = building.getByRole("link", { name: "Check connection status" });
+      await expect(status).toBeVisible();
+      // The header counts every provider the action connected as the timeline opens, with no reload
+      // (#692). Read once and before anything else: the new connections also bring a live refresh,
+      // which would correct a stale header a moment later, and a retrying assertion or a slower
+      // read would wait for that.
+      const headerAsOpened = await indicator.ariaSnapshot();
+      if (EVIDENCE) await page.screenshot({ path: "pr-evidence/after/sample-data-header-count-1280.png", animations: "disabled", style: HIDE_DEV_INDICATOR });
       // The action handed the parked build this request rather than queue a second one.
       const { data: request, error: requestError } = await adminClient()
         .from("sample_data_requests")
@@ -200,15 +210,6 @@ ownerTest.describe("sample data as the owner", () => {
         .single();
       if (requestError) throw new Error(`Reading the sample data request failed (code ${requestError.code}).`);
       expect(Date.parse(request.requested_at)).toBeGreaterThanOrEqual(askedAt.getTime());
-      // The action connected the providers and queued their history: nothing is built yet (#676).
-      const building = page.getByRole("region", { name: "Events are on their way" });
-      const status = building.getByRole("link", { name: "Check connection status" });
-      await expect(status).toBeVisible();
-      // The header counts every provider the action connected as the timeline opens, with no reload
-      // (#692). Read once: the new connections also bring a live refresh, which would correct a
-      // stale header a moment later, and a retrying assertion would wait for that.
-      const headerAsOpened = await indicator.ariaSnapshot();
-      if (EVIDENCE) await page.screenshot({ path: "pr-evidence/after/sample-data-header-count-1280.png", animations: "disabled", style: HIDE_DEV_INDICATOR });
       const { data: connected, error: connectedError } = await adminClient()
         .from("connections")
         .select("status")
