@@ -101,7 +101,8 @@ function metrics(accountId: string, at: Date): AdapterMetric[] {
   const dayStart = utcDayStart(now);
   const perHour = actionsMinutesPerHour(accountId);
   const monthMinutes = accrued(monthStart.getTime(), now, perHour);
-  const dayMinutes = accrued(dayStart, now, perHour);
+  // Yesterday's minutes: daily spend is a finished day, read live the day after it (billing.ts).
+  const yesterdayMinutes = accrued(dayStart - DAY_MS, dayStart, perHour);
   const minor = (minutes: number) => Math.floor((minutes * PRICE_TENTHS_OF_CENT_PER_MINUTE) / 10);
   const month = { type: "period", start: monthStart, end: utcNextMonthStart(at) } as const;
   const common = { externalAccountId: accountId, retrievedAt: at } as const;
@@ -116,8 +117,8 @@ function metrics(accountId: string, at: Date): AdapterMetric[] {
       ...common,
       ...billingMetricNames.dailySpend(PRODUCT),
       kind: "verified_spend",
-      timeframe: { type: "period", start: new Date(dayStart), end: new Date(dayStart + DAY_MS) },
-      amountMinor: minor(dayMinutes),
+      timeframe: { type: "period", start: new Date(dayStart - DAY_MS), end: new Date(dayStart) },
+      amountMinor: minor(yesterdayMinutes),
       currency: CURRENCY,
       provenance: { source: "provider_api", endpoint: simulatedEndpoint("github", "/settings/billing/usage") },
     },
