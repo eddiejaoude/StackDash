@@ -149,15 +149,31 @@ Supabase Auth logs every sign-up, sign-in, session renewal, sign-out, and accoun
 
 #### Remove the rows written before the switch
 
-Turning the switch off deletes nothing: the dashboard warns that existing rows stay in the table and that backing them up is up to you. Remove them once, by hand, in the Supabase SQL editor, after the switch is off:
+Turning the switch off deletes nothing: the dashboard warns that existing rows stay in the table and that backing them up is up to you. Remove them once, by hand, in the Supabase SQL editor, after the switch is off.
 
-```sql
-select count(*) from auth.audit_log_entries;   -- rows written before the switch
-delete from auth.audit_log_entries;
-select count(*) from auth.audit_log_entries;   -- 0
-```
+Read this before running anything: the delete is permanent. It removes every account's entries, yours included, not only those of deleted accounts. The table is the only sign-in history you can query for as long as you like, so afterwards the history of who signed in and when exists only in Supabase's log storage, for as long as your plan keeps Auth logs: 1 hour on the Free plan ([Supabase](../providers/supabase.md#summary)).
 
-`auth.audit_log_entries` is Supabase Auth's table, not StackDash's. Supabase documents the switch but not deleting rows from the table, and its [User Management](https://supabase.com/docs/guides/auth/managing-user-data) guide warns that the database objects Supabase manages "may change at any time". That is why this is a one-off step you run by hand rather than something StackDash's migrations or jobs do. Supabase forbids writes to `auth.schema_migrations` but not to this table ([Restricting access on auth, storage, and realtime schemas](https://supabase.com/changelog/34270-restricting-access-on-auth-storage-and-realtime-schemas-on-april-21-2025)), and the SQL editor runs as `postgres`, which may delete from it. The `delete` removes every account's entries, not only those of deleted accounts. If you want to keep them, run `select * from auth.audit_log_entries` first and export the result as CSV from the SQL editor.
+1. **Count the rows** written before the switch:
+
+   ```sql
+   select count(*) from auth.audit_log_entries;
+   ```
+
+2. **Export them first, if you need the history**, for an incident you are investigating, say. Skip this step if you do not. In the SQL editor, set the row limit to **No limit**, run the query below, and download the result as CSV. The editor caps what a `select` returns at its row limit, and Supabase Studio's source sets that limit to 100 rows for each editor session ([`sql-editor-session-state.ts`](https://github.com/supabase/supabase/blob/master/apps/studio/state/sql-editor/sql-editor-session-state.ts)); this guide has not checked the default on a hosted project. Before going on, check that the file holds as many rows as the count from step 1, not counting its header line.
+
+   ```sql
+   select * from auth.audit_log_entries;
+   ```
+
+   The export is a new copy of the same personal data, including the entries of accounts already deleted. Keep it where only the people who need it can read it, and delete it when you no longer need it. It does not answer someone's removal request until their entries are taken out of it too.
+
+3. **Delete them**, on its own, then run the count from step 1 again: it returns `0`.
+
+   ```sql
+   delete from auth.audit_log_entries;
+   ```
+
+`auth.audit_log_entries` is Supabase Auth's table, not StackDash's. Supabase documents the switch but not deleting rows from the table, and its [User Management](https://supabase.com/docs/guides/auth/managing-user-data) guide warns that the database objects Supabase manages "may change at any time". That is why this is a one-off step you run by hand rather than something StackDash's migrations or jobs do. Supabase forbids writes to `auth.schema_migrations` but not to this table ([Restricting access on auth, storage, and realtime schemas](https://supabase.com/changelog/34270-restricting-access-on-auth-storage-and-realtime-schemas-on-april-21-2025)), and the SQL editor runs as `postgres`, which may delete from it.
 
 Then sign in to StackDash once and run the count again: it stays at `0` while the switch is off. The privacy policy tells people who delete their account to email the operator to have the database copy of this log removed. With the switch off and the old rows deleted there is no such copy; on a project where the switch is still on, these same two steps are how you answer that request.
 
