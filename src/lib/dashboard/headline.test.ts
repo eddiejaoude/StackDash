@@ -696,6 +696,12 @@ describe("a connection too new to compare (#678)", () => {
     expect(strip.spend.comparisonGap).toEqual({ reason: "providers", names: ["Example provider", "Vercel"] });
   });
 
+  it("names a provider first read before the previous window even when its rows start late (boundary: history cut short)", () => {
+    const cut = runningTotal({ connectionId: vercel.id, metricKey: "vercel.spend.total", perDay: 100, from: "2026-10-28", to: "2026-11-05" });
+    const strip = headline({ snapshots: cut, connections: [vercel], firstReadings: new Map([[vercel.id, "2026-09-01"]]) });
+    expect(strip.spend.comparisonGap).toEqual({ reason: "providers", names: ["Vercel"] });
+  });
+
   it("names the provider in a last complete window, which is past (boundary: complete window)", () => {
     const windows: HeadlineWindows = {
       kind: "week",
