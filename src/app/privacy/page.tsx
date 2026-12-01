@@ -303,8 +303,9 @@ export default function PrivacyPage() {
           of a workspace other people belong to, transfer ownership or delete that workspace first.
         </p>
         <p>
-          One record in our database that holds your email address stays after you delete your account: the log of
-          sign-in events. To have it removed from the database, email {contact}.
+          The log of sign-in events names your email address, and deleting your account does not remove it: Supabase
+          keeps it in its own logs for the period its service sets, and any copy in our database stays until we delete
+          it. To have a copy removed from our database, email {contact}.
           {email !== null && (
             <>
               {" "}
