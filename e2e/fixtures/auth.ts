@@ -273,16 +273,19 @@ export function syntheticUserClient(user: SyntheticUser): SupabaseClient<Databas
   });
 }
 
-/** Deletes a synthetic user if it still exists, and its invite. Never call with the shared users. */
+/**
+ * Deletes a synthetic user and its invite if the user still exists. Never call with the shared users.
+ * The admin API deletes no invite, so this does; a user the app's account deletion removed is gone
+ * with its invite already (deleteUserAccount, #359).
+ */
 export async function removeSyntheticUser(user: SyntheticUser): Promise<void> {
   if (Object.values(E2E_USERS).some(({ email }) => email === user.email)) {
     throw new Error("Refusing to delete a shared e2e user.");
   }
   const admin = authAdminClient(authEnv());
-  if ((await findUserId(admin, user.email)) !== null) {
-    const { error } = await admin.auth.admin.deleteUser(user.id);
-    if (error) throw new Error(`Deleting ${user.email} failed: ${error.message}`);
-  }
+  if ((await findUserId(admin, user.email)) === null) return;
+  const { error: userError } = await admin.auth.admin.deleteUser(user.id);
+  if (userError) throw new Error(`Deleting ${user.email} failed: ${userError.message}`);
   const { error } = await admin.from("access_invites").delete().eq("email", user.email);
   if (error) throw new Error(`Removing the invite for ${user.email} failed (code ${error.code}).`);
 }

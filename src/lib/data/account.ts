@@ -182,12 +182,17 @@ export type AccountDeletionResult =
  * Every connection in a workspace being deleted is disconnected first, a few at a time: StackDash
  * asks the provider to revoke access where it can (a failure is recorded, not fatal) and deletes the
  * credential. Then the auth user is deleted, and the database cascade removes the profile,
- * memberships, the workspaces only this user belonged to, and every row in them.
+ * memberships, the workspaces only this user belonged to, and every row in them. Last, the invite
+ * for the account's email is deleted, so coming back needs a new invite.
  */
 export async function deleteUserAccount(userId: string): Promise<AccountDeletionResult> {
   const plan = planAccountDeletion(await loadMembershipFacts(userId));
   if (!canDeleteAccount(plan)) return { ok: false, blocked: plan.blocked };
 
+  // Read while the auth user exists, and before anything is disconnected, so a failed read changes
+  // nothing. The invite (#359) is keyed on the email with no foreign key to the user, so no cascade
+  // reaches it.
+  const { email } = await loadAccountIdentity(userId);
   const connections = await listConnections(plan.deletable.map((workspace) => workspace.workspaceId));
   const manual = new Set<ProviderId>();
   const failed: RevocationFailure[] = [];
@@ -232,8 +237,19 @@ export async function deleteUserAccount(userId: string): Promise<AccountDeletion
     logError("account.support_objects_delete_failed", error);
   }
 
-  const { error } = await createAdminClient().auth.admin.deleteUser(userId);
+  const admin = createAdminClient();
+  const { error } = await admin.auth.admin.deleteUser(userId);
   if (error) throw new Error(`Deleting the auth user failed (status ${error.status ?? "unknown"}).`);
+
+  // After the auth user, so a failed deletion leaves the person able to sign in again. The account
+  // is gone by now, so a failure here is logged for the operator to remove the row, not thrown. The
+  // invite list holds lowercase emails only (access_invites_email_lowercase).
+  if (email !== null) {
+    const { error: inviteError } = await admin.from("access_invites").delete().eq("email", email.toLowerCase());
+    if (inviteError) {
+      logError("account.invite_delete_failed", new Error(`Deleting the invite failed (code ${inviteError.code}).`));
+    }
+  }
 
   log.info("account.deleted", {
     deletedWorkspaces: plan.deletable.length,

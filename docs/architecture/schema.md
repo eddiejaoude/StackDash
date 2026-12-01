@@ -172,7 +172,7 @@ erDiagram
   }
 ```
 
-`access_invites` stands alone: the before-user-created hook reads it to admit an invited email.
+`access_invites` stands alone: the before-user-created hook reads it to admit an invited email. No foreign key ties it to `auth.users`, so account deletion deletes the account's row by its lowercased email once the auth user is gone (`deleteUserAccount` in `src/lib/data/account.ts`).
 
 References between two tenant rows are composite foreign keys on `(workspace_id, x_id)`, so the database refuses a budget, rule, mapping, or snapshot that points at another workspace's row even if a caller learns its UUID.
 
@@ -387,6 +387,7 @@ The MCP server does exactly this. `src/app/api/mcp/route.ts` calls `authenticate
 | `webhook_deliveries` | 30 days by `received_at` (`purge_webhook_deliveries`), longer than any provider's retry window, so a late retry is still recognized; each delivery's job goes with it, and a connection's deliveries go with its endpoint | `webhook_deliveries_received_at_idx` |
 | `webhook_endpoints` | while the connection exists; deleting the connection deletes it | not applicable |
 | `onboarding_checklist_dismissals` | while the membership exists; leaving the workspace, deleting the workspace, or deleting the account removes the row by cascade | not applicable |
+| `access_invites` | until the operator removes the invite (`npm run invite -- <email> --remove`) or the person deletes their account | not applicable |
 
 Nothing is aggregated in the MVP.
 
