@@ -29,10 +29,23 @@
 --
 -- A queued build quiets nothing: the Server Action's own connection inserts, and anything written
 -- before a tick claims the build (up to a minute on a hosted install), send as before. While the
--- build runs, nothing else writes a live table of the workspace, because claim_sync_jobs holds its
--- other jobs. A user's own edit in those seconds (deleting a simulated connection, acknowledging an
--- alert) refreshes the page that made it through refresh() in its Server Function, and every other
--- open page with the closing message.
+-- build runs, claim_sync_jobs holds the workspace's other sync jobs, but three writers can still
+-- write its live tables, and their statements send nothing either:
+-- - webhook jobs: claim_sync_jobs skips them, and claim_webhook_jobs
+--   (20261115090300_webhook_claim_allowance.sql) has no sample data hold, so a delivery for a real
+--   connection of the workspace inserts its activity events during the build;
+-- - a sync a tick claimed before the build was queued, which the hold does not reach
+--   (src/lib/jobs/sample-data.ts);
+-- - any member's Server Function: connecting a provider, deleting a simulated connection,
+--   acknowledging an alert. The page that made the edit refreshes through refresh().
+-- The closing message stands for such a write only when the write commits before the update that
+-- closes the build. broadcast_live_change decides when its statement runs, so a statement that saw
+-- the build running and commits after the close sends nothing, and no later message covers it:
+-- other open pages show that write only with the workspace's next message or on navigation. The
+-- window is the time between such a statement and its commit, at the end of a build that takes
+-- seconds. It is accepted rather than closed with a lock: `for share` on the job row in the probe
+-- would take a tuple lock in every statement the build writes, and the syncs the hold kept back
+-- send their messages as usual once the build is done.
 
 create or replace function public.broadcast_live_change()
   returns trigger
