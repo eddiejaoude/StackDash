@@ -5,6 +5,7 @@ import { SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
 import { log } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { fakeSupabase, MAX_ROWS, type Row } from "@/lib/supabase/fake-postgrest";
+import { ID_FILTER_CHUNK_SIZE, MAX_REQUEST_TARGET_BYTES } from "@/lib/supabase/paging";
 
 import { evaluateConnectionAchievements } from "./run";
 
@@ -273,5 +274,58 @@ describe("evaluateConnectionAchievements", () => {
       [PROJECT, [["vercel.deployments.first", "2026-01-01T00:00:00.000Z"]]],
       [OTHER_PROJECT, [["vercel.deployments.first", "2026-01-02T00:00:00.000Z"]]],
     ]);
+  });
+
+  it("reads the events of the most accounts a project's read holds in lists the gateway accepts, merged in time order (boundary: 1,999 accounts)", async () => {
+    // The project's accounts are read up to 2,000 rows, and 2,000 would be a cut read.
+    const accounts = Array.from({ length: 1_999 }, (_, index) => uuid(1, index));
+    const start = Date.parse("2026-01-01T00:00:00.000Z");
+    const { calls, requests } = database({
+      connections: [connection(RAILWAY, "railway")],
+      external_accounts: accounts.map((id) => account(id, RAILWAY, PROJECT)),
+      // One deployment each, the last accounts' first, so the earliest ten are all in the last list.
+      activity_events: accounts.map((id, index) => ({
+        id: uuid(2, index),
+        workspace_id: WORKSPACE,
+        external_account_id: id,
+        type_id: "railway.deployment.succeeded",
+        occurred_at: new Date(start + (accounts.length - 1 - index) * HOUR_MS).toISOString(),
+      })),
+      usage_snapshots: [],
+    });
+    expect(await evaluateConnectionAchievements(WORKSPACE, RAILWAY, NOW)).toBe(1);
+    expect(calls[0]?.achievements.map((row) => [row.achievement_id, row.earned_at])).toEqual([
+      ["railway.deployments.10", new Date(start + 9 * HOUR_MS).toISOString()],
+    ]);
+    expect(requests.filter((request) => request.table === "activity_events")).toHaveLength(Math.ceil(accounts.length / ID_FILTER_CHUNK_SIZE));
+    for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
+  });
+
+  it("reads the metric readings of every list of accounts (boundary: one account over the list size)", async () => {
+    const accounts = Array.from({ length: ID_FILTER_CHUNK_SIZE + 1 }, (_, index) => uuid(1, index));
+    const last = accounts.at(-1) ?? "";
+    const { calls, requests } = database({
+      connections: [connection(GITHUB, "github")],
+      external_accounts: accounts.map((id) => account(id, GITHUB, PROJECT)),
+      activity_events: [],
+      // Only the account alone in the second list holds the stars.
+      usage_snapshots: [
+        {
+          id: uuid(6, 1),
+          workspace_id: WORKSPACE,
+          external_account_id: last,
+          metric_key: "github.stars.total",
+          snapshot_date: "2026-03-01",
+          value: 140,
+          retrieved_at: "2026-03-01T09:00:00.000Z",
+          point_at: "2026-03-01T09:00:00.000Z",
+          period_start: null,
+        },
+      ],
+    });
+    expect(await evaluateConnectionAchievements(WORKSPACE, GITHUB, NOW)).toBe(1);
+    expect(calls[0]?.achievements[0]).toMatchObject({ achievement_id: "github.stars.100", earned_at: "2026-03-01T09:00:00.000Z" });
+    expect(requests.filter((request) => request.table === "usage_snapshots")).toHaveLength(2);
+    for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
   });
 });

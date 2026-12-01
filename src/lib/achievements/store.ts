@@ -6,7 +6,7 @@ import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { afterCursorFilter } from "@/lib/data/cursor";
 import { log } from "@/lib/log/logger";
 import type { Database, Tables } from "@/lib/supabase/database.types";
-import { MAX_ROWS_PER_REQUEST, readAllPages, type PagedRows } from "@/lib/supabase/paging";
+import { MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
 
 import type { AchievementEvent, EarnedAchievement, MetricReading } from "./evaluate";
 
@@ -159,10 +159,21 @@ export async function loadEarnedIds(db: Db, workspaceId: string, projectId: stri
   return new Set(rows.map((row) => row.achievement_id));
 }
 
+/** Two rows of one keyset read in its order, `key` (a day or an instant) and then `id`. */
+function keysetOrder<Row extends Readonly<{ id: string }>>(key: (row: Row) => string | number): (a: Row, b: Row) => number {
+  return (a, b) => {
+    const left = key(a);
+    const right = key(b);
+    if (left !== right) return left < right ? -1 : 1;
+    return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+  };
+}
+
 /**
  * Every retained event of `typeIds` from the accounts, up to `now`, oldest first (occurred_at,
  * then id). All of them, not a rolling window, so a 10th event stays provable after it leaves any
- * 30 day metric.
+ * 30 day metric. The accounts are read in lists of ID_FILTER_CHUNK_SIZE (`readAllByIdChunks`), so
+ * no request URL outgrows the gateway's limit, and their events merged in that order under one cap.
  *
  * Keyset paging: each page after the first starts at `occurred_at >= cursor`, an index bound, so a
  * deep page costs what the first does. Measured for #413 (1M events from one account, 200 from
@@ -175,21 +186,25 @@ export async function loadEvents(
   input: Readonly<{ workspaceId: string; accountIds: readonly string[]; typeIds: readonly string[]; now: Date }>,
 ): Promise<AchievementEvent[]> {
   type EventRow = Pick<Tables<"activity_events">, "id" | "type_id" | "occurred_at">;
-  const { rows, complete } = await readAllAfter<EventRow>(async (after, limit) => {
-    let query = db
-      .from("activity_events")
-      .select("id, type_id, occurred_at")
-      .eq("workspace_id", input.workspaceId)
-      .in("external_account_id", [...input.accountIds])
-      .in("type_id", [...input.typeIds])
-      .lte("occurred_at", input.now.toISOString());
-    // The `gte` is the index bound the scan starts from; the `or` then drops the rows at the
-    // cursor's own instant that were already read.
-    if (after !== null) query = query.gte("occurred_at", after.occurred_at).or(afterCursorFilter("occurred_at", [after.occurred_at, after.id]));
-    const { data, error } = await query.order("occurred_at", { ascending: true }).order("id", { ascending: true }).limit(limit);
-    if (error) throw new Error("Failed to load events for achievements", { cause: error });
-    return data;
-  }, EVENTS_MAX_ROWS);
+  const readOf = (accountIds: readonly string[]) =>
+    readAllAfter<EventRow>(async (after, limit) => {
+      let query = db
+        .from("activity_events")
+        .select("id, type_id, occurred_at")
+        .eq("workspace_id", input.workspaceId)
+        .in("external_account_id", accountIds)
+        .in("type_id", [...input.typeIds])
+        .lte("occurred_at", input.now.toISOString());
+      // The `gte` is the index bound the scan starts from; the `or` then drops the rows at the
+      // cursor's own instant that were already read.
+      if (after !== null) query = query.gte("occurred_at", after.occurred_at).or(afterCursorFilter("occurred_at", [after.occurred_at, after.id]));
+      const { data, error } = await query.order("occurred_at", { ascending: true }).order("id", { ascending: true }).limit(limit);
+      if (error) throw new Error("Failed to load events for achievements", { cause: error });
+      return data;
+    }, EVENTS_MAX_ROWS);
+  // Instants compared as instants, not as text, whatever offset or fraction digits they are written with.
+  const oldestFirst = keysetOrder<EventRow>((row) => Date.parse(row.occurred_at));
+  const { rows, complete } = await readAllByIdChunks(input.accountIds, readOf, oldestFirst, EVENTS_MAX_ROWS);
   if (!complete) log.warn("achievements.events_truncated", { workspaceId: input.workspaceId, rows: rows.length });
   return rows.map((row) => ({ typeId: row.type_id, occurredAt: new Date(row.occurred_at) }));
 }
@@ -197,6 +212,7 @@ export async function loadEvents(
 /**
  * Every retained reading of `metricKeys` from the accounts, oldest day first (snapshot_date, then
  * id), so a read cut at the bound drops the newest days of every account rather than whole accounts.
+ * The accounts are read in lists of ID_FILTER_CHUNK_SIZE (`readAllByIdChunks`), as in `loadEvents`.
  *
  * Index: usage_snapshots_account_metric_date_key (external_account_id, metric_key, snapshot_date),
  * one range per account and metric, starting at `snapshot_date >= cursor` after the first page. Its
@@ -211,19 +227,22 @@ export async function loadReadings(
     Tables<"usage_snapshots">,
     "id" | "external_account_id" | "metric_key" | "snapshot_date" | "value" | "retrieved_at" | "point_at" | "period_start"
   >;
-  const { rows, complete } = await readAllAfter<ReadingRow>(async (after, limit) => {
-    let query = db
-      .from("usage_snapshots")
-      .select("id, external_account_id, metric_key, snapshot_date, value, retrieved_at, point_at, period_start")
-      .eq("workspace_id", input.workspaceId)
-      .in("external_account_id", [...input.accountIds])
-      .in("metric_key", [...input.metricKeys])
-      .not("value", "is", null);
-    if (after !== null) query = query.gte("snapshot_date", after.snapshot_date).or(afterCursorFilter("snapshot_date", [after.snapshot_date, after.id]));
-    const { data, error } = await query.order("snapshot_date", { ascending: true }).order("id", { ascending: true }).limit(limit);
-    if (error) throw new Error("Failed to load metric readings for achievements", { cause: error });
-    return data;
-  }, READINGS_MAX_ROWS);
+  const readOf = (accountIds: readonly string[]) =>
+    readAllAfter<ReadingRow>(async (after, limit) => {
+      let query = db
+        .from("usage_snapshots")
+        .select("id, external_account_id, metric_key, snapshot_date, value, retrieved_at, point_at, period_start")
+        .eq("workspace_id", input.workspaceId)
+        .in("external_account_id", accountIds)
+        .in("metric_key", [...input.metricKeys])
+        .not("value", "is", null);
+      if (after !== null) query = query.gte("snapshot_date", after.snapshot_date).or(afterCursorFilter("snapshot_date", [after.snapshot_date, after.id]));
+      const { data, error } = await query.order("snapshot_date", { ascending: true }).order("id", { ascending: true }).limit(limit);
+      if (error) throw new Error("Failed to load metric readings for achievements", { cause: error });
+      return data;
+    }, READINGS_MAX_ROWS);
+  const oldestDayFirst = keysetOrder<ReadingRow>((row) => row.snapshot_date);
+  const { rows, complete } = await readAllByIdChunks(input.accountIds, readOf, oldestDayFirst, READINGS_MAX_ROWS);
   if (!complete) log.warn("achievements.readings_truncated", { workspaceId: input.workspaceId, rows: rows.length });
   return rows.flatMap((row) =>
     row.value === null
