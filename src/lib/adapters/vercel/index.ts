@@ -242,11 +242,204 @@ function minorUnits(value: Decimal, endpoint: string): number {
   }
 }
 
+const DAY_MS = 86_400_000;
+
+/**
+ * Vercel's billing day. Every charge row covers one day from midnight in America/Los_Angeles, so
+ * it starts at 07:00 or 08:00 UTC and lasts 23, 24, or 25 hours across a daylight saving change
+ * (List FOCUS billing charges, `ChargePeriodStart`, checked 2026-12-01). A past day is stored under
+ * its Los Angeles date: Los Angeles day D overlaps UTC day D for 16 or 17 of its hours (#707).
+ */
+const billingDayFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Los_Angeles",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+/** The Los Angeles date (`YYYY-MM-DD`) of an instant, and whether the instant is that date's midnight. */
+function billingDateOf(at: Date): Readonly<{ date: string; midnight: boolean }> {
+  const parts = billingDayFormat.formatToParts(at);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((entry) => entry.type === type)?.value ?? "";
+  return {
+    date: `${part("year")}-${part("month")}-${part("day")}`,
+    midnight: part("hour") === "00" && part("minute") === "00" && part("second") === "00" && at.getUTCMilliseconds() === 0,
+  };
+}
+
+function isoDate(atMs: number): string {
+  return new Date(atMs).toISOString().slice(0, 10);
+}
+
+function dateStartMs(date: string): number {
+  return Date.parse(`${date}T00:00:00.000Z`);
+}
+
+/** The billing date a row is for, or null when its charge period is not exactly one Vercel billing day. */
+function billingDateOfCharge(charge: BillingCharge): string | null {
+  const start = billingDateOf(charge.ChargePeriodStart);
+  const end = billingDateOf(charge.ChargePeriodEnd);
+  return start.midnight && end.midnight && end.date === isoDate(dateStartMs(start.date) + DAY_MS) ? start.date : null;
+}
+
+/** One billing read over `[from, to)`, its JSONL lines parsed by `fetchJson` like any JSON body. */
+function readCharges(scope: VercelScope, input: SyncInput, ctx: OAuthContext, from: Date, to: Date): Promise<BillingCharge[]> {
+  const url = apiUrl(CHARGES_PATH, scope, { from: from.toISOString(), to: to.toISOString() });
+  return fetchJson({ ...ctx, fetch: jsonLinesAsArray(ctx.fetch) }, url, { headers: authorization(input.credential) }, BillingChargesSchema);
+}
+
+/** The USD rows; anything else is never summed as dollars (the schema enum is USD only). */
+function usdCharges(charges: readonly BillingCharge[], ctx: OAuthContext): BillingCharge[] {
+  const usd = charges.filter((charge) => charge.BillingCurrency === BILLING_CURRENCY);
+  if (usd.length < charges.length) {
+    ctx.logger.warn("vercel.billing.non_usd_rows_skipped", { count: charges.length - usd.length });
+  }
+  return usd;
+}
+
+type ChargesByCategory = Map<BillingCharge["ChargeCategory"], Decimal[]>;
+
+/** The rows of each billing date, and the date spans of rows that are not one billing day. */
+type BillingDays = Readonly<{
+  byDate: Map<string, ChargesByCategory>;
+  irregular: { first: string; last: string }[];
+}>;
+
+/**
+ * Files the rows of one response by billing date, keeping only the dates in `[fromDate, toDate)`
+ * that response is read for, so a row two responses both return is counted once. A row that is
+ * not exactly one billing day keeps the dates its period touches, which are then left out.
+ */
+function fileByDate(days: BillingDays, charges: readonly BillingCharge[], fromDate: string, toDate: string): void {
+  for (const charge of charges) {
+    const date = billingDateOfCharge(charge);
+    if (date === null) {
+      const first = billingDateOf(charge.ChargePeriodStart).date;
+      const last =
+        charge.ChargePeriodEnd > charge.ChargePeriodStart ? billingDateOf(new Date(charge.ChargePeriodEnd.getTime() - 1)).date : first;
+      if (first < toDate && last >= fromDate) days.irregular.push({ first, last });
+      continue;
+    }
+    if (date < fromDate || date >= toDate) continue;
+    let byCategory = days.byDate.get(date);
+    if (byCategory === undefined) {
+      byCategory = new Map();
+      days.byDate.set(date, byCategory);
+    }
+    const amounts = byCategory.get(charge.ChargeCategory);
+    if (amounts === undefined) byCategory.set(charge.ChargeCategory, [charge.BilledCost]);
+    else amounts.push(charge.BilledCost);
+  }
+}
+
+type BillingBase = Readonly<{
+  externalAccountId: string;
+  retrievedAt: Date;
+  provenance: Readonly<{ source: "provider_api"; endpoint: string }>;
+  currency: typeof BILLING_CURRENCY;
+  kind: "verified_spend";
+}>;
+
+/**
+ * One daily amount of the net total for each billing date in `[fromDate, toDate)`, summed exactly
+ * and rounded once as the month is. A date with no rows is 0, as an empty month is. Only the total:
+ * the usage, purchase, and tax parts are breakdowns of the total the batch reports live, which
+ * never get daily amounts (docs/adapters.md, "Past days on the first sync"). A date is left out,
+ * logged, and never fails the first sync when one of its rows is not one billing day, or a charge
+ * category or the net sums below zero: the month's rules would fail every retry of a first sync.
+ */
+function dailyTotals(days: BillingDays, fromDate: string, toDate: string, base: BillingBase, ctx: OAuthContext): AdapterMetric[] {
+  const { endpoint } = base.provenance;
+  const leftOut: Record<"nonDaily" | "negativeCategory" | "negativeTotal", string[]> = { nonDaily: [], negativeCategory: [], negativeTotal: [] };
+  const metrics: AdapterMetric[] = [];
+  for (let startMs = dateStartMs(fromDate); startMs < dateStartMs(toDate); startMs += DAY_MS) {
+    const date = isoDate(startMs);
+    if (days.irregular.some(({ first, last }) => first <= date && date <= last)) {
+      leftOut.nonDaily.push(date);
+      continue;
+    }
+    const byCategory = days.byDate.get(date);
+    const sumOf = (category: BillingCharge["ChargeCategory"]) => addDecimals(byCategory?.get(category) ?? []);
+    if (spendCategories.some(({ category }) => minorUnits(sumOf(category), endpoint) < 0)) {
+      leftOut.negativeCategory.push(date);
+      continue;
+    }
+    const amountMinor = minorUnits(addDecimals(chargeCategories.map(sumOf)), endpoint);
+    if (amountMinor < 0) {
+      leftOut.negativeTotal.push(date);
+      continue;
+    }
+    metrics.push({
+      ...base,
+      metricKey: TOTAL_METRIC_KEY,
+      label: "Vercel billed spend for one day",
+      amountMinor,
+      forDate: date,
+      timeframe: { type: "period", start: new Date(startMs), end: new Date(startMs + DAY_MS) },
+    });
+  }
+  if (leftOut.nonDaily.length > 0) {
+    ctx.logger.warn("vercel.billing.non_daily_rows", { rows: days.irregular.length, dates: leftOut.nonDaily });
+  }
+  if (leftOut.negativeCategory.length > 0) {
+    ctx.logger.warn("vercel.billing.negative_daily_category", { dates: leftOut.negativeCategory });
+  }
+  if (leftOut.negativeTotal.length > 0) {
+    ctx.logger.warn("vercel.billing.negative_daily_total", { dates: leftOut.negativeTotal });
+  }
+  return metrics;
+}
+
+/**
+ * The days before the month, read on an account's first sync only: `[backfillFrom, monthStart)`.
+ * Null when Vercel refuses it or answers with something a retry cannot change, which leaves those
+ * days out and keeps the month that was read.
+ */
+async function readEarlierCharges(
+  scope: VercelScope,
+  input: SyncInput,
+  ctx: OAuthContext,
+  from: Date,
+  to: Date,
+): Promise<BillingCharge[] | null> {
+  try {
+    return await readCharges(scope, input, ctx, from, to);
+  } catch (error) {
+    // Documented as "no billing costs exist for it in the requested range". The month request
+    // just succeeded for the same team, so the endpoint is enabled: every earlier day is 0.
+    if (error instanceof InvalidResponseError && error.status === 404) return [];
+    if (error instanceof PermissionMissingError) {
+      ctx.logger.warn("vercel.billing.backfill_refused", { status: error.status });
+      return null;
+    }
+    // A retry can clear a rate limit, an outage, or a timeout, and a revoked token fails every
+    // request: those fail the first sync, so it is retried with its backfill. Any other invalid
+    // response (a 400 or 410, a row the schema rejects) would fail every retry, and with it the
+    // deployments and the month.
+    if (error instanceof InvalidResponseError) {
+      ctx.logger.error("vercel.billing.backfill_invalid_response", {
+        status: error.status,
+        from: from.toISOString(),
+        to: to.toISOString(),
+      });
+      return null;
+    }
+    throw error;
+  }
+}
+
 /**
  * Month-to-date billed spend per charge category plus a net total. The window is the current UTC
  * calendar month up to the end of today: the integration scopes expose no billing cycle anchor,
  * and one month stays well inside the endpoint's one year maximum range.
  * Amounts are summed exactly and rounded once per metric, half to even (src/lib/money.ts).
+ * On an account's first sync (`input.backfillFrom`) it also states a daily amount of the net
+ * total for each day from `backfillFrom` to yesterday: this month's from the same response, the
+ * days before it from one more request (#707).
  * Returns a `PermissionMissingError` instead of metrics when the plan or role has no billing
  * access, so deployments still sync and the gap reaches `SyncResult.partialErrors`.
  */
@@ -264,19 +457,15 @@ async function syncBilling(
     });
   }
 
+  // One clock read for every reading, so each past day falls before the day its live reading is
+  // stored on even when the requests cross 00:00 UTC.
   const now = ctx.now();
   const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
-  const url = apiUrl(CHARGES_PATH, scope, { from: from.toISOString(), to: to.toISOString() });
 
   let charges: BillingCharge[];
   try {
-    charges = await fetchJson(
-      { ...ctx, fetch: jsonLinesAsArray(ctx.fetch) },
-      url,
-      { headers: authorization(input.credential) },
-      BillingChargesSchema,
-    );
+    charges = usdCharges(await readCharges(scope, input, ctx, from, to), ctx);
   } catch (error) {
     // Hobby plans and installers outside the billing roles get 403 here.
     if (error instanceof PermissionMissingError) {
@@ -289,54 +478,63 @@ async function syncBilling(
     throw error;
   }
 
-  const byCategory = new Map<BillingCharge["ChargeCategory"], Decimal[]>(
-    chargeCategories.map((category) => [category, []]),
-  );
-  let skippedRows = 0;
-  for (const charge of charges) {
-    // The schema enum is USD only; anything else is never summed as dollars.
-    if (charge.BillingCurrency !== BILLING_CURRENCY) {
-      skippedRows += 1;
-      continue;
-    }
-    byCategory.get(charge.ChargeCategory)?.push(charge.BilledCost);
-  }
-  if (skippedRows > 0) {
-    ctx.logger.warn("vercel.billing.non_usd_rows_skipped", { count: skippedRows });
-  }
+  // A row belongs to the month when its billing day starts in it: the previous month's last
+  // billing day runs into the 1st until 07:00 or 08:00 UTC, and is that month's daily amount on a
+  // first sync, so the month to date must not count it again. What that day gains after the old
+  // month's last read before 00:00 UTC on the 1st is in no reading on a later sync, and a first
+  // sync before that day ends stores it partial for good (#731).
+  const monthCharges = charges.filter((charge) => charge.ChargePeriodStart >= from);
+  const byCategory: ChargesByCategory = new Map(chargeCategories.map((category) => [category, []]));
+  for (const charge of monthCharges) byCategory.get(charge.ChargeCategory)?.push(charge.BilledCost);
 
   const sumOf = (category: BillingCharge["ChargeCategory"]): Decimal =>
     addDecimals(byCategory.get(category) ?? []);
 
   const base = {
-    timeframe: { type: "period", start: from, end: to },
     externalAccountId: input.externalAccountId,
     retrievedAt: now,
     provenance: { source: "provider_api", endpoint },
     currency: BILLING_CURRENCY,
     kind: "verified_spend",
   } as const;
+  const monthToDate = { ...base, timeframe: { type: "period", start: from, end: to } } as const;
 
   const metrics: AdapterMetric[] = spendCategories.map(({ category, metricKey, label }) => {
     const amountMinor = minorUnits(sumOf(category), endpoint);
     if (amountMinor < 0) {
       throw new InvalidResponseError(`${endpoint} returned a negative ${category} total`, { endpoint });
     }
-    return { ...base, metricKey, label, amountMinor };
+    return { ...monthToDate, metricKey, label, amountMinor };
   });
 
   const totalMinor = minorUnits(addDecimals(chargeCategories.map(sumOf)), endpoint);
   if (totalMinor < 0) {
-    // Credits exceeded charges; spend metrics cannot be negative, so the total is left out.
+    // Credits exceeded charges; spend metrics cannot be negative, so the total is left out, and
+    // with it every past day: a daily amount needs its key's live reading in the batch.
     ctx.logger.warn("vercel.billing.negative_total", { amountMinor: totalMinor });
-  } else {
-    metrics.push({
-      ...base,
-      metricKey: TOTAL_METRIC_KEY,
-      label: "Vercel billed spend, month to date",
-      amountMinor: totalMinor,
-    });
+    return metrics;
   }
+  metrics.push({
+    ...monthToDate,
+    metricKey: TOTAL_METRIC_KEY,
+    label: "Vercel billed spend, month to date",
+    amountMinor: totalMinor,
+  });
+  if (input.backfillFrom === undefined) return metrics;
+
+  const monthDate = isoDate(from.getTime());
+  const today = isoDate(now.getTime());
+  const days: BillingDays = { byDate: new Map(), irregular: [] };
+  const pastMonthFrom = input.backfillFrom > monthDate ? input.backfillFrom : monthDate;
+  fileByDate(days, monthCharges, pastMonthFrom, today);
+  let pastFrom = input.backfillFrom;
+  const backfillStart = new Date(dateStartMs(input.backfillFrom));
+  if (backfillStart < from) {
+    const earlier = await readEarlierCharges(scope, input, ctx, backfillStart, from);
+    if (earlier === null) pastFrom = pastMonthFrom;
+    else fileByDate(days, usdCharges(earlier, ctx), input.backfillFrom, monthDate);
+  }
+  metrics.push(...dailyTotals(days, pastFrom, today, base, ctx));
   return metrics;
 }
 

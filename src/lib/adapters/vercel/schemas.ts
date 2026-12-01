@@ -33,6 +33,9 @@ const DecimalAmountSchema = z.union([z.number(), z.string()]).transform((value, 
   }
 });
 
+/** ISO 8601 date-times. Vercel documents UTC; an explicit offset is the same instant either way. */
+const isoDateTime = z.iso.datetime({ offset: true }).transform((text) => new Date(text));
+
 /** `POST /v2/oauth/access_token`. No `expires_in` and no `refresh_token`: the token is long-lived. */
 export const TokenResponseSchema = z.object({
   token_type: z.string().min(1),
@@ -52,11 +55,17 @@ export const TeamSchema = z.object({
 
 export const chargeCategories = ["Usage", "Purchase", "Tax", "Credit", "Adjustment"] as const;
 
-/** One JSONL line from `GET /v1/billing/charges` (FOCUS v1.3). */
+/**
+ * One JSONL line from `GET /v1/billing/charges` (FOCUS v1.3). The charge period is one Vercel
+ * billing day, midnight to midnight in America/Los_Angeles (List FOCUS billing charges,
+ * `ChargePeriodStart`, checked 2026-12-01).
+ */
 export const BillingChargeSchema = z.object({
   BilledCost: DecimalAmountSchema,
   BillingCurrency: z.string().min(1),
   ChargeCategory: z.enum(chargeCategories),
+  ChargePeriodStart: isoDateTime,
+  ChargePeriodEnd: isoDateTime,
 });
 
 export const BillingChargesSchema = z.array(BillingChargeSchema);
