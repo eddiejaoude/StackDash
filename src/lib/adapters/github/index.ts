@@ -491,7 +491,7 @@ export const githubAdapter: ProviderAdapter = {
       // Personal billing endpoints accept only user tokens; installation tokens do not work there.
       token: installation.account.type === "Organization" ? installationToken : input.credential.accessToken,
       externalAccountId: input.externalAccountId,
-    });
+    }, input.backfillFrom);
 
     const metrics: AdapterMetric[] = [...billing.metrics, ...repositories.metrics];
     const events: ActivityEvent[] = repositories.events;
