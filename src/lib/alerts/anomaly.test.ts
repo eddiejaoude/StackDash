@@ -441,7 +441,7 @@ describe("checkedRows", () => {
     ]);
   });
 
-  it("drops a finished day whose day a first sync's daily amount of the same account and currency holds, and keeps another account's", () => {
+  it("drops a finished day whose day a first sync's daily amount of the same account, kind, and currency holds, and keeps any other", () => {
     const syncedAt = `${addUtcDays(DATE, 5)}T09:00:00.000Z`;
     // What `github.spend.actions` gained on DATE, stated on a first sync five days later.
     const dailyAmount = row({
@@ -456,8 +456,11 @@ describe("checkedRows", () => {
     const finishedDay = { ...dailyAmount, snapshot_date: addUtcDays(DATE, 1), metric_key: "github.daily_spend.actions" };
     const otherAccount = { ...finishedDay, external_account_id: "a0000000-0000-4000-8000-000000000002" };
     const otherCurrency = { ...finishedDay, currency: "EUR" };
-    const kept = checkedRows([dailyAmount, finishedDay, otherAccount, otherCurrency], declaredProjectedSpend, declaredDailyTotals);
-    expect(kept).toEqual([dailyAmount, otherAccount, otherCurrency]);
+    const otherKind = { ...finishedDay, metric_key: "github.daily_spend.packages", kind: "estimated_spend" as const };
+    // A usage quantity over the same day has no currency, so no daily amount of money holds it.
+    const usage = { ...finishedDay, metric_key: "github.usage.actions.minutes", kind: "usage" as const, amount_minor: null, currency: null, value: 90, unit: "minutes" };
+    const kept = checkedRows([dailyAmount, finishedDay, otherAccount, otherCurrency, otherKind, usage], declaredProjectedSpend, declaredDailyTotals);
+    expect(kept).toEqual([dailyAmount, otherAccount, otherCurrency, otherKind, usage]);
   });
 
   it("leaves a declared projection out, so alert settings never offers to mute it (#223)", () => {
