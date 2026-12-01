@@ -34,8 +34,9 @@ import { ForbiddenError } from "@/lib/workspaces/permissions";
 // The code exchange and account listing (up to 15 s each, the adapter timeout), then automatic
 // webhook setup after consent: up to about 19 s waiting for the credential refresh lock (#496), a
 // refresh, and the provider calls, 15 s each at worst, up to 100 of them 5 at a time for GitLab's
-// per-project setup. 300 s is Vercel's default and the Hobby maximum
-// (https://vercel.com/docs/functions/limitations); see the connection page for the same bound.
+// per-project setup, which starts none 225 s after it began (#534). 300 s is Vercel's default and
+// the Hobby maximum (https://vercel.com/docs/functions/limitations); see the connection page for
+// the same bound.
 export const maxDuration = 300;
 
 /**

@@ -56,10 +56,12 @@ export const metadata: Metadata = { title: "Connection" };
 // For this page's Server Actions (Next reads it from the page). A single webhook's disconnect or
 // delete waits up to about 19 s for the credential refresh lock (#496), then refreshes, deletes the
 // webhook, and revokes, up to 15 s each (the adapter timeout): about 64 s; automatic setup is the
-// same order. GitLab's per-project setup and removal (#428) add up to 100 project calls, 5 at a
-// time, so a run where every call hits the timeout needs about 350 s. 300 s is Vercel's default and
-// the Hobby maximum (https://vercel.com/docs/functions/limitations): stated here so a platform with
-// a lower default does not cut a disconnect off after its endpoint row is already deleted.
+// same order. GitLab's per-project setup and removal (#428) make up to 100 project calls, 5 at a
+// time, and start none 225 s after they began (REQUEST_BUDGET_MS in
+// src/lib/connections/webhook-setup.ts, #534), so with the calls in flight and the revoke they end
+// within this. 300 s is Vercel's default and the Hobby maximum
+// (https://vercel.com/docs/functions/limitations): stated here so a platform with a lower default
+// does not cut a disconnect off partway.
 export const maxDuration = 300;
 
 // Every section renders inside its own Suspense boundary so navigating between sections
@@ -85,7 +87,8 @@ async function ConnectionContent({
   // The fake provider is absent from the registry when its flag is off; its rows still render.
   const adapter = availableProviders().find((candidate) => candidate.id === connection.provider);
   const revoked = connection.status === "revoked";
-  // Disconnecting deletes the endpoint, so a disconnected connection has no webhook to show.
+  // A disconnected connection has no webhook to show: disconnecting deletes the endpoint, or keeps
+  // it only to record GitLab webhooks it could not delete (#534), which its message named.
   const webhookSetup = adapter === undefined || revoked ? null : connectionWebhookSetup(adapter);
   const [accounts, projects, webhook, endpointCount, origin] = await Promise.all([
     listExternalAccounts(workspace.id, connection.id),
