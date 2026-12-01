@@ -2,12 +2,14 @@
 -- usage_snapshot_monthly_latest returns each account's latest row per metric, currency or unit,
 -- and UTC month from p_since, whatever the number of daily rows behind it: just under, at, and over
 -- the 10,000 row cap the snapshot read used to stop at, every month is there and the newest row of
--- each month is the one returned. A non-member reads nothing.
+-- each month is the one returned. Since 20261201200000_backfilled_past_days.sql (#706) it also
+-- returns every daily amount a first sync stored, so a backfilled month can be summed. A
+-- non-member reads nothing.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(17);
+select plan(21);
 
 -- Fixtures as postgres: a member and an outsider, one workspace with two accounts.
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
@@ -33,7 +35,9 @@ values
   ('b31700e1-0000-4000-8000-000000000000', 'b31700a0-0000-4000-8000-000000000000',
    'b31700c0-0000-4000-8000-000000000000', 'ext-monthly-busy', 'Busy account', 'team'),
   ('b31700e2-0000-4000-8000-000000000000', 'b31700a0-0000-4000-8000-000000000000',
-   'b31700c0-0000-4000-8000-000000000000', 'ext-monthly-money', 'Money account', 'team');
+   'b31700c0-0000-4000-8000-000000000000', 'ext-monthly-money', 'Money account', 'team'),
+  ('b31700e3-0000-4000-8000-000000000000', 'b31700a0-0000-4000-8000-000000000000',
+   'b31700c0-0000-4000-8000-000000000000', 'ext-monthly-backfilled', 'Backfilled account', 'team');
 
 -- The busy account: 27 usage metrics, one row a day each, filled day by day from 2025-11-01 (row i
 -- is metric i % 27 on day i / 27). 9,999 rows end on 2026-11-06 with metric 8, so metrics 9 to 26
@@ -79,6 +83,39 @@ values
    'fake.spend.month', 'verified_spend', 'Spend this month', '2026-10-20', 300, 'EUR', '2026-10-20T06:00:00Z', '2026-10-20T06:00:00Z', 'provider_api'),
   ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e2-0000-4000-8000-000000000000',
    'fake.spend.month', 'verified_spend', 'Spend this month', '2026-10-31', 400, 'EUR', '2026-10-31T06:00:00Z', '2026-10-31T06:00:00Z', 'provider_api');
+
+-- The backfilled account, first read live at 09:00 on 2026-11-02 (#706). That first sync stored what
+-- its month to date spend gained on each day from 2026-09-28 to 2026-11-01 (daily amounts), a star
+-- count at noon on 2026-10-10 and 2026-10-15 (points), and the signups of 2026-10-19 and 2026-10-20
+-- as they would have been read on the day after each (finished days). Live readings on 2026-11-02
+-- and 2026-11-03.
+insert into public.usage_snapshots (workspace_id, connection_id, external_account_id, metric_key, kind, label,
+  snapshot_date, amount_minor, currency, period_start, period_end, retrieved_at, provenance_source)
+select 'b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+  'fake.spend.month', 'verified_spend', 'Spend this month', d::date, 100, 'USD',
+  d::timestamp at time zone 'UTC', (d::date + 1)::timestamp at time zone 'UTC', '2026-11-02T09:00:00Z', 'provider_api'
+from generate_series('2026-09-28'::date, '2026-11-01'::date, '1 day') d;
+insert into public.usage_snapshots (workspace_id, connection_id, external_account_id, metric_key, kind, label,
+  snapshot_date, amount_minor, currency, value, unit, point_at, period_start, period_end, retrieved_at, provenance_source)
+values
+  ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+   'fake.spend.month', 'verified_spend', 'Spend this month', '2026-11-02', 200, 'USD', null, null, null,
+   '2026-11-01T00:00:00Z', '2026-11-02T09:00:00Z', '2026-11-02T09:00:00Z', 'provider_api'),
+  ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+   'fake.spend.month', 'verified_spend', 'Spend this month', '2026-11-03', 300, 'USD', null, null, null,
+   '2026-11-01T00:00:00Z', '2026-11-03T09:00:00Z', '2026-11-03T09:00:00Z', 'provider_api'),
+  ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+   'fake.stars.count', 'usage', 'Stars', '2026-10-10', null, null, 10, 'stars', '2026-10-10T12:00:00Z',
+   null, null, '2026-11-02T09:00:00Z', 'provider_api'),
+  ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+   'fake.stars.count', 'usage', 'Stars', '2026-10-15', null, null, 12, 'stars', '2026-10-15T12:00:00Z',
+   null, null, '2026-11-02T09:00:00Z', 'provider_api'),
+  ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+   'fake.signups.daily', 'usage', 'Signups', '2026-10-20', null, null, 3, 'signups', null,
+   '2026-10-19T00:00:00Z', '2026-10-20T00:00:00Z', '2026-11-02T09:00:00Z', 'provider_api'),
+  ('b31700a0-0000-4000-8000-000000000000', 'b31700c0-0000-4000-8000-000000000000', 'b31700e3-0000-4000-8000-000000000000',
+   'fake.signups.daily', 'usage', 'Signups', '2026-10-21', null, null, 4, 'signups', null,
+   '2026-10-20T00:00:00Z', '2026-10-21T00:00:00Z', '2026-11-02T09:00:00Z', 'provider_api');
 
 -- ---------------------------------------------------------------------------
 -- Shape: security definer with an empty search_path, members only.
@@ -176,6 +213,54 @@ select results_eq(
   $$,
   $$ values ('2026-10-31'::date) $$,
   'usage_snapshot_monthly_latest: a month that starts before p_since keeps only the rows from p_since');
+
+-- ---------------------------------------------------------------------------
+-- A first sync's daily amounts (#706).
+-- ---------------------------------------------------------------------------
+select results_eq(
+  $$
+    select to_char(l.snapshot_date, 'YYYY-MM') as month, count(*)::int, min(l.snapshot_date), max(l.snapshot_date), sum(l.amount_minor)::int
+    from public.usage_snapshot_monthly_latest('b31700a0-0000-4000-8000-000000000000', '2025-11-01') l
+    where l.external_account_id = 'b31700e3-0000-4000-8000-000000000000' and l.metric_key = 'fake.spend.month'
+    group by 1
+    order by 1
+  $$,
+  $$
+    values
+      ('2026-09', 3, '2026-09-28'::date, '2026-09-30'::date, 300),
+      ('2026-10', 31, '2026-10-01'::date, '2026-10-31'::date, 3100),
+      ('2026-11', 2, '2026-11-01'::date, '2026-11-03'::date, 400)
+  $$,
+  'usage_snapshot_monthly_latest: every daily amount comes back beside each month''s latest live row');
+
+select results_eq(
+  $$
+    select l.metric_key, l.snapshot_date
+    from public.usage_snapshot_monthly_latest('b31700a0-0000-4000-8000-000000000000', '2025-11-01') l
+    where l.external_account_id = 'b31700e3-0000-4000-8000-000000000000' and l.metric_key <> 'fake.spend.month'
+    order by 1, 2
+  $$,
+  $$ values ('fake.signups.daily', '2026-10-21'::date), ('fake.stars.count', '2026-10-15'::date) $$,
+  'usage_snapshot_monthly_latest: a past point or finished day is not a daily amount, so only its month''s latest comes back');
+
+select is(
+  (
+    select count(*)::int
+    from public.usage_snapshot_monthly_latest('b31700a0-0000-4000-8000-000000000000', '2026-10-15') l
+    where l.external_account_id = 'b31700e3-0000-4000-8000-000000000000' and l.metric_key = 'fake.spend.month'
+  ),
+  19,
+  'usage_snapshot_monthly_latest: daily amounts before p_since stay out (2026-10-15 to 2026-11-01, and 2026-11-03)');
+
+select is(
+  (
+    select count(*)::int
+    from public.usage_snapshot_monthly_latest('b31700a0-0000-4000-8000-000000000000', '2025-11-01') l
+    where l.external_account_id = 'b31700e3-0000-4000-8000-000000000000'
+      and l.snapshot_date = '2026-11-02'
+  ),
+  0,
+  'usage_snapshot_monthly_latest: a live row that is not its month''s latest still does not come back');
 
 -- A session time zone far from UTC does not move rows between months.
 set local timezone to 'Pacific/Kiritimati';
