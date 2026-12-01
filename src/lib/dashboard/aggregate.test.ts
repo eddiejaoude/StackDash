@@ -614,11 +614,11 @@ describe("allowancesToWatch (#675)", () => {
     period: null,
     resetsAt: null,
   });
-  const summary = (connectionId: string, provider: ProviderId, allowances: Allowance[]): ProviderSummary => ({
+  const summary = (connectionId: string, provider: ProviderId, allowances: Allowance[], simulated = false): ProviderSummary => ({
     connectionId,
     provider,
     name: `Connection ${connectionId}`,
-    simulated: false,
+    simulated,
     status: "active",
     lastSyncedAt: null,
     lastSyncRequestedAt: null,
@@ -639,9 +639,22 @@ describe("allowancesToWatch (#675)", () => {
       summary("c2", "github", [allowance("c", 110), allowance("d", 60)]),
     ];
     expect(allowancesToWatch(byProvider)).toEqual([
-      { connectionId: "c2", provider: "github", name: "Connection c2", allowance: allowance("c", 110) },
-      { connectionId: "c1", provider: "vercel", name: "Connection c1", allowance: allowance("b", 90) },
-      { connectionId: "c2", provider: "github", name: "Connection c2", allowance: allowance("d", 60) },
+      { provider: "github", simulated: false, allowance: allowance("c", 110) },
+      { provider: "vercel", simulated: false, allowance: allowance("b", 90) },
+      { provider: "github", simulated: false, allowance: allowance("d", 60) },
+    ]);
+  });
+
+  it("marks each entry with whether its own connection is simulated, so a mixed list can badge just those", () => {
+    const byProvider = [
+      summary("c1", "vercel", [allowance("a", 70)], true),
+      summary("c2", "github", [allowance("b", 80)]),
+      summary("c3", "github", [allowance("c", 60)], true),
+    ];
+    expect(allowancesToWatch(byProvider).map(({ allowance: { key }, simulated }) => ({ key, simulated }))).toEqual([
+      { key: "b", simulated: false },
+      { key: "a", simulated: true },
+      { key: "c", simulated: true },
     ]);
   });
 

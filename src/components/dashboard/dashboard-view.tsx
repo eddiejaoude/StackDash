@@ -381,7 +381,7 @@ export function DashboardView({
           No description, because one more line pushes the cards' last line below that fold. */}
       {watched.length === 0 ? null : (
         <Section title="Allowances closest to their limit">
-          <AllowancesToWatch entries={watched} quotaProjections={projections.quotas} now={now} />
+          <AllowancesToWatch entries={watched} quotaProjections={projections.quotas} now={now} markSimulated={markSimulated} />
         </Section>
       )}
 

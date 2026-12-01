@@ -505,8 +505,11 @@ export function percentUsed(included: QuantityValue | null, used: QuantityValue 
   return (used.value / included.value) * 100;
 }
 
-/** One allowance with the connection it belongs to, for a list that mixes connections (#675). */
-export type AllowanceToWatch = Readonly<{ connectionId: string; provider: ProviderId; name: string; allowance: Allowance }>;
+/**
+ * One allowance with the provider it comes from and whether the simulator made its connection, for
+ * a list that mixes connections (#675). `Allowance.key` already tells connections apart.
+ */
+export type AllowanceToWatch = Readonly<{ provider: ProviderId; simulated: boolean; allowance: Allowance }>;
 
 /**
  * The `limit` allowances closest to their limit across every connection in view, highest percent
@@ -515,9 +518,9 @@ export type AllowanceToWatch = Readonly<{ connectionId: string; provider: Provid
  */
 export function allowancesToWatch(byProvider: readonly ProviderSummary[], limit = 3): AllowanceToWatch[] {
   return byProvider
-    .flatMap(({ connectionId, provider, name, allowances }) =>
+    .flatMap(({ provider, simulated, allowances }) =>
       allowances.flatMap((allowance) =>
-        allowance.percentUsed === null ? [] : [{ percent: allowance.percentUsed, entry: { connectionId, provider, name, allowance } }],
+        allowance.percentUsed === null ? [] : [{ percent: allowance.percentUsed, entry: { provider, simulated, allowance } }],
       ),
     )
     .sort((a, b) => b.percent - a.percent)

@@ -61,20 +61,22 @@ function QuantityCell({ label, valueKey, value }: { label: string; valueKey: str
 
 /**
  * One allowance: its included, used, and remaining quantities, the percent used with its bar, and
- * the quota projection. Inside a provider card it sits under the card's h4 "Allowances". Given its
- * `provider`, it stands on its own under a section's h2 (#675), so it shows the provider's mark and
- * name beside its title, and its heading is an h3, keeping the headings in order.
+ * the quota projection. Inside a provider card it sits under the card's h4 "Allowances" and shares
+ * that card's "Simulated" badge. Given `standalone`, it stands on its own under a section's h2
+ * (#675), so it shows the provider's mark and name beside its title, its heading is an h3, keeping
+ * the headings in order, and it carries its own "Simulated" badge when `standalone.simulated`.
  */
 export function AllowanceCard({
   allowance,
   quota,
   now,
-  provider,
+  standalone,
 }: {
   allowance: Allowance;
   quota: QuotaProjection | undefined;
   now: Date;
-  provider?: ProviderId;
+  /** `simulated` shows the badge, so the caller has already applied the page's `markSimulated` (#269). */
+  standalone?: Readonly<{ provider: ProviderId; simulated: boolean }>;
 }) {
   const titleId = useId();
   const parts = [allowance.included, allowance.used, allowance.remaining].filter((value) => value !== null);
@@ -89,7 +91,7 @@ export function AllowanceCard({
     <li>
       <article aria-labelledby={titleId} className="relative isolate h-full rounded-lg border border-line bg-panel-raised p-4">
         <ArrivalCard values={allowanceValues(allowance)} label={`${allowance.label} for ${allowance.accountName}`}>
-          {provider === undefined ? (
+          {standalone === undefined ? (
             <>
               <h5 id={titleId} className="text-sm font-semibold">
                 {allowance.label}
@@ -98,13 +100,16 @@ export function AllowanceCard({
             </>
           ) : (
             <header className="flex items-start gap-3">
-              <ProviderMark provider={provider} size="sm" />
+              <ProviderMark provider={standalone.provider} size="sm" />
               <div className="min-w-0">
-                <h3 id={titleId} className="text-sm font-semibold">
-                  {allowance.label}
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 id={titleId} className="text-sm font-semibold">
+                    {allowance.label}
+                  </h3>
+                  {standalone.simulated ? <SimulatedBadge /> : null}
+                </div>
                 <p className="text-xs text-muted">
-                  {providerName(provider)}. {allowance.accountName}
+                  {providerName(standalone.provider)}. {allowance.accountName}
                 </p>
               </div>
             </header>

@@ -1,6 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Locator } from "@playwright/test";
 
+import { SIMULATED_SCOPE } from "../src/lib/adapters/simulated/marker";
 import type { Database } from "../src/lib/supabase/database.types";
 
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
@@ -844,6 +845,54 @@ async function seedAllowancesToWatch(workspace: TestWorkspace): Promise<void> {
   if (error) throw new Error(`Seeding snapshots failed (code ${error.code}).`);
 }
 
+/**
+ * A connection the simulator made (its granted scopes are `SIMULATED_SCOPE`), synced ten minutes
+ * ago, with one allowance this month: 95 of 100 build minutes. Beside `seedAllowancesToWatch`'s real
+ * GitHub organization it ranks second, between premium requests at 110 and packages storage at 90.
+ */
+async function seedSimulatedAllowance(workspace: TestWorkspace): Promise<void> {
+  const admin = adminClient();
+  const now = new Date();
+  const fresh = new Date(now.getTime() - HOUR_MS / 6).toISOString();
+  const { data: connection, error: connectionError } = await admin
+    .from("connections")
+    .insert({
+      workspace_id: workspace.id,
+      provider: "fake",
+      status: "active",
+      granted_at: now.toISOString(),
+      granted_scopes: [SIMULATED_SCOPE],
+      display_name: "Simulated billing account",
+      poll_interval_seconds: 3_600,
+      last_synced_at: fresh,
+      next_sync_at: notDueForAMonth(),
+    })
+    .select("id")
+    .single();
+  if (connectionError) throw new Error(`Seeding a connection failed (code ${connectionError.code}).`);
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .insert({ workspace_id: workspace.id, connection_id: connection.id, external_id: "acct_simulated", display_name: "Simulated team", kind: "account" })
+    .select("id")
+    .single();
+  if (accountError) throw new Error(`Seeding an account failed (code ${accountError.code}).`);
+  const reading = {
+    workspace_id: workspace.id,
+    connection_id: connection.id,
+    external_account_id: account.id,
+    snapshot_date: now.toISOString().slice(0, 10),
+    period_start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString(),
+    period_end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString(),
+    retrieved_at: fresh,
+    provenance_source: "provider_api",
+  } as const;
+  const { error } = await admin.from("usage_snapshots").insert([
+    { ...reading, metric_key: "fake.build.included", kind: "included_allowance", label: "Build minutes included", value: 100, unit: "minutes" },
+    { ...reading, metric_key: "fake.build.used", kind: "usage", label: "Build minutes used", value: 95, unit: "minutes" },
+  ]);
+  if (error) throw new Error(`Seeding snapshots failed (code ${error.code}).`);
+}
+
 ownerTest.describe("dashboard allowances closest to their limit", () => {
   ownerTest("lists the three nearest their limit above the fold at 1366 by 900, ahead of the headline", async ({ page }) => {
     const workspace = await createTestWorkspace("Dashboard allowances");
@@ -907,6 +956,44 @@ ownerTest.describe("dashboard allowances closest to their limit", () => {
       await expect(page.getByRole("navigation", { name: "Headline window" }).getByRole("link").first()).toBeFocused();
     } finally {
       await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("badges a simulated allowance beside real ones, and leaves it to the page notice when all are simulated", async ({ page }) => {
+    const mixed = await createTestWorkspace("Dashboard allowances mixed");
+    const simulated = await createTestWorkspace("Dashboard allowances simulated");
+    try {
+      await seedAllowancesToWatch(mixed);
+      await seedSimulatedAllowance(mixed);
+      await seedSimulatedAllowance(simulated);
+
+      // Real and simulated connections in view: no page notice, so the simulated allowance says it
+      // is simulated on its own card, and the real ones beside it do not (#131, #269).
+      await page.goto(`/w/${mixed.slug}/dashboard`);
+      const watch = page.getByRole("region", { name: "Allowances closest to their limit" });
+      await expect(watch.getByRole("heading", { level: 3 })).toHaveText([
+        "Premium requests included",
+        "Build minutes included",
+        "Packages storage included",
+      ]);
+      await expect(page.getByRole("region", { name: "Simulated data" })).toHaveCount(0);
+      const cards = watch.getByRole("article");
+      await expect(cards.nth(1)).toContainText("Example provider. Simulated team");
+      await expect(cards.nth(1).getByText("Simulated", { exact: true })).toBeVisible();
+      await expect(cards.nth(0).getByText("Simulated", { exact: true })).toHaveCount(0);
+      await expect(cards.nth(2).getByText("Simulated", { exact: true })).toHaveCount(0);
+      await expect(watch.getByText("Simulated", { exact: true })).toHaveCount(1);
+
+      // Every connection in view simulated: the page says so once, and the card adds no badge.
+      await page.goto(`/w/${simulated.slug}/dashboard`);
+      await expect(page.getByRole("region", { name: "Simulated data" })).toContainText("Every connection in view is simulated");
+      const only = page.getByRole("region", { name: "Allowances closest to their limit" }).getByRole("article");
+      await expect(only).toHaveCount(1);
+      await expect(only).toHaveAccessibleName("Build minutes included");
+      await expect(only.getByText("Simulated", { exact: true })).toHaveCount(0);
+    } finally {
+      await deleteTestWorkspace(mixed);
+      await deleteTestWorkspace(simulated);
     }
   });
 });
