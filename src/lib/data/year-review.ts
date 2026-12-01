@@ -22,8 +22,16 @@ export async function loadYearReview(workspaceId: string, year: number, now: Dat
  * True when the workspace stores at least one activity event or usage snapshot dated in `year`, so
  * the dashboard offers the year in review only once it has something to show (#704). The year runs
  * from 1 January 00:00 UTC up to the next, like `hasYearStarted` and `isYearComplete`. Each read
- * asks for one row: activity_events_workspace_timeline_idx and usage_snapshots_workspace_date_idx
- * find it without reading the year. Reads run as the signed-in member, as `loadYearReview` does.
+ * asks for one row. Reads run as the signed-in member, as `loadYearReview` does.
+ *
+ * Measured with `explain (analyze, buffers)` as a member, with 1,012,983 events and 574,065
+ * snapshots across 203 workspaces: every read, a hit or a miss (a workspace with no rows, or rows
+ * only in the year before), custom or generic plan, is an index range scan on
+ * activity_events_workspace_timeline_idx (index only) or usage_snapshots_workspace_date_idx with
+ * the workspace and both year bounds as index conditions, in 0.07 to 1.3 ms. On a few thousand rows
+ * the planner may pick a sequential scan instead, which costs nothing at that size. An `order by`
+ * on the date is not needed for the index and made the small-table snapshot read worse, so there
+ * is none.
  */
 export async function hasYearData(workspaceId: string, year: number): Promise<boolean> {
   const supabase = await createClient();
