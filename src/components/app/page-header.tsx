@@ -40,9 +40,7 @@ export function PageHeader({
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted">{description}</p>
         )}
       </div>
-      {/* `empty:hidden`: an action that streams in and renders nothing leaves only Suspense's
-          comment markers, so the wrapper takes no gap in the stacked layout below `sm`. */}
-      {actions === undefined ? null : <div className="flex shrink-0 flex-wrap gap-3 empty:hidden">{actions}</div>}
+      {actions === undefined ? null : <div className="flex shrink-0 flex-wrap gap-3">{actions}</div>}
     </div>
   );
 }
