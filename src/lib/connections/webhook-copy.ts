@@ -61,6 +61,25 @@ export function leftoverWriteAccessCopy(provider: string): string {
   return `StackDash still holds write access from automatic setup, but no webhook uses it. Reconnect ${provider} to return to read-only access.`;
 }
 
+/** The heading of a disconnected connection's list of the webhooks its disconnect could not delete (#534). */
+export function webhooksLeftHeading(provider: string): string {
+  return `Webhooks left in ${provider}`;
+}
+
+/**
+ * The disconnect message's pointer to that list: a count, since the list can name up to 100
+ * sources, which is too long for a status message a screen reader reads out at once.
+ */
+export function webhooksLeftMessage(provider: string, count: number, noun: Readonly<{ one: string; many: string }>): string {
+  const where = count === 1 ? `1 ${noun.one}` : `${count} ${noun.many}`;
+  return `They are still in ${where}, listed on this page under "${webhooksLeftHeading(provider)}" with the steps to delete them.`;
+}
+
+/** What the list says above its sources: why they are there, what their deliveries do, and how to remove them. */
+export function webhooksLeftCopy(provider: string, removalSteps: readonly string[]): string {
+  return `StackDash could not delete these webhooks before it disconnected, so they are still in ${provider}. StackDash refuses everything they send. ${removalSteps.join(" ")} If you reconnect ${provider} instead, the first sync deletes them and adds new ones.`;
+}
+
 /** How to move from automatic setup to setup by hand, shown on every automatic webhook. */
 export function switchToManualCopy(provider: string, setup: ConnectionWebhookSetup): string {
   const start = `To set up the webhook by hand instead, disconnect ${provider}, reconnect it, and choose setup by hand.`;
@@ -72,7 +91,7 @@ export function switchToManualCopy(provider: string, setup: ConnectionWebhookSet
 }
 
 /** The source nouns when automatic setup adds one webhook per source (#428), or null. */
-function perSourceNoun(setup: ConnectionWebhookSetup | null): Readonly<{ one: string; many: string }> | null {
+export function perSourceNoun(setup: ConnectionWebhookSetup | null): Readonly<{ one: string; many: string }> | null {
   return setup?.automatic?.per === "source" ? (setup.sourceNoun ?? null) : null;
 }
 

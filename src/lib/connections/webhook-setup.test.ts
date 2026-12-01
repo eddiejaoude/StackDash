@@ -428,7 +428,7 @@ describe("removeConnectionWebhook", () => {
     vi.mocked(deleteWebhookEndpoint).mockResolvedValue({ setupMode: "automatic", providerWebhookId: "hook_9", sourceWebhooks: [] });
     vi.mocked(loadCredential).mockResolvedValue(credential(["simulated:read", "simulated:webhooks:write"]));
     const removal = await removeConnectionWebhook({ workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, provider: "gitlab" });
-    expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: [] });
+    expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: 0 });
     expect(logError).toHaveBeenCalledWith("webhook_setup.remove_failed", expect.any(Error), expect.objectContaining({ provider: "gitlab" }));
     expect(webhookRemovalMessage("gitlab", removal)).toMatch(/^StackDash could not delete its webhook in GitLab \(reference ref123\)\. In GitLab, open/);
   });
@@ -456,7 +456,7 @@ describe("removeConnectionWebhook", () => {
 
     const removal = await removeConnectionWebhook({ ...KEY, provider: "resend" });
 
-    expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: [] });
+    expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: 0 });
     expect(spies.remove).not.toHaveBeenCalled();
     expect(logError).toHaveBeenCalledWith("webhook_setup.remove_failed", expect.any(AuthRevokedError), expect.objectContaining({ provider: "resend" }));
     expect(webhookRemovalMessage("resend", removal)).toMatch(/^StackDash could not delete its webhook in Resend \(reference ref123\)\./);
@@ -691,23 +691,25 @@ describe("one webhook per source (#428)", () => {
       expect(webhookRemovalMessage("gitlab", removal)).toBe("StackDash deleted its webhooks in GitLab.");
     });
 
-    it("tries every project, keeps the row of the one whose webhook is still there, and names it", async () => {
+    it("tries every project, keeps the row of the one whose webhook is still there, and counts it", async () => {
       const { remove } = withSourceSpies();
       remove.mockRejectedValueOnce(new Error("GitLab unavailable"));
       const rows = sourceRows([hook("1001"), hook("1002")]);
       const removal = await removeConnectionWebhook({ workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, provider: "gitlab" });
-      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: ["example-group/p1001"] });
+      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: 1 });
       expect(remove).toHaveBeenCalledTimes(2);
       expect(rows).toEqual({ left: [hook("1001")], deleted: false });
-      expect(webhookRemovalMessage("gitlab", removal)).toMatch(
-        /^StackDash could not delete its webhooks in GitLab \(reference ref123\)\. They are still in example-group\/p1001\. In GitLab, open each project/,
+      expect(webhookRemovalMessage("gitlab", removal)).toBe(
+        'StackDash could not delete its webhooks in GitLab (reference ref123). They are still in 1 project, listed on this page under "Webhooks left in GitLab" with the steps to delete them.',
       );
     });
 
-    it("names every project whose webhook is still there, however many (boundary: more than three)", () => {
+    it("counts the projects a webhook is still in and points to the page's list, rather than naming up to 100 (boundary: the most an endpoint holds, #534)", () => {
       withSourceSpies();
-      const removal = { kind: "failed", referenceId: "ref123", left: ["a/1", "a/2", "a/3", "a/4", "a/5"] } as const;
-      expect(webhookRemovalMessage("gitlab", removal)).toContain("They are still in a/1, a/2, a/3, a/4, a/5.");
+      const removal = { kind: "failed", referenceId: "ref123", left: WEBHOOK_SOURCES_PER_ENDPOINT } as const;
+      expect(webhookRemovalMessage("gitlab", removal)).toBe(
+        'StackDash could not delete its webhooks in GitLab (reference ref123). They are still in 100 projects, listed on this page under "Webhooks left in GitLab" with the steps to delete them.',
+      );
     });
 
     it("starts no delete once the request's time is nearly spent, and keeps every webhook still there named (boundary: every call times out, #534)", async () => {
@@ -727,7 +729,7 @@ describe("one webhook per source (#428)", () => {
       expect(remove.mock.calls.length).toBeLessThan(all.length);
       // No webhook is left that no row names: the endpoint and every row stay for a retry.
       expect(rows).toEqual({ left: all, deleted: false });
-      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: all.map((each) => each.name) });
+      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: all.length });
       expect(log.warn).toHaveBeenCalledWith(
         "webhook_setup.sources_deferred",
         expect.objectContaining({ step: "remove", deferred: all.length - remove.mock.calls.length }),
@@ -755,7 +757,7 @@ describe("one webhook per source (#428)", () => {
       expect(rows).toEqual({ left: [], deleted: true });
     });
 
-    it("names a webhook a sync recorded while the others were deleted, and keeps the endpoint for it (boundary: race)", async () => {
+    it("counts a webhook a sync recorded while the others were deleted, and keeps the endpoint for it (boundary: race)", async () => {
       const { remove } = withSourceSpies();
       const rows = sourceRows([hook("1001")]);
       remove.mockImplementation(() => {
@@ -763,16 +765,16 @@ describe("one webhook per source (#428)", () => {
         return Promise.resolve();
       });
       const removal = await removeConnectionWebhook({ ...KEY, provider: "gitlab" });
-      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: ["example-group/p1002"] });
+      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: 1 });
       expect(rows).toEqual({ left: [hook("1002")], deleted: false });
     });
 
-    it("names every project when the credential is gone and none could be tried", async () => {
+    it("counts every project when the credential is gone and none could be tried", async () => {
       withSourceSpies();
       vi.mocked(loadCredential).mockResolvedValue(null);
       const rows = sourceRows([hook("1001"), hook("1002")]);
       const removal = await removeConnectionWebhook({ workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, provider: "gitlab" });
-      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: ["example-group/p1001", "example-group/p1002"] });
+      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: 2 });
       expect(rows.deleted).toBe(false);
     });
 
@@ -796,7 +798,7 @@ describe("one webhook per source (#428)", () => {
       expect(spies.remove.mock.calls.map(([input]) => input.credential)).toEqual([REFRESHED, REFRESHED]);
     });
 
-    it("names every project when the refresh fails and none could be tried (boundary: refresh refused on disconnect)", async () => {
+    it("counts every project when the refresh fails and none could be tried (boundary: refresh refused on disconnect)", async () => {
       const spies = withSourceSpies();
       const { refreshTokens } = refreshing(spies.adapter);
       refreshTokens.mockRejectedValue(new AuthRevokedError("invalid_grant"));
@@ -805,7 +807,7 @@ describe("one webhook per source (#428)", () => {
 
       const removal = await removeConnectionWebhook({ ...KEY, provider: "gitlab" });
 
-      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: ["example-group/p1001", "example-group/p1002"] });
+      expect(removal).toEqual({ kind: "failed", referenceId: "ref123", left: 2 });
       expect(spies.remove).not.toHaveBeenCalled();
       expect(rows.deleted).toBe(false);
     });

@@ -33,16 +33,24 @@ import {
   manualChoiceCopy,
   needsWriteAccess,
   leftoverWriteAccessCopy,
+  perSourceNoun,
   pollingCopy,
   sourceListCopy,
   switchToManualCopy,
   WEBHOOK_ENDPOINTS_PER_WORKSPACE,
   WEBHOOK_PANEL_HEADING,
   webhookSetupResultCopy,
+  webhooksLeftCopy,
+  webhooksLeftHeading,
 } from "@/lib/connections/webhook-copy";
 import { connectionWebhookSetup, webhookUrl } from "@/lib/connections/webhook-setup";
 import { getConnection, listExternalAccounts, listProjectOptions } from "@/lib/data/connections";
-import { countWorkspaceWebhookEndpoints, getConnectionWebhook, listWebhookSources } from "@/lib/data/webhook-endpoints";
+import {
+  countWorkspaceWebhookEndpoints,
+  getConnectionWebhook,
+  getWebhookEndpointSetup,
+  listWebhookSources,
+} from "@/lib/data/webhook-endpoints";
 import { formatDateTime, formatRelative } from "@/lib/format";
 import { MANUAL_SYNC_COOLDOWN_SECONDS } from "@/lib/jobs/queue";
 import { REFERENCE_ID_PATTERN } from "@/lib/log/reference";
@@ -87,20 +95,29 @@ async function ConnectionContent({
   // The fake provider is absent from the registry when its flag is off; its rows still render.
   const adapter = availableProviders().find((candidate) => candidate.id === connection.provider);
   const revoked = connection.status === "revoked";
-  // A disconnected connection has no webhook to show: disconnecting deletes the endpoint, or keeps
-  // it only to record GitLab webhooks it could not delete (#534), which its message named.
+  // A disconnected connection has no webhook to set up: disconnecting deletes the endpoint, or keeps
+  // it only to record webhooks per source it could not delete (#534), which are listed instead.
   const webhookSetup = adapter === undefined || revoked ? null : connectionWebhookSetup(adapter);
-  const [accounts, projects, webhook, endpointCount, origin] = await Promise.all([
+  const leftSetup = adapter === undefined || !revoked ? null : connectionWebhookSetup(adapter);
+  const leftNoun = perSourceNoun(leftSetup);
+  const [accounts, projects, webhook, endpointCount, origin, leftEndpoint] = await Promise.all([
     listExternalAccounts(workspace.id, connection.id),
     canManage ? listProjectOptions(workspace.id) : Promise.resolve([]),
     webhookSetup === null ? Promise.resolve(null) : getConnectionWebhook(workspace.id, connection.id),
     webhookSetup === null || !canManage ? Promise.resolve(0) : countWorkspaceWebhookEndpoints(workspace.id),
     requestPublicOrigin(),
+    leftNoun === null ? Promise.resolve(null) : getWebhookEndpointSetup(workspace.id, connection.id),
   ]);
   // A provider whose deliveries name their source (#428, GitLab projects) lists them; read once
   // the endpoint is known.
   const sourceNoun = webhookSetup?.sourceNoun;
   const storedSources = webhook === null || sourceNoun === undefined ? null : await listWebhookSources(webhook.id);
+  // The webhooks a disconnect could not delete: their rows name them until a reconnect's first sync
+  // replaces them. A source known only from its deliveries holds none of StackDash's.
+  const leftSources =
+    leftEndpoint === null || !leftEndpoint.perSource
+      ? []
+      : (await listWebhookSources(leftEndpoint.id)).filter((source) => source.providerWebhookId !== null);
   // Read after the request data above, so the clock is safe to read now.
   const now = new Date();
   const deliveryTime = (at: Date) => ({ iso: at.toISOString(), text: `${formatRelative(at, now)} (${formatDateTime(at)})` });
@@ -271,6 +288,29 @@ async function ConnectionContent({
           <dd>{connection.missing_scopes.length === 0 ? "None" : connection.missing_scopes.join(", ")}</dd>
         </dl>
       </section>
+
+      {leftSetup === null || leftNoun === null || leftSources.length === 0 ? null : (
+        <section aria-labelledby="webhooks-left-title" className="mt-6 rounded-xl border border-warning/50 bg-panel">
+          <h2 id="webhooks-left-title" className="border-b border-line px-6 py-4 text-sm font-semibold text-warning">
+            {webhooksLeftHeading(providerName)}
+          </h2>
+          <div className="px-6 py-4 text-sm">
+            <p className="leading-6">{webhooksLeftCopy(providerName, leftSetup.removalSteps)}</p>
+            <WebhookSourceList
+              sources={{
+                ...sourceListCopy(providerName, leftNoun, "automatic"),
+                items: leftSources.map((source) => ({
+                  id: source.sourceId,
+                  name: source.name,
+                  addedByStackDash: true,
+                  missingWebhook: false,
+                  lastDelivery: source.lastDeliveryAt === null ? null : deliveryTime(source.lastDeliveryAt),
+                })),
+              }}
+            />
+          </div>
+        </section>
+      )}
 
       {webhookView === null ? null : (
         <section aria-labelledby="webhook-title" className="mt-6 rounded-xl border border-line bg-panel">

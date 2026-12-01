@@ -49,7 +49,7 @@ import { messageOrigin } from "@/lib/notifications/links";
 import { PROVIDER_NAMES } from "@/lib/providers";
 
 import { refreshIfExpiring, type CredentialRefreshDeps } from "./credential-refresh";
-import { WEBHOOK_ENDPOINTS_PER_WORKSPACE } from "./webhook-copy";
+import { perSourceNoun, WEBHOOK_ENDPOINTS_PER_WORKSPACE, webhooksLeftMessage } from "./webhook-copy";
 
 /*
  * Setting up a connection's webhook (#426), automatically through the provider's API or by hand,
@@ -649,9 +649,9 @@ export type WebhookRemoval =
   | Readonly<{ kind: "removed" }>
   // Set up by hand: only the user can remove it in the provider.
   | Readonly<{ kind: "manual" }>
-  // `left`: the sources whose webhook StackDash created and has not deleted (per-source setups),
-  // each still named by its row (#534).
-  | Readonly<{ kind: "failed"; referenceId: string; left: readonly string[] }>;
+  // `left`: how many webhooks StackDash created per source and has not deleted (#534). Their rows
+  // stay, so the disconnected connection's page lists them.
+  | Readonly<{ kind: "failed"; referenceId: string; left: number }>;
 
 /**
  * Deletes the endpoint, so a delivery still sent to it is refused like one to an unknown URL, and
@@ -662,11 +662,14 @@ export type WebhookRemoval =
  * webhook is deleted, a batch at a time, within REQUEST_BUDGET_MS. Each batch's deleted webhooks are
  * forgotten before the next starts, and the endpoint is deleted once none is left, so a run cut off
  * partway leaves rows naming every webhook still there, and the next disconnect finishes from them
- * (a 404 for one already gone counts as deleted).
+ * (a 404 for one already gone counts as deleted). Rows still there when the disconnect completes
+ * stay, marked, with the endpoint: once the connection is revoked the webhook route refuses every
+ * delivery to that endpoint like one to an unknown URL (receiveWebhook), the connection's page lists
+ * them, and the pass after a reconnect's first sync deletes and replaces them.
  *
  * A failed refresh or provider call, or a budget that runs out, is returned, not thrown: the
- * disconnect goes on to revoke, and the user is told how to remove the webhook by hand, and for
- * per-source webhooks, every source where one still is.
+ * disconnect goes on to revoke, and the user is told how to remove the webhook by hand, or, for
+ * per-source webhooks, how many are left and where the page lists them.
  */
 export async function removeConnectionWebhook({
   workspaceId,
@@ -723,7 +726,7 @@ export async function removeConnectionWebhook({
     return {
       kind: "failed",
       referenceId: logError("webhook_setup.remove_failed", error, fields),
-      left: left.map((hook) => hook.name),
+      left: left.length,
     };
   }
 }
@@ -740,20 +743,24 @@ export function webhookRemovalSteps(provider: ProviderId): string {
   return `Remove StackDash's webhook in your ${PROVIDER_NAMES[provider]} settings.`;
 }
 
-/** True when the provider keeps one webhook per source, so its webhooks are spoken of in the plural. */
-function perSource(provider: ProviderId): boolean {
+/**
+ * The source nouns when the provider keeps one webhook per source, so its webhooks are spoken of in
+ * the plural; null otherwise.
+ */
+function perSourceNounOf(provider: ProviderId): Readonly<{ one: string; many: string }> | null {
   try {
-    return connectionWebhookSetup(getAdapter(provider))?.automatic?.per === "source";
+    return perSourceNoun(connectionWebhookSetup(getAdapter(provider)));
   } catch (error) {
     log.warn("webhook_setup.adapter_unavailable", { provider, error: error instanceof Error ? error.name : typeof error });
-    return false;
+    return null;
   }
 }
 
 /** One or two sentences for the disconnect message, or null when there was no webhook. */
 export function webhookRemovalMessage(provider: ProviderId, removal: WebhookRemoval): string | null {
   const name = PROVIDER_NAMES[provider];
-  const its = perSource(provider) ? "its webhooks" : "its webhook";
+  const noun = perSourceNounOf(provider);
+  const its = noun === null ? "its webhook" : "its webhooks";
   switch (removal.kind) {
     case "none":
       return null;
@@ -762,9 +769,11 @@ export function webhookRemovalMessage(provider: ProviderId, removal: WebhookRemo
     case "manual":
       return `Remove the webhook you added in ${name}: ${webhookRemovalSteps(provider)}`;
     case "failed": {
-      // Every source (#534), at most WEBHOOK_SOURCES_PER_ENDPOINT: the user has no other list of them.
-      const where = removal.left.length === 0 ? "" : ` They are still in ${removal.left.join(", ")}.`;
-      return `StackDash could not delete ${its} in ${name} (reference ${removal.referenceId}).${where} ${webhookRemovalSteps(provider)}`;
+      const failed = `StackDash could not delete ${its} in ${name} (reference ${removal.referenceId}).`;
+      // A count, not up to WEBHOOK_SOURCES_PER_ENDPOINT names (#534): the disconnected connection's
+      // page lists them from their kept rows, with the steps.
+      if (noun !== null && removal.left > 0) return `${failed} ${webhooksLeftMessage(name, removal.left, noun)}`;
+      return `${failed} ${webhookRemovalSteps(provider)}`;
     }
   }
 }

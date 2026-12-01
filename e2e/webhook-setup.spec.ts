@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 
 import { SIMULATED_SCOPE } from "../src/lib/adapters/simulated/marker";
@@ -445,6 +446,52 @@ ownerTest.describe("webhook setup panel", () => {
     },
   );
 
+  ownerTest("an endpoint kept on a disconnected connection does not count toward the limit (#534)", async ({ page }) => {
+    const [kept] = await seedGitLabEndpoints(workspace, WEBHOOK_ENDPOINTS_PER_WORKSPACE);
+    if (kept === undefined) throw new Error("expected seeded connections");
+    await revokeConnection(kept);
+
+    await connectSimulated(page, workspace.slug, "GitLab");
+    await makeConnectionsNotDue(page, workspace.id);
+    await expect(panel(page).getByRole("radio")).toHaveCount(2);
+  });
+
+  ownerTest("a disconnected GitLab connection lists the project webhooks its disconnect could not delete (#534)", async ({ page }) => {
+    const [connection] = await seedGitLabEndpoints(workspace, 1);
+    if (connection === undefined) throw new Error("expected a seeded connection");
+    const admin = adminClient();
+    const { data: endpoint, error: endpointError } = await admin
+      .from("webhook_endpoints")
+      .update({ setup_mode: "automatic", per_source: true })
+      .eq("connection_id", connection)
+      .select("id")
+      .single();
+    if (endpointError) throw new Error(`Seeding the endpoint failed (code ${endpointError.code}).`);
+    const { error: sourcesError } = await admin.from("webhook_sources").insert([
+      { endpoint_id: endpoint.id, source_id: "5001", source_name: "example-group/web", provider_webhook_id: "9001" },
+      { endpoint_id: endpoint.id, source_id: "5002", source_name: "example-group/api", provider_webhook_id: "9002" },
+      // Known only from its deliveries: no webhook of StackDash's is left there.
+      { endpoint_id: endpoint.id, source_id: "5003", source_name: "example-group/docs" },
+    ]);
+    if (sourcesError) throw new Error(`Seeding the sources failed (code ${sourcesError.code}).`);
+    await revokeConnection(connection);
+
+    await page.goto(`/w/${workspace.slug}/connections/${connection}`);
+    const left = page.getByRole("region", { name: "Webhooks left in GitLab" });
+    await expect(
+      left.getByText(
+        "StackDash could not delete these webhooks before it disconnected, so they are still in GitLab. StackDash refuses everything they send. In GitLab, open each project",
+        { exact: false },
+      ),
+    ).toBeVisible();
+    await expect(left.getByRole("list", { name: "Projects" }).getByRole("listitem")).toHaveText([/^example-group\/api/, /^example-group\/web/]);
+    const scan = await new AxeBuilder({ page }).include('section[aria-labelledby="webhooks-left-title"]').analyze();
+    expect(scan.violations).toEqual([]);
+    // Nothing in the list takes focus, so the keyboard passes it to the controls below.
+    await tabTo(page, page.getByRole("link", { name: "Reconnect", exact: true }));
+    await evidence(left, "webhooks-left");
+  });
+
   ownerTest(
     "write access left without a webhook drops the read-only claim and a read-only reconnect gives it up",
     async ({ page }) => {
@@ -549,4 +596,10 @@ async function seedGitLabEndpoints(workspace: TestWorkspace, count: number): Pro
   );
   if (endpointError) throw new Error(`Seeding endpoints failed (code ${endpointError.code}).`);
   return seeded;
+}
+
+/** Marks a seeded connection disconnected, as a completed disconnect does. */
+async function revokeConnection(connection: string): Promise<void> {
+  const { error } = await adminClient().from("connections").update({ status: "revoked", next_sync_at: null }).eq("id", connection);
+  if (error) throw new Error(`Revoking the connection failed (code ${error.code}).`);
 }
