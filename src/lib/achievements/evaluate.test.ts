@@ -276,13 +276,24 @@ describe("metric_threshold", () => {
     expect(evaluate(hundred, { readings })).toBeUndefined();
   });
 
-  it("is dated to the UTC day, never a time, when a first sync's past day proves it (boundary: backfilled day)", () => {
-    // Counts a first sync worked out for the end of each day before it, read on 2026-05-04.
+  it("is dated to the UTC day, never a time, when a first sync's past day proves it, and only at least the threshold (boundary: backfilled day)", () => {
+    // Counts a first sync worked out for the end of each day before it, read on 2026-05-04. A past
+    // count is a lower bound (a star removed later is missing from it), so 90 does not show the count
+    // was below 100 on 2026-05-01.
     const past = (snapshotDate: string, value: number) => reading({ snapshotDate, value, observedAt: new Date(`${snapshotDate}T23:59:59.999Z`), pastDay: true });
-    const crossed = [past("2026-05-01", 90), past("2026-05-02", 100), reading({ snapshotDate: "2026-05-04", value: 120 })];
-    expect(evaluate(hundred, { readings: crossed })).toMatchObject({ earnedAt: new Date("2026-05-02T00:00:00.000Z"), earnedPrecision: "day", evidence: "crossed", threshold: null });
+    const rising = [past("2026-05-01", 90), past("2026-05-02", 100), reading({ snapshotDate: "2026-05-04", value: 120 })];
+    expect(evaluate(hundred, { readings: rising })).toMatchObject({ earnedAt: new Date("2026-05-02T00:00:00.000Z"), earnedPrecision: "day", evidence: "at_least", threshold: 100 });
     const atLeast = [past("2026-05-01", 140), reading({ snapshotDate: "2026-05-04", value: 150 })];
     expect(evaluate(hundred, { readings: atLeast })).toMatchObject({ earnedAt: new Date("2026-05-01T00:00:00.000Z"), earnedPrecision: "day", evidence: "at_least", threshold: 100 });
+  });
+
+  it("is only at least the threshold when the live reading reaches it after a past day below it (boundary: connect day)", () => {
+    const live = reading({ snapshotDate: "2026-05-04", value: 100 });
+    const readings = [reading({ snapshotDate: "2026-05-03", value: 99, observedAt: new Date("2026-05-03T23:59:59.999Z"), pastDay: true }), live];
+    expect(evaluate(hundred, { readings })).toMatchObject({ earnedAt: live.observedAt, earnedPrecision: "instant", evidence: "at_least", threshold: 100 });
+    // The same values read live on both days prove the crossing.
+    const liveOnly = [reading({ snapshotDate: "2026-05-03", value: 99 }), live];
+    expect(evaluate(hundred, { readings: liveOnly })).toMatchObject({ earnedAt: live.observedAt, earnedPrecision: "instant", evidence: "crossed", threshold: null });
   });
 });
 

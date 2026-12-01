@@ -33,7 +33,8 @@ export type MetricReading = Readonly<{
   // When the value held: `point_at` for a point in time reading (a star count), else `retrieved_at`.
   observedAt: Date;
   // Stored by an account's first sync for a day before the one it was read on (`forDate`, #706):
-  // a value worked out for the day, so it is known to the day, never to a time.
+  // a value worked out for the day, so it is known to the day, never to a time, and for a star
+  // count a lower bound, so it never shows a threshold was not yet reached.
   pastDay: boolean;
   // The start of the reading's period, which for a daily total is the UTC day it counts; null for
   // a point in time reading.
@@ -260,11 +261,14 @@ function combinedReadings(readings: readonly MetricReading[], metricKey: string)
 
 /**
  * The first combined reading at or above `value`. The crossing counts as observed only when the
- * reading before it was below `value` and no account's first reading is part of it: an account's
- * first reading, like the very first reading, shows a level StackDash never saw being reached, so
- * that achievement is recorded "at least" `value` instead. A reading that holds a past day (an
- * account's first sync working out a star count for each day before it) proves only its UTC day, so
- * the achievement is dated to that day, never to the day's last millisecond it was stated at.
+ * reading before it was below `value`, that reading holds no past day, and no account's first
+ * reading is part of it: an account's first reading, like the very first reading, shows a level
+ * StackDash never saw being reached, and a past day (an account's first sync working out a star
+ * count for each day before it) is a lower bound, since a star removed later is missing from the
+ * days before its removal, so it cannot show the count was below `value`. Either way the
+ * achievement is recorded "at least" `value` instead, which a lower bound at or above `value` does
+ * prove. A reading that holds a past day proves only its UTC day, so the achievement is dated to
+ * that day, never to the day's last millisecond it was stated at.
  */
 function metricThreshold(readings: readonly MetricReading[], metricKey: string, value: number): Proof | null {
   const combined = combinedReadings(readings, metricKey);
@@ -274,7 +278,8 @@ function metricThreshold(readings: readonly MetricReading[], metricKey: string, 
   const when: Pick<Proof, "earnedAt" | "precision"> = reading.pastDay
     ? { earnedAt: new Date(`${reading.snapshotDate}T00:00:00.000Z`), precision: "day" }
     : { earnedAt: reading.observedAt, precision: "instant" };
-  const observed = index > 0 && reading.newAccounts.size === 0;
+  const before = combined[index - 1];
+  const observed = before !== undefined && !before.pastDay && reading.newAccounts.size === 0;
   return observed ? { ...when, evidence: "crossed", threshold: null } : { ...when, evidence: "at_least", threshold: value };
 }
 

@@ -2508,11 +2508,13 @@ describe("sync: a first sync's star history", () => {
       // 895 stars at the end of the first past day, so StackDash did not see these crossings.
       { achievementId: "github.stars.10", earnedAt: day(BACKFILL_FROM), earnedPrecision: "day", evidence: "at_least", threshold: 10 },
       { achievementId: "github.stars.100", earnedAt: day(BACKFILL_FROM), earnedPrecision: "day", evidence: "at_least", threshold: 100 },
-      // 998 at the end of 2026-10-20 and 1,000 at the end of 2026-10-21.
-      { achievementId: "github.stars.1000", earnedAt: day("2026-10-21"), earnedPrecision: "day", evidence: "crossed", threshold: null },
+      // 998 at the end of 2026-10-20 and 1,000 at the end of 2026-10-21. A past count is a lower
+      // bound (a star removed later is missing from it), so 998 does not show the count was below
+      // 1,000: StackDash records at least 1,000 on 2026-10-21, not a crossing.
+      { achievementId: "github.stars.1000", earnedAt: day("2026-10-21"), earnedPrecision: "day", evidence: "at_least", threshold: 1000 },
       { achievementId: "github.stars.777", earnedAt: day(BACKFILL_FROM), earnedPrecision: "day", evidence: "at_least", threshold: 777 },
       // 1,022 at the end of 2026-10-27 and 1,024 at the end of 2026-10-28.
-      { achievementId: "github.stars.1024", earnedAt: day("2026-10-28"), earnedPrecision: "day", evidence: "crossed", threshold: null },
+      { achievementId: "github.stars.1024", earnedAt: day("2026-10-28"), earnedPrecision: "day", evidence: "at_least", threshold: 1024 },
       // Twelve new stars on 2026-10-27.
       { achievementId: "github.stars.hot_day", earnedAt: day("2026-10-27"), earnedPrecision: "day", evidence: "crossed", threshold: null },
       // Seven days of events, 2026-10-24 to 2026-10-30, each dated to the end of its day.
