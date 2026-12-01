@@ -376,6 +376,10 @@ export async function deleteConnection(
   const query = new URLSearchParams({ deleted: provider });
   if (manualStep !== null) query.set("revoke", "manual");
   if (webhookLeft) query.set("webhook", "remove");
+  // The redirect alone renders only the connections page: the router keeps the workspace layout it
+  // already shows, whose header still counts the deleted connection, and no live broadcast follows
+  // a delete to correct it (#699). The refresh renders that layout again with the redirect.
+  refresh();
   redirect(`${connectionsPath}?${query.toString()}`);
 }
 
