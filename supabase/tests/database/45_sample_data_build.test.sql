@@ -2,15 +2,16 @@
 -- enqueue_sample_data_build queues one build per workspace while one is open, with its request,
 -- moves the request of an open build no tick has attempted, refuses one already attempted, and
 -- queues again once the last one finished; claim_sync_jobs holds a workspace's other jobs while
--- its build is open and lets them go once it is not; a build always names its workspace; only the
--- service role reaches the function. Rows are seeded as postgres (the migration owner, which
--- bypasses RLS). claim_sync_jobs claims due jobs across the database, so every check filters to
--- these ids, and the rollback returns anything else it claimed.
+-- its build is open and lets them go once it is not, whether it succeeded, failed, or its lease
+-- expired on its final attempt; a build always names its workspace; only the service role reaches
+-- the function. Rows are seeded as postgres (the migration owner, which bypasses RLS).
+-- claim_sync_jobs claims due jobs across the database, so every check filters to these ids, and
+-- the rollback returns anything else it claimed.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(20);
+select plan(27);
 
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
@@ -146,14 +147,63 @@ select is(
   'and the request its replay is under way to is left as it was'
 );
 
+-- ── claim_sync_jobs: an expired lease ───────────────────────────────────────────
+update public.sync_jobs
+set locked_until = now() - interval '1 second'
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
+
+create temp table retry_claim as select * from public.claim_sync_jobs(100, 60);
+
+select results_eq(
+  $$ select kind::text, attempts from retry_claim where workspace_id = 'c4500002-0000-4000-8000-000000000001' $$,
+  $$ values ('sample_data', 2) $$,
+  'a build whose lease expired with attempts left is claimed again, and W''s jobs still wait'
+);
+
+update public.sync_jobs
+set attempts = max_attempts, locked_until = now() - interval '1 second'
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
+
+create temp table final_claim as select * from public.claim_sync_jobs(100, 60);
+
+select results_eq(
+  $$ select status::text, error_code from public.sync_jobs
+     where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data' $$,
+  $$ values ('failed', 'lease_expired') $$,
+  'a build whose lease expired on its final attempt is failed (boundary: last attempt)'
+);
+
+select results_eq(
+  $$ select id from final_claim where workspace_id = 'c4500002-0000-4000-8000-000000000001' order by id $$,
+  $$ values ('c4500004-0000-4000-8000-000000000001'::uuid), ('c4500004-0000-4000-8000-000000000002'::uuid) $$,
+  'and the same call claims W''s held jobs, so the failure lands before the candidates are read'
+);
+
+-- ── claim_sync_jobs: a build that succeeded ─────────────────────────────────────
+update public.sync_jobs
+set status = 'queued', attempts = 0, locked_until = null, started_at = null
+where id in ('c4500004-0000-4000-8000-000000000001', 'c4500004-0000-4000-8000-000000000002');
+
+select is(
+  public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', timestamptz '2026-11-28 10:00:00+00'),
+  true,
+  'a workspace whose build failed for good gets a new one'
+);
+
+select is(
+  (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
+  timestamptz '2026-11-28 10:00:00+00',
+  'and its request replaces the one the failed build left'
+);
+
 update public.sync_jobs
 set status = 'succeeded', finished_at = now(), locked_until = null
-where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data' and status = 'queued';
 
 select results_eq(
   $$ select id from public.claim_sync_jobs(100, 60) where id::text like 'c4500004-%' order by id $$,
   $$ values ('c4500004-0000-4000-8000-000000000001'::uuid), ('c4500004-0000-4000-8000-000000000002'::uuid) $$,
-  'once the build is done, W''s held jobs are claimed'
+  'once the build succeeded, W''s held jobs are claimed'
 );
 
 -- ── After a finished build ──────────────────────────────────────────────────────
@@ -167,6 +217,30 @@ select is(
   (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
   timestamptz '2026-12-01 09:00:00+00',
   'and the new request replaces one an earlier build left'
+);
+
+-- ── claim_sync_jobs: a build that failed ────────────────────────────────────────
+update public.sync_jobs
+set status = 'queued', attempts = 0, locked_until = null, started_at = null
+where id in ('c4500004-0000-4000-8000-000000000001', 'c4500004-0000-4000-8000-000000000002');
+
+update public.sync_jobs
+set run_after = now() + interval '1 hour'
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data' and status = 'queued';
+
+select is_empty(
+  $$ select id from public.claim_sync_jobs(100, 60) where id::text like 'c4500004-%' $$,
+  'while the new build is queued, W''s jobs wait again'
+);
+
+update public.sync_jobs
+set status = 'failed', finished_at = now(), locked_until = null, error_code = 'sync_running'
+where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data' and status = 'queued';
+
+select results_eq(
+  $$ select id from public.claim_sync_jobs(100, 60) where id::text like 'c4500004-%' order by id $$,
+  $$ values ('c4500004-0000-4000-8000-000000000001'::uuid), ('c4500004-0000-4000-8000-000000000002'::uuid) $$,
+  'once a build has failed for good, W''s held jobs are claimed'
 );
 
 -- ── Who may call it ─────────────────────────────────────────────────────────────
