@@ -7,8 +7,9 @@ import type { Database } from "@/lib/supabase/database.types";
  * on: it answers at most `max_rows` (1000, supabase/config.toml) rows per request, whatever
  * `limit` asks for, and says nothing about the rows it left out (#209). The client is the real
  * supabase-js client with `fetch` replaced, so a store's queries are the ones it sends in
- * production. It knows the filters `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `like` (Postgres
- * `LIKE`: `_` is any one character, `%` and PostgREST's `*` any run), `is.null`, `not.is.null`,
+ * production. It knows the filters `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `like` and `ilike`
+ * (Postgres `LIKE`: `_` is any one character, `%` and PostgREST's `*` any run, `\` escapes the next
+ * character; `ilike` ignores case), `is.null`, `not.is.null`,
  * and `cs` on an array column (`.contains(column, [values])`, which a null cell never matches),
  * the logic filters `or` and `and` over them (a keyset page's
  * `or=(occurred_at.gt."x",and(occurred_at.eq."x",id.gt.y))`), `order` (asc or desc per column),
@@ -106,9 +107,19 @@ function predicate(filter: string): ((value: string | null) => boolean) | null {
       const values = inList(operand);
       return (value) => value !== null && values.has(value);
     }
-    case "like": {
+    case "like":
+    case "ilike": {
       const wildcard: Readonly<Record<string, string>> = { "*": ".*", "%": ".*", _: "." };
-      const pattern = new RegExp(`^${[...operand].map((char) => wildcard[char] ?? char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("")}$`);
+      const literal = (char: string) => char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      let source = "";
+      for (let index = 0; index < operand.length; index += 1) {
+        const char = operand[index] ?? "";
+        if (char === "\\" && index + 1 < operand.length) {
+          index += 1;
+          source += literal(operand[index] ?? "");
+        } else source += wildcard[char] ?? literal(char);
+      }
+      const pattern = new RegExp(`^${source}$`, filter.startsWith("ilike") ? "i" : "");
       return (value) => value !== null && pattern.test(value);
     }
     default:

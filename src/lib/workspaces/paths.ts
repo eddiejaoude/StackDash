@@ -65,6 +65,11 @@ export function connectionAlertsOfferPath(slug: string, connectionId: string): s
   return `${workspacePath(slug, "connections")}/${connectionId}#${ALERTS_OFFER_ID}`;
 }
 
+/** The one-step README badge page (#705), which the setup checklist's badge step opens. */
+export function readmeBadgePath(slug: string): string {
+  return `${workspacePath(slug, "projects")}/readme-badge`;
+}
+
 /**
  * Fragments on the alert settings page that links land on (#343): each section's heading, and the
  * "New" button of each create form, which opens its form when the page loads with that fragment.
