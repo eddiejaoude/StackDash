@@ -186,6 +186,8 @@ function trendRow(row: MemorySnapshot): TrendRow {
     unit: row.unit ?? null,
     amount_minor: row.amount_minor ?? null,
     currency: row.currency ?? null,
+    period_start: row.period_start ?? null,
+    period_end: row.period_end ?? null,
     retrieved_at: row.retrieved_at,
     provenance_source: row.provenance_source,
   };

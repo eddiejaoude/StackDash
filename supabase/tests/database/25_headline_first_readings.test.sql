@@ -1,15 +1,16 @@
--- Headline first readings (20261112100900_headline_first_readings.sql and
--- 20261112100902_headline_first_readings_connection_probe.sql, #346): one call returns each
--- connection's oldest snapshot on or before a day, for the accounts passed in, for zero, one, and
--- many connections; members only.
+-- Headline first readings (20261112100900_headline_first_readings.sql,
+-- 20261112100902_headline_first_readings_connection_probe.sql, #346, and
+-- 20261201200000_backfilled_past_days.sql, #706): one call returns each connection's oldest live
+-- snapshot on or before a day, for the accounts passed in, for zero, one, and many connections;
+-- a row a first sync stored for a day before the day it was read is not a reading; members only.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(15);
+select plan(17);
 
 -- Fixtures as postgres: a viewer of workspace W and an outsider who owns W2. W has connection C1
--- with accounts X1 and X2, C2 with X3, and C3 with X4; W2 has C4 with X5.
+-- with accounts X1 and X2, C2 with X3, C3 with X4, and C5 with X6; W2 has C4 with X5.
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
   ('e3460001-0000-4000-8000-000000000000', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
@@ -32,7 +33,8 @@ values
   ('e34600c1-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'fake', 'active', 'First C1', 3600),
   ('e34600c2-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'fake', 'active', 'First C2', 3600),
   ('e34600c3-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'fake', 'active', 'First C3', 3600),
-  ('e34600c4-0000-4000-8000-000000000000', 'e34600b0-0000-4000-8000-000000000000', 'fake', 'active', 'First C4', 3600);
+  ('e34600c4-0000-4000-8000-000000000000', 'e34600b0-0000-4000-8000-000000000000', 'fake', 'active', 'First C4', 3600),
+  ('e34600c5-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'fake', 'active', 'First C5', 3600);
 
 insert into public.external_accounts (id, workspace_id, connection_id, external_id, display_name, kind)
 values
@@ -40,7 +42,8 @@ values
   ('e34600e2-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'e34600c1-0000-4000-8000-000000000000', 'x2', 'X2', 'team'),
   ('e34600e3-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'e34600c2-0000-4000-8000-000000000000', 'x3', 'X3', 'team'),
   ('e34600e4-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'e34600c3-0000-4000-8000-000000000000', 'x4', 'X4', 'team'),
-  ('e34600e5-0000-4000-8000-000000000000', 'e34600b0-0000-4000-8000-000000000000', 'e34600c4-0000-4000-8000-000000000000', 'x5', 'X5', 'team');
+  ('e34600e5-0000-4000-8000-000000000000', 'e34600b0-0000-4000-8000-000000000000', 'e34600c4-0000-4000-8000-000000000000', 'x5', 'X5', 'team'),
+  ('e34600e6-0000-4000-8000-000000000000', 'e34600a0-0000-4000-8000-000000000000', 'e34600c5-0000-4000-8000-000000000000', 'x6', 'X6', 'team');
 
 -- X1 from 2026-10-05, X2 from 2026-10-01 (so C1 starts with X2), X3 from 2026-11-09 exactly, X4 only
 -- after it, X5 in the other workspace from 2026-09-01.
@@ -57,6 +60,28 @@ from (values
   ('e34600a0-0000-4000-8000-000000000000', 'e34600c3-0000-4000-8000-000000000000', 'e34600e4-0000-4000-8000-000000000000', '2026-11-10'),
   ('e34600b0-0000-4000-8000-000000000000', 'e34600c4-0000-4000-8000-000000000000', 'e34600e5-0000-4000-8000-000000000000', '2026-09-01')
 ) as v (workspace_id, connection_id, account_id, day);
+
+-- X6 was first read live at 09:00 on 2026-11-09. That first sync stored past days (#706): what its
+-- month to date spend gained on each day from 2026-10-28 to 2026-11-08, and a star count at noon on
+-- 2026-11-05, all read on 2026-11-09. It was read live again on 2026-11-10.
+insert into public.usage_snapshots (workspace_id, connection_id, external_account_id, metric_key, kind, label,
+  snapshot_date, amount_minor, currency, period_start, period_end, retrieved_at, provenance_source)
+select 'e34600a0-0000-4000-8000-000000000000', 'e34600c5-0000-4000-8000-000000000000', 'e34600e6-0000-4000-8000-000000000000',
+  'fake.spend.month', 'verified_spend', 'Spend this month', d::date, 100, 'USD',
+  d::timestamp at time zone 'UTC', (d::date + 1)::timestamp at time zone 'UTC', '2026-11-09T09:00:00Z', 'provider_api'
+from generate_series('2026-10-28'::date, '2026-11-08'::date, '1 day') d;
+insert into public.usage_snapshots (workspace_id, connection_id, external_account_id, metric_key, kind, label,
+  snapshot_date, value, unit, point_at, amount_minor, currency, period_start, period_end, retrieved_at, provenance_source)
+values
+  ('e34600a0-0000-4000-8000-000000000000', 'e34600c5-0000-4000-8000-000000000000', 'e34600e6-0000-4000-8000-000000000000',
+   'fake.stars.count', 'usage', 'Stars', '2026-11-05', 12, 'stars', '2026-11-05T12:00:00Z', null, null, null, null,
+   '2026-11-09T09:00:00Z', 'provider_api'),
+  ('e34600a0-0000-4000-8000-000000000000', 'e34600c5-0000-4000-8000-000000000000', 'e34600e6-0000-4000-8000-000000000000',
+   'fake.spend.month', 'verified_spend', 'Spend this month', '2026-11-09', null, null, null, 900, 'USD',
+   '2026-11-01T00:00:00Z', '2026-11-09T09:00:00Z', '2026-11-09T09:00:00Z', 'provider_api'),
+  ('e34600a0-0000-4000-8000-000000000000', 'e34600c5-0000-4000-8000-000000000000', 'e34600e6-0000-4000-8000-000000000000',
+   'fake.spend.month', 'verified_spend', 'Spend this month', '2026-11-10', null, null, null, 1000, 'USD',
+   '2026-11-01T00:00:00Z', '2026-11-10T09:00:00Z', '2026-11-10T09:00:00Z', 'provider_api');
 
 -- ---------------------------------------------------------------------------
 -- Shape: security definer, empty search_path, members only; the index each probe uses.
@@ -126,6 +151,25 @@ select is_empty(
       array['e34600e3-0000-4000-8000-000000000000']::uuid[], '2026-11-08')
   $$,
   'headline_first_readings: a reading the day after is not a first reading');
+
+-- ---------------------------------------------------------------------------
+-- Past days a first sync stored are not readings (#706).
+-- ---------------------------------------------------------------------------
+select results_eq(
+  $$
+    select connection_id, snapshot_date
+    from public.headline_first_readings('e34600a0-0000-4000-8000-000000000000',
+      array['e34600e6-0000-4000-8000-000000000000']::uuid[], '2026-11-30')
+  $$,
+  $$ values ('e34600c5-0000-4000-8000-000000000000'::uuid, '2026-11-09'::date) $$,
+  'headline_first_readings: a connection with past days reads its first live day, after every daily amount and point before it');
+
+select is_empty(
+  $$
+    select 1 from public.headline_first_readings('e34600a0-0000-4000-8000-000000000000',
+      array['e34600e6-0000-4000-8000-000000000000']::uuid[], '2026-11-08')
+  $$,
+  'headline_first_readings: a connection with only past days by then has no first reading by then');
 
 -- ---------------------------------------------------------------------------
 -- Only the accounts passed in count.

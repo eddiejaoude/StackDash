@@ -37,6 +37,8 @@ function spend(overrides: Partial<TrendRow> & Pick<TrendRow, "snapshot_date" | "
     value: null,
     unit: null,
     currency: "USD",
+    period_start: null,
+    period_end: null,
     retrieved_at: `${overrides.snapshot_date}T10:00:00.000Z`,
     provenance_source: "provider_api",
     ...overrides,
@@ -442,5 +444,130 @@ describe("toggleExpanded and canonicalExpanded", () => {
     expect(canonicalExpanded(["vercel", "github", "vercel"])).toEqual(["github", "vercel"]);
     expect(toggleExpanded(["github"], "github")).toEqual([]);
     expect(canonicalExpanded([])).toEqual([]);
+  });
+});
+
+describe("buildTrends daily amounts of a first sync (#706)", () => {
+  const DAY_MS = 86_400_000;
+  const day = (date: string, offset: number) => new Date(Date.parse(`${date}T00:00:00.000Z`) + offset * DAY_MS).toISOString().slice(0, 10);
+  const days = (from: string, to: string) => {
+    const out: string[] = [];
+    for (let date = from; date <= to; date = day(date, 1)) out.push(date);
+    return out;
+  };
+
+  /** What the month to date spend gained on `date`, stated on the first sync at 2026-01-10 09:00. */
+  const dailyAmount = (date: string, amountMinor = 100) =>
+    spend({
+      snapshot_date: date,
+      amount_minor: amountMinor,
+      period_start: `${date}T00:00:00.000Z`,
+      period_end: `${day(date, 1)}T00:00:00.000Z`,
+      retrieved_at: "2026-01-10T09:00:00.000Z",
+    });
+  /** The live month to date reading of `date`, at $1.00 a day. */
+  const live = (date: string) =>
+    spend({ snapshot_date: date, amount_minor: 100 * Number(date.slice(8, 10)), period_start: `${date.slice(0, 7)}-01T00:00:00.000Z`, period_end: `${date}T10:00:00.000Z` });
+  /** Connected on 2026-01-10: 62 backfilled days from 2025-11-09, and a live reading each day since. */
+  const connected = (skip: readonly string[] = [], from = "2025-11-09") => [
+    ...days(from, "2026-01-09").filter((date) => !skip.includes(date)).map((date) => dailyAmount(date)),
+    ...days("2026-01-10", "2026-01-15").map(live),
+  ];
+  /**
+   * What the monthly read returns for a month's daily amounts (`usage_snapshot_monthly_latest`):
+   * the month to date they make from the month's first day through `through`.
+   */
+  const monthToDate = (through: string, amountMinor: number, account = "a1") =>
+    spend({
+      external_account_id: account,
+      snapshot_date: through,
+      amount_minor: amountMinor,
+      period_start: `${through.slice(0, 7)}-01T00:00:00.000Z`,
+      period_end: `${day(through, 1)}T00:00:00.000Z`,
+      retrieved_at: "2026-01-10T09:00:00.000Z",
+    });
+  /** Another account of the series, read live every day for months at $2.00 a day. */
+  const older = (from: string, to = "2026-01-15") =>
+    days(from, to).map((date) => ({ ...live(date), external_account_id: "a2", amount_minor: 200 * Number(date.slice(8, 10)) }));
+
+  it("plots each backfilled day as the month to date its daily amounts make", () => {
+    const rows = connected();
+    expect(valueOn(rows, "2025-12-17")?.value).toBe(1_700);
+    expect(valueOn(rows, "2025-12-31")?.value).toBe(3_100);
+    expect(valueOn(rows, "2026-01-01")?.value).toBe(100);
+    expect(valueOn(rows, "2026-01-09")?.value).toBe(900);
+    // The first live reading continues the same line.
+    expect(valueOn(rows, "2026-01-10")?.value).toBe(1_000);
+  });
+
+  it("makes every day from a missing one to its month's end unavailable, never a smaller sum (boundary)", () => {
+    const rows = connected(["2025-12-20"]);
+    expect(valueOn(rows, "2025-12-19")?.value).toBe(1_900);
+    expect(valueOn(rows, "2025-12-20")?.value).toBeNull();
+    expect(valueOn(rows, "2025-12-31")?.value).toBeNull();
+    expect(valueOn(rows, "2026-01-01")?.value).toBe(100);
+  });
+
+  it("makes a day unavailable when its month began before the rows read (boundary: the 45 day read)", () => {
+    const rows = connected([], "2025-12-05");
+    expect(valueOn(rows, "2025-12-17")?.value).toBeNull();
+    expect(valueOn(rows, "2026-01-03")?.value).toBe(300);
+  });
+
+  it("shows the previous month's total in the monthly view, so the month compares", () => {
+    // The monthly read of connected(): November's part month returns no row.
+    const rows = [monthToDate("2025-12-31", 3_100), monthToDate("2026-01-09", 900), live("2026-01-15")];
+    const [series] = buildTrends(rows, connections, "monthly", NOW);
+    expect(series?.points.slice(-3)).toEqual([point("2025-11", null), point("2025-12", 3_100), point("2026-01", 1_500)]);
+    expect(series?.comparison).toMatchObject({ status: "change", direction: "down", previous: 3_100 });
+  });
+
+  it("leaves a month whose last day is missing unavailable in the monthly view (boundary)", () => {
+    // The month to date runs through 2025-12-30 only.
+    expect(valueOn([monthToDate("2025-12-30", 3_000), live("2026-01-15")], "2025-12", "monthly")?.value).toBeNull();
+  });
+
+  it("leaves a month with a missing day unavailable in the monthly view, which reads its first day alone", () => {
+    expect(valueOn([monthToDate("2025-12-01", 100), live("2026-01-15")], "2025-12", "monthly")?.value).toBeNull();
+  });
+
+  it("monthly: keeps another account's month when a new account's daily amounts start inside it", () => {
+    // a2 was read live all along; a1 connected on 2026-01-10 with daily amounts from 2025-11-09,
+    // so its November is a part month, which the monthly read returns no row for.
+    const monthEnds = ["2025-11-30", "2025-12-31", "2026-01-15"].flatMap((date) => older(date, date));
+    const rows = [...monthEnds, monthToDate("2025-12-31", 3_100), monthToDate("2026-01-09", 900), live("2026-01-15")];
+    const [series] = buildTrends(rows, connections, "monthly", NOW);
+    expect(series?.points.slice(-3)).toEqual([point("2025-11", 6_000), point("2025-12", 9_300), point("2026-01", 4_500)]);
+  });
+
+  it("monthly: makes the whole bucket unavailable when the new account's whole month has a missing day", () => {
+    const monthEnds = ["2025-11-30", "2025-12-31", "2026-01-15"].flatMap((date) => older(date, date));
+    const rows = [...monthEnds, monthToDate("2025-12-01", 100), monthToDate("2026-01-09", 900), live("2026-01-15")];
+    const [series] = buildTrends(rows, connections, "monthly", NOW);
+    expect(series?.points.slice(-3)).toEqual([point("2025-11", 6_000), point("2025-12", null), point("2026-01", 4_500)]);
+  });
+
+  it("daily: keeps another account's days before the first month a new account's daily amounts make whole", () => {
+    // a1's daily amounts start on 2025-12-05, so December before them is a part month.
+    const rows = [...older("2025-12-01"), ...connected([], "2025-12-05")];
+    expect(valueOn(rows, "2025-12-17")?.value).toBe(3_400);
+    expect(valueOn(rows, "2025-12-31")?.value).toBe(6_200);
+    expect(valueOn(rows, "2026-01-01")?.value).toBe(300);
+    expect(valueOn(rows, "2026-01-03")?.value).toBe(900);
+    expect(valueOn(rows, "2026-01-10")?.value).toBe(3_000);
+  });
+
+  it("daily: makes the whole bucket unavailable for a day missing after the new account's first whole day (boundary)", () => {
+    const rows = [...older("2025-12-01"), ...connected(["2026-01-05"], "2025-12-05")];
+    expect(valueOn(rows, "2026-01-04")?.value).toBe(1_200);
+    expect(valueOn(rows, "2026-01-05")?.value).toBeNull();
+    expect(valueOn(rows, "2026-01-09")?.value).toBeNull();
+    expect(valueOn(rows, "2026-01-10")?.value).toBe(3_000);
+  });
+
+  it("plots daily amounts as they are in a series with no running total (boundary)", () => {
+    const rows = days("2025-12-17", "2026-01-09").map((date) => dailyAmount(date, 40));
+    expect(valueOn(rows, "2025-12-20")?.value).toBe(40);
+    expect(valueOn(rows, "2026-01-09")?.value).toBe(40);
   });
 });

@@ -356,6 +356,59 @@ describe("findAnomalies", () => {
   });
 });
 
+describe("findAnomalies with a first sync's daily amounts (#706)", () => {
+  /** What the month to date spend gained on `date`, stated on a first sync at `syncedAt`. */
+  const dailyAmount = (date: string, amountMinor: number, syncedAt: string): AnomalyRow =>
+    row({ snapshot_date: date, amount_minor: amountMinor, period_start: `${date}T00:00:00.000Z`, period_end: `${addUtcDays(date, 1)}T00:00:00.000Z`, retrieved_at: syncedAt });
+
+  /**
+   * A first sync at 09:00 on `firstDay`: a daily amount for each of `backfilled` days before it, then
+   * a live month to date reading from `firstDay` to `lastDay`, adding `daily(day)` each day.
+   */
+  function connected(firstDay: string, lastDay: string, backfilled: number, daily: (date: string) => number): AnomalyRow[] {
+    const syncedAt = `${firstDay}T09:00:00.000Z`;
+    const rows: AnomalyRow[] = [];
+    for (let date = addUtcDays(firstDay, -backfilled); date < firstDay; date = addUtcDays(date, 1)) rows.push(dailyAmount(date, daily(date), syncedAt));
+    for (let date = firstDay; date <= lastDay; date = addUtcDays(date, 1)) {
+      const monthStart = `${date.slice(0, 7)}-01`;
+      let total = 0;
+      for (let day = monthStart; day <= date; day = addUtcDays(day, 1)) total += daily(day);
+      const nextMonth = new Date(Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 1)).toISOString();
+      rows.push(row({ snapshot_date: date, amount_minor: total, period_start: `${monthStart}T00:00:00.000Z`, period_end: nextMonth }));
+    }
+    return rows;
+  }
+
+  it("flags a spike on the day after the first sync against 14 backfilled days", () => {
+    const rows = connected("2026-10-16", "2026-10-17", 14, (date) => (date === "2026-10-17" ? 40_000 : 10_000));
+    expect(anomaliesFor({ date: "2026-10-17", rows, connections: [VERCEL], mutes: [] })).toEqual([
+      // 2026-10-03 to 2026-10-15 from the backfill; the first sync's own day has no amount.
+      expect.objectContaining({ date: "2026-10-17", value: 40_000, usual: 10_000, historyDays: 13, accrual: "period_to_date" }),
+    ]);
+  });
+
+  it("gives the first sync's own day no amount, as its reading can correct the days before it", () => {
+    const rows = connected("2026-10-16", "2026-10-16", 14, (date) => (date === "2026-10-16" ? 40_000 : 10_000));
+    expect(anomaliesFor({ date: "2026-10-16", rows, connections: [VERCEL], mutes: [] })).toEqual([]);
+  });
+
+  it("flags an unusual backfilled day, which what changed checks on day one", () => {
+    const rows = connected("2026-11-05", "2026-11-05", 21, (date) => (date === "2026-10-30" ? 40_000 : 10_000));
+    expect(anomaliesFor({ date: "2026-10-30", rows, connections: [VERCEL], mutes: [] })).toEqual([
+      expect.objectContaining({ date: "2026-10-30", value: 40_000, usual: 10_000 }),
+    ]);
+  });
+
+  it("never flags a backfilled first day of a month, where a plan fee lands (boundary)", () => {
+    const rows = connected("2026-11-05", "2026-11-05", 21, (date) => (date === "2026-11-01" ? 90_000 : 10_000));
+    expect(anomaliesFor({ date: "2026-11-01", rows, connections: [VERCEL], mutes: [] })).toEqual([]);
+    // Nor does its fee count in the history of the days after it.
+    expect(anomaliesFor({ date: "2026-11-02", rows: rows.map((snapshot) => (snapshot.snapshot_date === "2026-11-02" ? { ...snapshot, amount_minor: 40_000 } : snapshot)), connections: [VERCEL], mutes: [] })).toEqual([
+      expect.objectContaining({ date: "2026-11-02", value: 40_000, usual: 10_000 }),
+    ]);
+  });
+});
+
 describe("checkedRows", () => {
   it("keeps only the rows detection checks: no breakdown beside its parent, no day inside its month", () => {
     const rows = [

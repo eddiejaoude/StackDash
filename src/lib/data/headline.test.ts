@@ -4,8 +4,8 @@ import type { AccountInput, ConnectionInput } from "@/lib/dashboard/aggregate";
 import type { HeadlineEventTypes, HeadlineWindows } from "@/lib/dashboard/headline";
 import { EMPTY_SCOPE } from "@/lib/filters/scope";
 
-import type { WorkspaceScope } from "./dashboard";
-import { getHeadlineEvents } from "./headline";
+import type { SnapshotReadFilters, WorkspaceScope } from "./dashboard";
+import { getHeadlineEvents, getHeadlineSnapshots } from "./headline";
 
 /*
  * The headline's event reads (#346): every connection's first reading comes from one
@@ -16,8 +16,11 @@ import { getHeadlineEvents } from "./headline";
 type Rpc = Readonly<{ name: string; args: Readonly<Record<string, unknown>> }>;
 type RpcResult = { data: unknown; error: { message: string } | null };
 
-const { rpcs, results, scope } = vi.hoisted(() => ({
+const { rpcs, results, scope, loads, firstSynced } = vi.hoisted(() => ({
   rpcs: [] as Rpc[],
+  loads: [] as Array<Readonly<{ since: string; purpose: string; filters: SnapshotReadFilters | undefined }>>,
+  /** The accounts `getAccountsFirstSyncedFrom` answers with, and the days it was asked about. */
+  firstSynced: { ids: [] as string[], days: [] as string[] },
   results: new Map<string, RpcResult>(),
   scope: { current: { connections: [], accounts: [], projects: [] } as WorkspaceScope },
 }));
@@ -33,7 +36,14 @@ vi.mock("@/lib/supabase/server", () => ({
 
 vi.mock("./dashboard", () => ({
   getWorkspaceScope: async () => scope.current,
-  loadSnapshots: async () => ({ rows: [], completeFrom: null }),
+  getAccountsFirstSyncedFrom: async (_workspaceId: string, day: string) => {
+    firstSynced.days.push(day);
+    return firstSynced.ids;
+  },
+  loadSnapshots: async (_workspaceId: string, since: string, purpose: string, filters?: SnapshotReadFilters) => {
+    loads.push({ since, purpose, filters });
+    return { rows: [], completeFrom: null };
+  },
 }));
 
 const WORKSPACE_ID = "34600000-0000-4000-8000-000000000001";
@@ -157,5 +167,80 @@ describe("getHeadlineEvents first readings", () => {
     await expect(getHeadlineEvents(WORKSPACE_ID, EMPTY_SCOPE, WINDOWS, EVENT_TYPES)).rejects.toThrow(
       "Failed to read the connections' first snapshots",
     );
+  });
+});
+
+describe("getHeadlineSnapshots read bounds (#706)", () => {
+  beforeEach(() => {
+    loads.length = 0;
+    firstSynced.ids = [];
+    firstSynced.days.length = 0;
+  });
+
+  const signupTotals: HeadlineEventTypes = { ...EVENT_TYPES, signupDailyTotals: ["posthog.signups.daily"] };
+  const MONEY = { kinds: ["revenue", "verified_spend", "estimated_spend"] };
+  const SIGNUPS = { kinds: ["usage"], metricKeys: ["posthog.signups.daily"] };
+  const midMonthWeek: HeadlineWindows = { ...WINDOWS, previous: { start: "2026-11-09", end: "2026-11-12" }, current: { start: "2026-11-16", end: "2026-11-19" } };
+
+  it.each([
+    {
+      case: "a week reads both from the day before its previous window",
+      windows: midMonthWeek,
+      since: "2026-11-08",
+    },
+    {
+      case: "a month reads both from the day before its previous window",
+      windows: { kind: "month", complete: false, previous: { start: "2026-10-01", end: "2026-10-12" }, current: { start: "2026-11-01", end: "2026-11-12" } },
+      since: "2026-09-30",
+    },
+  ] satisfies Array<{ case: string; windows: HeadlineWindows; since: string }>)("$case", async ({ windows, since }) => {
+    await getHeadlineSnapshots(WORKSPACE_ID, EMPTY_SCOPE, windows, signupTotals);
+    expect([...loads].sort((a, b) => a.purpose.localeCompare(b.purpose))).toEqual([
+      { since, purpose: "headline money", filters: MONEY },
+      { since, purpose: "headline signups", filters: SIGNUPS },
+    ]);
+  });
+
+  it("a week also reads the days of its month before that, of only the accounts first synced in them", async () => {
+    firstSynced.ids = [accountId(1, 0), accountId(2, 0)];
+    await getHeadlineSnapshots(WORKSPACE_ID, EMPTY_SCOPE, midMonthWeek, signupTotals);
+    expect(firstSynced.days).toEqual(["2026-11-01"]);
+    // By purpose: the past days' read starts only once its accounts are known.
+    expect([...loads].sort((a, b) => a.purpose.localeCompare(b.purpose))).toEqual([
+      { since: "2026-11-08", purpose: "headline money", filters: MONEY },
+      { since: "2026-11-01", purpose: "headline money past days", filters: { ...MONEY, accountIds: firstSynced.ids, before: "2026-11-08" } },
+      { since: "2026-11-08", purpose: "headline signups", filters: SIGNUPS },
+    ]);
+  });
+
+  it("a week with no account first synced in its month's earlier days reads none of them", async () => {
+    await getHeadlineSnapshots(WORKSPACE_ID, EMPTY_SCOPE, midMonthWeek, signupTotals);
+    expect(firstSynced.days).toEqual(["2026-11-01"]);
+    expect(loads.map((load) => load.purpose)).not.toContain("headline money past days");
+  });
+
+  it.each([
+    { case: "a week whose previous window starts on the 2nd: the day before is the 1st (boundary)", windows: WINDOWS },
+    {
+      case: "a month",
+      windows: { kind: "month", complete: false, previous: { start: "2026-10-01", end: "2026-10-12" }, current: { start: "2026-11-01", end: "2026-11-12" } },
+    },
+  ] satisfies Array<{ case: string; windows: HeadlineWindows }>)("$case: has no earlier days to read and looks up no account", async ({ windows }) => {
+    firstSynced.ids = [accountId(1, 0)];
+    await getHeadlineSnapshots(WORKSPACE_ID, EMPTY_SCOPE, windows, signupTotals);
+    expect(firstSynced.days).toEqual([]);
+    expect(loads.map((load) => load.purpose)).not.toContain("headline money past days");
+  });
+
+  it("a week whose previous window starts on the 1st reads the whole month before it (boundary)", async () => {
+    firstSynced.ids = [accountId(1, 0)];
+    const windows: HeadlineWindows = { ...WINDOWS, previous: { start: "2026-06-01", end: "2026-06-03" }, current: { start: "2026-06-08", end: "2026-06-10" } };
+    await getHeadlineSnapshots(WORKSPACE_ID, EMPTY_SCOPE, windows, signupTotals);
+    expect(firstSynced.days).toEqual(["2026-05-01"]);
+    expect(loads).toContainEqual({
+      since: "2026-05-01",
+      purpose: "headline money past days",
+      filters: { ...MONEY, accountIds: firstSynced.ids, before: "2026-05-31" },
+    });
   });
 });

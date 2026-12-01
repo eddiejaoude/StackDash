@@ -87,7 +87,7 @@ curl -sS -H "Authorization: Bearer $STACKDASH_API_KEY" "$STACKDASH_URL/api/v1/co
 
 ### Usage and spend
 
-`GET /api/v1/usage-snapshots` needs `usage:read`. It returns one row per provider account, metric, and UTC day, newest day first; the latest day of a metric is its current value. Filters: `from` and `to` (UTC days, inclusive), `metric_key`, `kind` (`verified_spend`, `estimated_spend`, `included_allowance`, `remaining_allowance`, `usage`, `credit_balance`, `revenue`), `provider`, `connection_id`, and `project_id`.
+`GET /api/v1/usage-snapshots` needs `usage:read`. It returns one row per provider account, metric, and UTC day, newest day first; the latest day of a metric is its current value. A provider account's first sync can also store rows for up to 62 days before it, so rows can be dated before the connection existed: their `retrieved_at` is that first sync, later than their day. Such a row of a running total holds what the total gained that day, over a period of exactly that day, not the running total. Filters: `from` and `to` (UTC days, inclusive), `metric_key`, `kind` (`verified_spend`, `estimated_spend`, `included_allowance`, `remaining_allowance`, `usage`, `credit_balance`, `revenue`), `provider`, `connection_id`, and `project_id`.
 
 ```bash
 curl -sS -H "Authorization: Bearer $STACKDASH_API_KEY" "$STACKDASH_URL/api/v1/usage-snapshots?metric_key=fake.spend&limit=10"

@@ -340,3 +340,99 @@ describe("the first whole day of each capped dashboard read (#336)", () => {
     expect(headline.completeFrom).toBe(completeFrom);
   });
 });
+
+describe("the headline week's money before the day before its previous window (#706)", () => {
+  // The previous week starts on Monday 2026-11-09, so the strip reads from 2026-11-08, and a first
+  // sync's past days can need the days of November before it.
+  const WINDOWS: HeadlineWindows = {
+    kind: "week",
+    complete: false,
+    current: { start: "2026-11-16", end: "2026-11-17" },
+    previous: { start: "2026-11-09", end: "2026-11-10" },
+  };
+  const NO_EVENT_TYPES: HeadlineEventTypes = { signups: [], deploys: [], failedDeploys: [], signupDailyTotals: [] };
+  // First synced the instant before November, the instant it began, and not yet: a first sync that
+  // stored its rows and stopped before it set first_synced_at.
+  const BEFORE = "26300000-0000-4000-8000-0000000000b1";
+  const FROM = "26300000-0000-4000-8000-0000000000b2";
+  const PENDING = "26300000-0000-4000-8000-0000000000b3";
+  const FIRST_SYNCED: Readonly<Record<string, string | null>> = {
+    [BEFORE]: "2026-10-31T23:59:59.999Z",
+    [FROM]: "2026-11-01T00:00:00.000Z",
+    [PENDING]: null,
+  };
+
+  function spend(account: string, date: string, suffix: string): Row {
+    return { ...snapshot(date), id: `${account}-${date}-${suffix}`, external_account_id: account, metric_key: `spend_${suffix}` };
+  }
+
+  /** The three accounts on one connection, and `rows` behind the fake PostgREST. */
+  function seedAccounts(rows: readonly Row[]) {
+    const fake = fakeSupabase({
+      connections: [{ id: CONNECTION, workspace_id: WORKSPACE, provider: "github", created_at: "2026-01-01T00:00:00.000Z" }],
+      external_accounts: Object.entries(FIRST_SYNCED).map(([id, firstSyncedAt]) => ({
+        id,
+        workspace_id: WORKSPACE,
+        connection_id: CONNECTION,
+        included: true,
+        project_id: null,
+        display_name: id,
+        first_synced_at: firstSyncedAt,
+      })),
+      projects: [],
+      usage_snapshots: rows,
+    });
+    state.db = fake.db;
+    requests = fake.requests;
+  }
+
+  let warn: MockInstance<typeof log.warn>;
+  beforeEach(() => {
+    warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    warn.mockRestore();
+  });
+
+  it("reads November's earlier days only of the accounts first synced in it or not yet", async () => {
+    const days = Array.from({ length: 10 }, (_, index) => `2026-11-${String(10 - index).padStart(2, "0")}`);
+    seedAccounts(Object.keys(FIRST_SYNCED).flatMap((account) => days.map((date) => spend(account, date, "0"))));
+    const headline = await getHeadlineSnapshots(WORKSPACE, EMPTY_SCOPE, WINDOWS, NO_EVENT_TYPES);
+    const datesOf = (account: string) => dates(headline.rows.filter((row) => row.external_account_id === account));
+    expect(datesOf(BEFORE)).toEqual(["2026-11-10", "2026-11-09", "2026-11-08"]);
+    expect(datesOf(FROM)).toEqual(days);
+    expect(datesOf(PENDING)).toEqual(days);
+    // Newest first across both reads.
+    expect(dates(headline.rows)).toEqual([...dates(headline.rows)].sort().reverse());
+    expect(snapshotDateFilters()).toEqual([["gte.2026-11-08"], ["gte.2026-11-01", "lt.2026-11-08"]]);
+    const pastDays = requests.filter((request) => request.table === "usage_snapshots").at(-1);
+    expect(pastDays?.filters).toContainEqual(["external_account_id", `in.(${FROM},${PENDING})`]);
+    expect(headline.completeFrom).toBeNull();
+  });
+
+  it("an account first synced before November is read from the day before the window only, so its history does not reach the cap", async () => {
+    // 9,500 rows of its own on 2026-11-03 and 600 since 2026-11-08: from 2026-11-01 that is past the cap.
+    seedAccounts([
+      ...Array.from({ length: 600 }, (_, index) => spend(BEFORE, "2026-11-09", String(index))),
+      ...Array.from({ length: 9_500 }, (_, index) => spend(BEFORE, "2026-11-03", String(index))),
+    ]);
+    const headline = await getHeadlineSnapshots(WORKSPACE, EMPTY_SCOPE, WINDOWS, NO_EVENT_TYPES);
+    expect(headline.rows).toHaveLength(600);
+    expect(headline.completeFrom).toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+    // The accounts first synced in November hold nothing before 2026-11-08 here, and are still asked for.
+    expect(snapshotDateFilters()).toEqual([["gte.2026-11-08"], ["gte.2026-11-01", "lt.2026-11-08"]]);
+  });
+
+  it("a past days read stopped at the cap is whole from the day after its oldest day read", async () => {
+    seedAccounts([
+      spend(FROM, "2026-11-09", "0"),
+      ...Array.from({ length: 10_000 }, (_, index) => spend(FROM, "2026-11-05", String(index))),
+      spend(FROM, "2026-11-02", "0"),
+    ]);
+    const headline = await getHeadlineSnapshots(WORKSPACE, EMPTY_SCOPE, WINDOWS, NO_EVENT_TYPES);
+    expect(headline.rows).toHaveLength(10_001);
+    expect(headline.completeFrom).toBe("2026-11-06");
+    expect(warn).toHaveBeenCalledWith("dashboard.snapshots_truncated", { workspaceId: WORKSPACE, purpose: "headline money past days", rows: 10_000 });
+  });
+});

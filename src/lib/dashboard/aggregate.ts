@@ -17,6 +17,7 @@
  * - A value that is missing is `null` and shown as "Unavailable", never as 0.
  * - A value is stale when it was retrieved more than two poll intervals ago.
  */
+import { breakdownParentOf, breakdownTotalOf } from "@/lib/adapters/metrics";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import type { AdapterCapabilities } from "@/lib/adapters/types";
 import { formatDateTime, formatList, formatRelative } from "@/lib/format";
@@ -256,6 +257,24 @@ export function isCurrentPeriod(row: SnapshotInput, now: Date): boolean {
 }
 
 /**
+ * Whether a row is a daily amount (#706): a running total's past day, stated on an account's first
+ * sync (`AdapterMetric.forDate`), holding what the total gained on its snapshot date. A money or
+ * usage row whose period is exactly its snapshot date's UTC day and that was read on a later UTC
+ * day, which no live reading is: a live row's snapshot date is the day it was read. Never the
+ * latest row of its key, so no current value reads it; the history readers add it as that day's
+ * amount (the headline strip, the trends, and anomaly detection).
+ */
+export function isDailyAmount(
+  row: Pick<SnapshotInput, "kind" | "snapshot_date" | "period_start" | "period_end" | "retrieved_at">,
+): boolean {
+  if (row.kind === "included_allowance" || row.kind === "remaining_allowance") return false;
+  if (row.period_start === null || row.period_end === null) return false;
+  const start = Date.parse(`${row.snapshot_date}T00:00:00.000Z`);
+  if (Date.parse(row.period_start) !== start || Date.parse(row.period_end) !== start + DAY_MS) return false;
+  return new Date(row.retrieved_at).toISOString().slice(0, 10) > row.snapshot_date;
+}
+
+/**
  * Rows PostHog stored before #204 named each product's spend `posthog.<type>.spend`; it is now
  * `posthog.spend.current.<type>`, a breakdown of the organization's `posthog.spend.current`. Old rows
  * stay in the read windows for weeks (`SNAPSHOT_WINDOW_DAYS` on the dashboard), so they are read as
@@ -264,7 +283,9 @@ export function isCurrentPeriod(row: SnapshotInput, now: Date): boolean {
 const LEGACY_POSTHOG_PRODUCT_SPEND = /^posthog\.[a-z0-9_]+\.spend$/;
 
 /**
- * Breakdowns are dropped so nothing is counted twice. Within one account, kind, and currency:
+ * Breakdowns are dropped so nothing is counted twice. Within one account, kind, and currency, a
+ * total supersedes its breakdowns (`breakdownParentOf`, the rule validation applies to a first
+ * sync's past days too):
  * - a total (`<prefix>.total`) supersedes its parts (`<prefix>.<part>`), as Vercel reports them;
  * - a metric supersedes the keys one segment below it, as GitHub reports per product
  *   (`github.spend.actions`) and per SKU (`github.spend.actions.actions_linux`), and PostHog per
@@ -273,14 +294,11 @@ const LEGACY_POSTHOG_PRODUCT_SPEND = /^posthog\.[a-z0-9_]+\.spend$/;
 export function dropSupersededBreakdowns<T extends SnapshotInput>(rows: readonly T[]): T[] {
   const groupOf = (row: T, key: string) => `${row.external_account_id} ${row.kind} ${row.currency ?? ""} ${key}`;
   const parents = new Set<string>();
-  for (const row of rows) {
-    parents.add(groupOf(row, row.metric_key.endsWith(".total") ? row.metric_key.slice(0, -".total".length) : row.metric_key));
-  }
+  for (const row of rows) parents.add(groupOf(row, breakdownTotalOf(row.metric_key)));
   return rows.filter((row) => {
     const key = row.metric_key;
-    if (key.endsWith(".total")) return true;
-    const parent = LEGACY_POSTHOG_PRODUCT_SPEND.test(key) ? "posthog.spend.current" : key.slice(0, key.lastIndexOf("."));
-    return !parents.has(groupOf(row, parent));
+    const parent = LEGACY_POSTHOG_PRODUCT_SPEND.test(key) ? "posthog.spend.current" : breakdownParentOf(key);
+    return parent === null || !parents.has(groupOf(row, parent));
   });
 }
 

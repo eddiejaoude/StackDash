@@ -7,6 +7,7 @@ import {
   PermissionMissingError,
   RateLimitedError,
 } from "@/lib/adapters/errors";
+import { backfillFrom } from "@/lib/adapters/backfill";
 import { validateAdapterEvents } from "@/lib/adapters/events";
 import { validateAdapterMetrics } from "@/lib/adapters/metrics";
 import { declaredProjectedSpend } from "@/lib/adapters/registry";
@@ -203,14 +204,21 @@ async function syncConnection(
   const missingScopes = new Set(adapter.detectMissingPermissions({ scopes: credential.scopes }));
 
   for (const account of accounts) {
+    // Only an account's first sync may state past days (#706); a later one, a reconnect included
+    // (it keeps first_synced_at), only reads on. The clock is read before the adapter's, so every
+    // past day it states falls before the day it reads.
+    const backfill = account.first_synced_at === null ? backfillFrom(deps.now()) : undefined;
     const result = await adapter.sync(
-      account.sync_cursor === null
-        ? { credential, externalAccountId: account.external_id }
-        : { credential, externalAccountId: account.external_id, cursor: account.sync_cursor },
+      {
+        credential,
+        externalAccountId: account.external_id,
+        ...(account.sync_cursor === null ? {} : { cursor: account.sync_cursor }),
+        ...(backfill === undefined ? {} : { backfillFrom: backfill }),
+      },
       ctx,
     );
 
-    const metrics = validateAdapterMetrics(adapter.id, result.metrics);
+    const metrics = validateAdapterMetrics(adapter.id, result.metrics, { backfillFrom: backfill });
     const events = validateAdapterEvents(adapter.eventTypes, result.events);
     if (!metrics.ok || !events.ok) {
       throw new InvalidResponseError(`${adapter.id} adapter returned an invalid batch`, {

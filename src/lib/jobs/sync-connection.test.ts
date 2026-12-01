@@ -2,16 +2,17 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { fakeAdapter, type FakeMode } from "@/lib/adapters/fake";
 import { gitlabAdapter } from "@/lib/adapters/gitlab";
+import type { AdapterMetric } from "@/lib/adapters/metrics";
 import { simulatedAdapters } from "@/lib/adapters/simulated";
 import { simulatedCredentialMetadata, SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
-import { Secret, type OAuthClient, type OAuthCredential, type ProviderAdapter } from "@/lib/adapters/types";
+import { Secret, type OAuthClient, type OAuthCredential, type ProviderAdapter, type SyncInput } from "@/lib/adapters/types";
 import { TOKEN_REFRESH_SKEW_MS } from "@/lib/connections/credential-refresh";
 import type { LogFields, Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 
 import { BACKOFF_CAP_MS, backoffCeilingMs } from "./backoff";
 import { FIRST_SYNC_SUMMARY_TYPE_ID } from "./first-sync-summary";
-import { ALLOWANCE_RESET_TYPE_ID } from "./ingest";
+import { ALLOWANCE_RESET_TYPE_ID, utcDate } from "./ingest";
 import { MemoryJobStore, type MemoryConnection, type MemoryEvent } from "./memory-store";
 import { runTick, type TickResult } from "./runner";
 import type { ClaimedJob } from "./store";
@@ -958,5 +959,187 @@ describe("sync job: an uninstall applied while the sync runs (#487)", () => {
     });
     expect(harness.infos.filter((line) => line.event === "sync.superseded")).toHaveLength(0);
     expect(harness.sourceWebhookCalls).toHaveLength(1);
+  });
+});
+
+describe("sync job: past days on the first sync (#706)", () => {
+  const DAY_MS = 86_400_000;
+  const dayOf = (date: string) => ({ type: "period", start: new Date(`${date}T00:00:00.000Z`), end: new Date(Date.parse(`${date}T00:00:00.000Z`) + DAY_MS) }) as const;
+
+  /** The fake adapter, stating what `extra` returns beside its live month to date spend, and recording each input. */
+  function stating(inputs: SyncInput[], extra: (live: AdapterMetric & { kind: "verified_spend" }, input: SyncInput) => AdapterMetric[]): ProviderAdapter {
+    return {
+      ...fakeAdapter,
+      sync: async (input, ctx) => {
+        inputs.push(input);
+        const result = await fakeAdapter.sync(input, ctx);
+        const live = result.metrics.find((metric) => metric.metricKey === "fake.spend.month");
+        if (live?.kind !== "verified_spend") throw new Error("the fake adapter reports no month to date spend");
+        return { ...result, metrics: [...result.metrics, ...extra(live, input)] };
+      },
+    };
+  }
+
+  /** A daily amount of `amountMinor` for every day the input allows, up to the day before the sync. */
+  const backfilled = (amountMinor: number) => (live: AdapterMetric & { kind: "verified_spend" }, input: SyncInput): AdapterMetric[] => {
+    if (input.backfillFrom === undefined) return [];
+    const days: AdapterMetric[] = [];
+    for (let day = Date.parse(`${input.backfillFrom}T00:00:00.000Z`); day < Date.parse(`${utcDate(live.retrievedAt)}T00:00:00.000Z`); day += DAY_MS) {
+      days.push({ ...live, amountMinor, forDate: utcDate(new Date(day)), timeframe: dayOf(utcDate(new Date(day))) });
+    }
+    return days;
+  };
+
+  function spendRows(harness: Harness, accountIndex = 0) {
+    const account = harness.store.accounts[accountIndex];
+    return harness.store.snapshots
+      .filter((row) => row.external_account_id === account?.id && row.metric_key === "fake.spend.month")
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
+  }
+
+  async function syncAgain(harness: Harness) {
+    await harness.store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId: harness.connectionId });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+  }
+
+  it("passes backfillFrom, 62 UTC days back, only while the account's first_synced_at is null", async () => {
+    const inputs: SyncInput[] = [];
+    const harness = setup({ adapter: stating(inputs, backfilled(10)) });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(inputs.map((input) => input.backfillFrom)).toEqual(["2026-08-13", "2026-08-13"]);
+
+    harness.advance(60 * 60_000);
+    await syncAgain(harness);
+    expect(inputs).toHaveLength(4);
+    expect(inputs.slice(2).some((input) => "backfillFrom" in input)).toBe(false);
+  });
+
+  it("passes none to an account that synced before, such as a reconnected one (boundary: first_synced_at set)", async () => {
+    const inputs: SyncInput[] = [];
+    const harness = setup({ accounts: 1, adapter: stating(inputs, backfilled(10)) });
+    for (const account of harness.store.accounts) account.first_synced_at = "2026-09-01T00:00:00.000Z";
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect("backfillFrom" in (inputs[0] ?? {})).toBe(false);
+    expect(spendRows(harness).map((row) => row.snapshot_date)).toEqual(["2026-10-14"]);
+  });
+
+  it("stores each past day under its forDate, beside the live reading of the sync's own day", async () => {
+    const harness = setup({ accounts: 1, adapter: stating([], backfilled(10)) });
+    await harness.tick();
+    const rows = spendRows(harness);
+    expect(rows).toHaveLength(63);
+    expect(rows[0]).toMatchObject({
+      snapshot_date: "2026-08-13",
+      amount_minor: 10,
+      period_start: "2026-08-13T00:00:00.000Z",
+      period_end: "2026-08-14T00:00:00.000Z",
+      retrieved_at: "2026-10-14T10:00:00.000Z",
+    });
+    expect(rows.at(-2)).toMatchObject({ snapshot_date: "2026-10-13", period_start: "2026-10-13T00:00:00.000Z" });
+    expect(rows.at(-1)).toMatchObject({ snapshot_date: "2026-10-14", period_start: "2026-10-01T00:00:00.000Z" });
+  });
+
+  it("updates the same rows and adds none when a first sync is retried on the same day (boundary: retry)", async () => {
+    let amountMinor = 10;
+    const harness = setup({ accounts: 1, adapter: stating([], (live, input) => backfilled(amountMinor)(live, input)) });
+    await harness.tick();
+    const count = harness.store.snapshots.length;
+
+    // As a first sync that stored its snapshots and failed before marking the account synced.
+    for (const account of harness.store.accounts) account.first_synced_at = null;
+    amountMinor = 25;
+    harness.advance(60 * 60_000);
+    await syncAgain(harness);
+
+    expect(harness.store.snapshots).toHaveLength(count);
+    expect(spendRows(harness).slice(0, -1).every((row) => row.amount_minor === 25)).toBe(true);
+  });
+
+  it("replaces the first attempt's live row with a daily amount when the retry runs on a later UTC day (boundary: retry)", async () => {
+    const harness = setup({ accounts: 1, adapter: stating([], backfilled(10)) });
+    await harness.tick();
+    for (const account of harness.store.accounts) account.first_synced_at = null;
+    harness.setNow("2026-10-15T10:00:00.000Z");
+    await syncAgain(harness);
+
+    const rows = spendRows(harness);
+    // 2026-08-13 from the first attempt, 2026-08-14 to 2026-10-14 from the retry, and its live day.
+    expect(rows).toHaveLength(64);
+    expect(rows.at(-2)).toMatchObject({ snapshot_date: "2026-10-14", period_start: "2026-10-14T00:00:00.000Z", amount_minor: 10 });
+    expect(rows.at(-1)).toMatchObject({ snapshot_date: "2026-10-15", period_start: "2026-10-01T00:00:00.000Z" });
+  });
+
+  const pastSpend = (live: AdapterMetric & { kind: "verified_spend" }, forDate: string): AdapterMetric => ({
+    ...live,
+    amountMinor: 10,
+    forDate,
+    timeframe: dayOf(forDate),
+  });
+
+  it.each<[string, (live: AdapterMetric & { kind: "verified_spend" }) => AdapterMetric[], string | null]>([
+    ["a past day on a later sync", (live) => [pastSpend(live, "2026-10-13")], "2026-09-01T00:00:00.000Z"],
+    ["a day before backfillFrom (boundary: 63 days back)", (live) => [pastSpend(live, "2026-08-12")], null],
+    ["the day it was read (boundary)", (live) => [pastSpend(live, "2026-10-14")], null],
+    [
+      "none of the three shapes",
+      (live) => [{ ...pastSpend(live, "2026-10-13"), timeframe: { type: "period", start: new Date("2026-10-12T00:00:00.000Z"), end: new Date("2026-10-14T00:00:00.000Z") } }],
+      null,
+    ],
+    ["no live reading of its key", (live) => [{ ...pastSpend(live, "2026-10-13"), metricKey: "fake.spend.other" }], null],
+    [
+      "a live running total that starts mid-month",
+      (live) => [
+        { ...live, metricKey: "fake.spend.week", timeframe: { type: "period", start: new Date("2026-10-12T00:00:00.000Z"), end: new Date("2026-10-15T00:00:00.000Z") } },
+        { ...pastSpend(live, "2026-10-13"), metricKey: "fake.spend.week" },
+      ],
+      null,
+    ],
+    [
+      "a live finished billing period",
+      (live) => [
+        { ...live, metricKey: "fake.spend.invoice", timeframe: { type: "period", start: new Date("2026-09-01T00:00:00.000Z"), end: new Date("2026-10-01T00:00:00.000Z") } },
+        { ...pastSpend(live, "2026-10-13"), metricKey: "fake.spend.invoice" },
+      ],
+      null,
+    ],
+    ["the same day stated twice", (live) => [pastSpend(live, "2026-10-13"), pastSpend(live, "2026-10-13")], null],
+    [
+      "a breakdown beside its live total",
+      (live) => [
+        { ...live, metricKey: "fake.spend.month.compute" },
+        { ...pastSpend(live, "2026-10-13"), metricKey: "fake.spend.month.compute" },
+      ],
+      null,
+    ],
+    ["a reset time", (live) => [{ ...pastSpend(live, "2026-10-13"), resetsAt: new Date("2026-11-01T00:00:00.000Z") }], null],
+    [
+      "an allowance",
+      (live) => [
+        {
+          kind: "included_allowance",
+          metricKey: "fake.requests.included",
+          label: "Requests included in the plan",
+          value: 50_000,
+          unit: "requests",
+          timeframe: { type: "point", at: new Date("2026-10-13T12:00:00.000Z") },
+          externalAccountId: live.externalAccountId,
+          retrievedAt: live.retrievedAt,
+          provenance: live.provenance,
+          forDate: "2026-10-13",
+        },
+      ],
+      null,
+    ],
+  ])("fails the sync as an invalid response and stores nothing for %s", async (_case, extra, firstSyncedAt) => {
+    const harness = setup({ accounts: 1, adapter: stating([], extra) });
+    for (const account of harness.store.accounts) account.first_synced_at = firstSyncedAt;
+    await harness.tick();
+
+    expect(connectionOf(harness).last_error_code).toBe("invalid_response");
+    expect(harness.store.snapshots).toEqual([]);
+    expect(harness.store.accounts[0]?.first_synced_at).toBe(firstSyncedAt);
   });
 });

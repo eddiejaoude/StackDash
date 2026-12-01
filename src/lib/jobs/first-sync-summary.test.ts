@@ -155,3 +155,21 @@ describe("buildFirstSyncSummary (#677)", () => {
     expect(summary?.body).toBe("Monthly email quota: 0% used, 0 emails of 3,000 emails.");
   });
 });
+
+describe("buildFirstSyncSummary with past days (#706)", () => {
+  it("reads the live reading of each metric, never a past day the same sync stated", () => {
+    // What the month's usage gained on each day before the sync, far over the quota.
+    const past: AdapterMetric[] = Array.from({ length: 19 }, (_, index) => {
+      const start = new Date(Date.UTC(2026, 10, index + 1));
+      return {
+        ...monthlyUsed,
+        value: 9_000,
+        timeframe: { type: "period", start, end: new Date(start.getTime() + 86_400_000) },
+        forDate: start.toISOString().slice(0, 10),
+      };
+    });
+    const live = build({ metrics: monthlyQuota });
+    expect(live?.body).toBe("Monthly email quota: 68% used, 2,040 emails of 3,000 emails.");
+    expect(build({ metrics: [...past, ...monthlyQuota] })).toEqual(live);
+  });
+});

@@ -110,6 +110,28 @@ describe("toSnapshotRow", () => {
       resets_at: "2026-12-01T00:00:00.000Z",
     });
   });
+
+  it("stores a past day under its forDate, keeping when it was read (#706)", () => {
+    const live: AdapterMetric = {
+      kind: "verified_spend",
+      metricKey: "fake.spend.month",
+      label: "Spend this month",
+      timeframe: { type: "period", start: new Date("2026-10-31T00:00:00.000Z"), end: new Date("2026-11-01T00:00:00.000Z") },
+      amountMinor: 120,
+      currency: "USD",
+      externalAccountId: "fake-acct-1",
+      retrievedAt,
+      provenance: { source: "provider_api" },
+    };
+    expect(toSnapshotRow({ ...live, forDate: "2026-10-31" }, connection, account)).toMatchObject({
+      snapshot_date: "2026-10-31",
+      retrieved_at: "2026-11-01T00:30:00.000Z",
+      period_start: "2026-10-31T00:00:00.000Z",
+      period_end: "2026-11-01T00:00:00.000Z",
+    });
+    // The same metric without a forDate is stored on the day it was read (boundary).
+    expect(toSnapshotRow(live, connection, account).snapshot_date).toBe("2026-11-01");
+  });
 });
 
 describe("allowanceResetEvents", () => {

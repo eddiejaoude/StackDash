@@ -202,6 +202,63 @@ async function seedStoppedAccount(workspace: TestWorkspace): Promise<{ today: st
   return { today };
 }
 
+/**
+ * One fake account first read today, whose first sync also stored past days (#706): what its month
+ * to date spend gained on each of the 62 days before today, $1.00 a day, all read on that sync, and
+ * today's live month to date.
+ */
+async function seedBackfilled(workspace: TestWorkspace): Promise<{ yesterday: string; monthToDateYesterday: number }> {
+  const admin = adminClient();
+  const now = Date.now();
+  const todayStart = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  const syncedAt = new Date(Math.max(todayStart, now - 60_000)).toISOString();
+  const { data: connection, error: connectionError } = await admin
+    .from("connections")
+    .insert({
+      workspace_id: workspace.id,
+      provider: "fake",
+      status: "active",
+      granted_at: syncedAt,
+      display_name: "Fake billing account",
+      poll_interval_seconds: 3_600,
+      last_synced_at: syncedAt,
+      next_sync_at: notDueForAMonth(),
+    })
+    .select("id")
+    .single();
+  if (connectionError) throw new Error(`Seeding a connection failed (code ${connectionError.code}).`);
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .insert({ workspace_id: workspace.id, connection_id: connection.id, external_id: "acct_backfilled", display_name: "Production", kind: "account" })
+    .select("id")
+    .single();
+  if (accountError) throw new Error(`Seeding an account failed (code ${accountError.code}).`);
+
+  const spend = (day: number, fields: Pick<SnapshotInsert, "amount_minor" | "period_start" | "period_end">): SnapshotInsert => ({
+    workspace_id: workspace.id,
+    connection_id: connection.id,
+    external_account_id: account.id,
+    metric_key: "fake.spend.month",
+    kind: "verified_spend",
+    label: "Spend this month",
+    snapshot_date: utcDate(day),
+    currency: "USD",
+    retrieved_at: syncedAt,
+    provenance_source: "provider_api",
+    ...fields,
+  });
+  const rows: SnapshotInsert[] = [];
+  for (let day = todayStart - 62 * DAY_MS; day < todayStart; day += DAY_MS) {
+    rows.push(spend(day, { amount_minor: 100, period_start: new Date(day).toISOString(), period_end: new Date(day + DAY_MS).toISOString() }));
+  }
+  const monthStart = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), 1);
+  rows.push(spend(todayStart, { amount_minor: 100 * new Date(now).getUTCDate(), period_start: new Date(monthStart).toISOString(), period_end: syncedAt }));
+  const { error } = await admin.from("usage_snapshots").insert(rows);
+  if (error) throw new Error(`Seeding snapshots failed (code ${error.code}).`);
+  const yesterday = todayStart - DAY_MS;
+  return { yesterday: utcDate(yesterday), monthToDateYesterday: 100 * new Date(yesterday).getUTCDate() };
+}
+
 ownerTest.describe("dashboard trends", () => {
   ownerTest("charts each metric with a table, shows a gap as unavailable, and marks estimates", async ({ page }) => {
     const workspace = await createTestWorkspace("Dashboard trends");
@@ -378,6 +435,38 @@ ownerTest.describe("dashboard trends", () => {
       const monthly = page.getByRole("region", { name: "Trends" }).getByRole("figure", { name });
       // Staging is not expected after its last month, so this month and last month have values.
       await expect(monthly).toContainText("Up 50 percent from last month");
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+  ownerTest("charts a connection's past days, stored on its first sync, as its month to date (#706)", async ({ page }) => {
+    const workspace = await createTestWorkspace("Dashboard trends backfilled");
+    try {
+      const { yesterday, monthToDateYesterday } = await seedBackfilled(workspace);
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+      const trends = page.getByRole("region", { name: "Trends" });
+      const spend = trends.getByRole("figure", { name: "Spend this month (Example provider, USD)" });
+      await expect(spend).toBeVisible();
+
+      // Keyboard only: from the period choice, Tab reaches the chart's table and opens it.
+      await trends.getByRole("link", { name: "Monthly, last 13 months" }).focus();
+      const tableToggle = spend.getByText("Show the values as a table");
+      for (let step = 0; step < 12; step += 1) {
+        await page.keyboard.press("Tab");
+        if (await tableToggle.evaluate((element) => element === document.activeElement)) break;
+      }
+      await expect(tableToggle).toBeFocused();
+      await page.keyboard.press("Enter");
+      const table = spend.getByRole("table", { name: /daily values for the last 30 days/ });
+      await expect(table).toBeVisible();
+      if (process.env.PW_PR_EVIDENCE === "1") await spend.screenshot({ path: "pr-evidence/after/trends-backfilled-daily.png", animations: "disabled" });
+
+      // The day before the connection was first read has the month to date its past days make.
+      const before = table.getByRole("row", { name: new RegExp(`^${yesterday}`) });
+      await expect(before).toContainText(new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(monthToDateYesterday / 100));
+      await expect(before.getByRole("cell", { name: "Unavailable", exact: true })).toHaveCount(0);
+
+      await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
     }

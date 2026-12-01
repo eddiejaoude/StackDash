@@ -216,6 +216,34 @@ describe("daily summary (#64)", () => {
       ]);
     });
 
+    it("reads the same values and projections beside a first sync's past days (#706)", async () => {
+      const lines = async (withPast: boolean) => {
+        const { store, deps } = setup("2026-11-06T00:05:00.000Z");
+        const fake = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "fake", status: "needs_attention" });
+        const resets = { resets_at: "2026-12-01T00:00:00.000Z" };
+        store.snapshots.push(
+          ...daily(fake.id, [100, 200, 300, 400, 500], { metric_key: "fake.spend.month", kind: "verified_spend" }),
+          ...daily(fake.id, [400, 800, 1200, 1600, 2000], { metric_key: "fake.requests.month", kind: "usage", label: "Requests this month", ...resets }),
+        );
+        if (withPast) {
+          // What each total gained on the days before the first sync on 2026-11-01, read then.
+          for (let date = "2026-10-01"; date < "2026-11-01"; date = addUtcDays(date, 1)) {
+            const day = { snapshot_date: date, period_start: `${date}T00:00:00.000Z`, period_end: `${addUtcDays(date, 1)}T00:00:00.000Z`, point_at: null };
+            const past = { connection_id: fake.id, external_account_id: ACCOUNT, retrieved_at: "2026-11-01T06:00:00.000Z", ...day };
+            store.snapshots.push(
+              snapshot({ ...past, metric_key: "fake.spend.month", kind: "verified_spend", amount_minor: 90_000, currency: "USD" }),
+              snapshot({ ...past, metric_key: "fake.requests.month", kind: "usage", label: "Requests this month", value: 90_000, unit: "requests" }),
+            );
+          }
+        }
+        await runTick(deps);
+        return summaries(store)[0]?.body;
+      };
+      const live = await lines(false);
+      expect(live).toContain("Example provider: Spending on track for $30.75 by 2026-11-30 (estimate by StackDash)");
+      expect(await lines(true)).toBe(live);
+    });
+
     it("says why there is no projection with fewer than 3 days of data", async () => {
       const { store, deps } = setup("2026-11-03T00:05:00.000Z");
       const fake = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "fake", status: "needs_attention" });

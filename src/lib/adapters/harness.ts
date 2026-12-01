@@ -3,7 +3,7 @@ import { toSnapshotRow } from "@/lib/jobs/ingest";
 import type { LogFields } from "@/lib/log/logger";
 import { AchievementSchema, achievementRuleMetricKey, achievementRuleTypeIds } from "./achievements";
 import { EventTypeSchema, validateAdapterEvents } from "./events";
-import { validateAdapterMetrics, type AdapterMetric } from "./metrics";
+import { validateAdapterMetrics, type AdapterMetric, type MetricValidationOptions } from "./metrics";
 import {
   connectionModes,
   Secret,
@@ -381,11 +381,18 @@ function batchProblems(label: string, batch: BatchValidation<unknown>): string[]
  * One `sync` result against the gates the sync runner applies before storing anything
  * (`src/lib/jobs/sync-connection.ts`), plus what the dashboard and achievements assume: every
  * metric kind is a declared capability, a declared projection is estimated spend, and a declared
- * daily total is usage over exactly one whole UTC day.
+ * daily total is usage over exactly one whole UTC day. Pass `backfillFrom` for a result of an
+ * account's first sync, as the sync runner does (`SyncInput.backfillFrom`): without it, any past
+ * day (`AdapterMetric.forDate`) is a problem.
  */
-export function checkSyncResult(adapter: ProviderAdapter<string>, externalAccountId: string, result: SyncResult): string[] {
+export function checkSyncResult(
+  adapter: ProviderAdapter<string>,
+  externalAccountId: string,
+  result: SyncResult,
+  options: MetricValidationOptions = {},
+): string[] {
   const problems = [
-    ...batchProblems("metrics", validateAdapterMetrics(adapter.id, result.metrics)),
+    ...batchProblems("metrics", validateAdapterMetrics(adapter.id, result.metrics, options)),
     ...batchProblems("events", validateAdapterEvents(adapter.eventTypes, result.events)),
   ];
 

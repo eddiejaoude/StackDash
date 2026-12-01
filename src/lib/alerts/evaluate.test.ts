@@ -598,3 +598,24 @@ describe("joinAlertSnapshots", () => {
     expect(joinAlertSnapshots([stored], listed, accounts)).toEqual([]);
   });
 });
+
+describe("a first sync's past days (#706)", () => {
+  it("fire nothing and change nothing that fires: alerts read current values only", () => {
+    // What October's spend and usage gained on each day before the first sync on 2026-10-20, far
+    // over every threshold, as daily amounts read that day.
+    const past = Array.from({ length: 19 }, (_, index) => {
+      const date = `2026-10-${String(index + 1).padStart(2, "0")}`;
+      const period = { period_start: `${date}T00:00:00.000Z`, period_end: new Date(Date.parse(`${date}T00:00:00.000Z`) + 86_400_000).toISOString() };
+      return [
+        spend(900_000, "USD", { snapshot_date: date, ...period }),
+        used(50_000, { snapshot_date: date, ...period }),
+      ];
+    }).flat();
+    const live = [limit(10_000), used(9_500), spend(4_000, "USD")];
+    const rules = [rule({ id: "allowance", threshold_percent: 90 }), spendRule(5_000, "USD", { id: "spend" }), budgetRule(50, { id: "budget" })];
+
+    const withoutPast = evaluate(rules, live);
+    expect(withoutPast.map((trigger) => trigger.ruleId)).toEqual(["allowance"]);
+    expect(evaluate(rules, [...past, ...live])).toEqual(withoutPast);
+  });
+});
