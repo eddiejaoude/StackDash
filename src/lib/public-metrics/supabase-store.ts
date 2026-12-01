@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { z } from "zod";
 
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { log } from "@/lib/log/logger";
@@ -68,6 +69,17 @@ export class AccountBoundError extends Error {
   override readonly name = "AccountBoundError";
 }
 
+/**
+ * The `or` filter of the `project_or_unassigned` scope. The id goes into the filter's text, where
+ * anything but a uuid could add conditions and, under the service role, read another project's
+ * accounts, so anything else is refused before a request is made.
+ */
+function unassignedOrProjectFilter(projectId: string): string {
+  // `guid`, not `uuid`: fixtures use hand-written ids that skip the RFC version bits.
+  if (!z.guid().safeParse(projectId).success) throw new Error("A metric store's project id must be a uuid");
+  return `project_id.is.null,project_id.eq.${projectId}`;
+}
+
 export function createSupabaseMetricStore(
   db: SupabaseClient<Database>,
   workspaceId: string,
@@ -83,8 +95,7 @@ export function createSupabaseMetricStore(
             ? included
             : scope.projectId === null
               ? included.is("project_id", null)
-              : // The id comes from the database, so it is safe inside the PostgREST filter.
-                included.or(`project_id.is.null,project_id.eq.${scope.projectId}`);
+              : included.or(unassignedOrProjectFilter(scope.projectId));
       const accounts = await scoped.order("id").limit(ACCOUNTS_LIMIT + 1);
       if (accounts.error) throw new Error("Failed to load the project's accounts", { cause: accounts.error });
       // Every number rests on every included account, so a read that may be missing some publishes

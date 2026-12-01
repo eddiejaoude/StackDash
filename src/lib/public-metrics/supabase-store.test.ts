@@ -273,5 +273,11 @@ describe("createSupabaseMetricStore accounts", () => {
       const read = await createSupabaseMetricStore(mixedWorkspace(), WORKSPACE_ID, { kind: "project_or_unassigned", projectId: null }).accounts();
       expect(read.map((account) => account.accountId)).toEqual([uuid(1, 1)]);
     });
+
+    it("refuses a project id that is not a uuid, which could add conditions to the filter (boundary: injected filter)", async () => {
+      const injected = `${PROJECT_ID},project_id.eq.${OTHER_PROJECT_ID}`;
+      const read = createSupabaseMetricStore(mixedWorkspace(), WORKSPACE_ID, { kind: "project_or_unassigned", projectId: injected }).accounts();
+      await expect(read).rejects.toThrow("A metric store's project id must be a uuid");
+    });
   });
 });
