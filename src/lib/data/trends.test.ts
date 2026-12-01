@@ -7,6 +7,7 @@ import { trendWindowStart, type TrendGranularity } from "@/lib/dashboard/trends"
 import { EMPTY_SCOPE } from "@/lib/filters/scope";
 import { log } from "@/lib/log/logger";
 import { fakeSupabase, type PageRequest, type Row } from "@/lib/supabase/fake-postgrest";
+import { ID_FILTER_CHUNK_SIZE, MAX_REQUEST_TARGET_BYTES } from "@/lib/supabase/paging";
 
 import { getDashboardData } from "./dashboard";
 import { getHeadlineSnapshots } from "./headline";
@@ -434,5 +435,33 @@ describe("the headline week's money before the day before its previous window (#
     expect(headline.rows).toHaveLength(10_001);
     expect(headline.completeFrom).toBe("2026-11-06");
     expect(warn).toHaveBeenCalledWith("dashboard.snapshots_truncated", { workspaceId: WORKSPACE, purpose: "headline money past days", rows: 10_000 });
+  });
+
+  it("reads the past days of the most accounts it asks for in lists the gateway accepts (boundary: 1,000 accounts)", async () => {
+    // getAccountsFirstSyncedFrom reads at most 1,000 accounts, and none of these has its first sync yet.
+    const accounts = Array.from({ length: 1_000 }, (_, index) => `26300000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    const fake = fakeSupabase({
+      connections: [{ id: CONNECTION, workspace_id: WORKSPACE, provider: "github", created_at: "2026-01-01T00:00:00.000Z" }],
+      external_accounts: accounts.map((id) => ({
+        id,
+        workspace_id: WORKSPACE,
+        connection_id: CONNECTION,
+        included: true,
+        project_id: null,
+        display_name: id,
+        first_synced_at: null,
+      })),
+      projects: [],
+      // One past day each, the later accounts on the later days, so the lists' rows interleave.
+      usage_snapshots: accounts.map((account, index) => spend(account, `2026-11-0${1 + Math.floor((index * 7) / accounts.length)}`, "0")),
+    });
+    state.db = fake.db;
+    const headline = await getHeadlineSnapshots(WORKSPACE, EMPTY_SCOPE, WINDOWS, NO_EVENT_TYPES);
+    expect(new Set(headline.rows.map((row) => row.external_account_id))).toEqual(new Set(accounts));
+    expect(dates(headline.rows)).toEqual([...dates(headline.rows)].sort().reverse());
+    expect(headline.completeFrom).toBeNull();
+    const pastDays = fake.requests.filter((request) => request.table === "usage_snapshots" && request.filters.some(([column]) => column === "external_account_id"));
+    expect(pastDays).toHaveLength(accounts.length / ID_FILTER_CHUNK_SIZE);
+    for (const request of fake.requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
   });
 });

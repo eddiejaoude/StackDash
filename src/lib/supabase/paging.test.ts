@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { MAX_ROWS_PER_REQUEST, readAllPages } from "./paging";
+import { ID_FILTER_CHUNK_SIZE, MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "./paging";
 
 /** A query of `count` rows behind PostgREST's `.range`, which never returns more than max_rows. */
 function table(count: number) {
@@ -65,5 +65,73 @@ describe("readAllPages", () => {
   it("pages at the row cap the Data API is configured with (boundary: supabase/config.toml max_rows)", () => {
     const config = readFileSync(new URL("../../../supabase/config.toml", import.meta.url), "utf8");
     expect(Number(/^max_rows = (\d+)$/m.exec(config)?.[1])).toBe(MAX_ROWS_PER_REQUEST);
+  });
+});
+
+type AccountRow = Readonly<{ account: string; key: number }>;
+
+/**
+ * `count` accounts and `rows(index)` rows of each, keyed so the later accounts hold the earlier
+ * rows: a merge has to interleave the lists rather than append them. `readChunk` reads one list of
+ * accounts as a capped read does, in key order up to `maxRows`, a read of exactly `maxRows` rows
+ * being possibly incomplete (readAllPages), and records each list it was asked for.
+ */
+function accounts(count: number, rows: (index: number) => number = () => 1) {
+  const ids = Array.from({ length: count }, (_, index) => `account-${String(index).padStart(4, "0")}`);
+  const all: AccountRow[] = ids.flatMap((account, index) =>
+    Array.from({ length: rows(index) }, (_, row) => ({ account, key: (count - index) * 1_000 + row })),
+  );
+  const ordered = all.toSorted((a, b) => a.key - b.key);
+  const lists: (readonly string[])[] = [];
+  const readChunk = (maxRows: number) => async (list: readonly string[]): Promise<PagedRows<AccountRow>> => {
+    lists.push(list);
+    const matching = ordered.filter((row) => list.includes(row.account));
+    return { rows: matching.slice(0, maxRows), complete: matching.length < maxRows };
+  };
+  return { ids, ordered, lists, readChunk };
+}
+
+const byKey = (a: AccountRow, b: AccountRow) => a.key - b.key;
+
+describe("readAllByIdChunks", () => {
+  it.each([
+    { name: "no ids", count: 0, lists: [] },
+    { name: "one under the list size", count: ID_FILTER_CHUNK_SIZE - 1, lists: [ID_FILTER_CHUNK_SIZE - 1] },
+    { name: "exactly the list size", count: ID_FILTER_CHUNK_SIZE, lists: [ID_FILTER_CHUNK_SIZE] },
+    { name: "one over the list size", count: ID_FILTER_CHUNK_SIZE + 1, lists: [ID_FILTER_CHUNK_SIZE, 1] },
+  ])("reads every id once, in lists of at most ID_FILTER_CHUNK_SIZE, and merges their rows in order (boundary: $name)", async ({ count, lists }) => {
+    const query = accounts(count);
+    const read = await readAllByIdChunks(query.ids, query.readChunk(10_000), byKey, 10_000);
+    expect(query.lists.map((list) => list.length)).toEqual(lists);
+    expect(query.lists.flat()).toEqual(query.ids);
+    // The last account's row comes first although its list was read last.
+    expect(read).toEqual({ rows: query.ordered, complete: true });
+  });
+
+  it("keeps the first maxRows rows across the lists and says the read may be incomplete (boundary: more rows than the bound)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE + 1, () => 2);
+    const read = await readAllByIdChunks(query.ids, query.readChunk(150), byKey, 150);
+    expect(read).toEqual({ rows: query.ordered.slice(0, 150), complete: false });
+  });
+
+  it("is complete when every list was read whole and their rows fill the bound exactly (boundary: rows equal to the bound)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE + 1);
+    const read = await readAllByIdChunks(query.ids, query.readChunk(ID_FILTER_CHUNK_SIZE + 1), byKey, ID_FILTER_CHUNK_SIZE + 1);
+    expect(read).toEqual({ rows: query.ordered, complete: true });
+  });
+
+  it("is incomplete when one list stopped at the bound, though the rows together do not pass it (boundary: one cut list)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE + 1, (index) => (index === 0 ? 150 : 0));
+    const read = await readAllByIdChunks(query.ids, query.readChunk(150), byKey, 150);
+    expect(read).toEqual({ rows: query.ordered, complete: false });
+  });
+
+  it("passes on the error of one list (boundary: a failed request)", async () => {
+    const query = accounts(ID_FILTER_CHUNK_SIZE + 1);
+    const failing = async (list: readonly string[]) => {
+      if (list.length === 1) throw new Error("list failed");
+      return query.readChunk(10_000)(list);
+    };
+    await expect(readAllByIdChunks(query.ids, failing, byKey, 10_000)).rejects.toThrow("list failed");
   });
 });

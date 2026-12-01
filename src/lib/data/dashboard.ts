@@ -6,7 +6,7 @@ import { addUtcDays } from "@/lib/alerts/anomaly";
 import type { AccountInput, ConnectionInput, ProjectInput, SnapshotInput } from "@/lib/dashboard/aggregate";
 import { applyScope, type ScopeFilters } from "@/lib/filters/scope";
 import { log } from "@/lib/log/logger";
-import { readAllPages, type PagedRows } from "@/lib/supabase/paging";
+import { readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
 import { createClient } from "@/lib/supabase/server";
 
 /** The workspace's connections, included accounts, and projects: what the scope filter offers. */
@@ -58,16 +58,23 @@ export type SnapshotReadFilters = Readonly<{
   kinds?: readonly SnapshotInput["kind"][];
   /** Only rows of these metrics. */
   metricKeys?: readonly string[];
-  /** Only rows of these accounts. */
+  /** Only rows of these accounts, read in lists of ID_FILTER_CHUNK_SIZE so no request URL outgrows the gateway's limit. */
   accountIds?: readonly string[];
   /** Only rows dated before this UTC day. */
   before?: string;
 }>;
 
+/** Newest day first, a snapshot read's order; rows of one day keep the order they were read in. */
+function newestDayFirst(a: SnapshotInput, b: SnapshotInput): number {
+  if (a.snapshot_date === b.snapshot_date) return 0;
+  return a.snapshot_date < b.snapshot_date ? 1 : -1;
+}
+
 /**
  * The workspace's snapshots dated `sinceDate` or later, newest first, as one paged query on the
  * `(workspace_id, snapshot_date desc)` index, and the first day the read holds in full (#336).
- * `purpose` names the caller in the truncation warning.
+ * `purpose` names the caller in the truncation warning. `accountIds` splits the query into one per
+ * list of ids (`readAllByIdChunks`), merged under the same cap.
  */
 export async function loadSnapshots(
   workspaceId: string,
@@ -76,23 +83,28 @@ export async function loadSnapshots(
   { kinds, metricKeys, accountIds, before }: SnapshotReadFilters = {},
 ): Promise<SnapshotRead> {
   const supabase = await createClient();
-  const read = await readAllPages(async (from, to) => {
-    let query = supabase
-      .from("usage_snapshots")
-      .select(SNAPSHOT_COLUMNS)
-      .eq("workspace_id", workspaceId)
-      .gte("snapshot_date", sinceDate);
-    if (kinds !== undefined) query = query.in("kind", kinds);
-    if (metricKeys !== undefined) query = query.in("metric_key", metricKeys);
-    if (accountIds !== undefined) query = query.in("external_account_id", accountIds);
-    if (before !== undefined) query = query.lt("snapshot_date", before);
-    const { data, error } = await query
-      .order("snapshot_date", { ascending: false })
-      .order("id", { ascending: true })
-      .range(from, to);
-    if (error) throw new Error("Failed to load usage snapshots", { cause: error });
-    return data;
-  }, SNAPSHOT_MAX_ROWS);
+  const readOf = (ids: readonly string[] | undefined) =>
+    readAllPages(async (from, to) => {
+      let query = supabase
+        .from("usage_snapshots")
+        .select(SNAPSHOT_COLUMNS)
+        .eq("workspace_id", workspaceId)
+        .gte("snapshot_date", sinceDate);
+      if (kinds !== undefined) query = query.in("kind", kinds);
+      if (metricKeys !== undefined) query = query.in("metric_key", metricKeys);
+      if (ids !== undefined) query = query.in("external_account_id", ids);
+      if (before !== undefined) query = query.lt("snapshot_date", before);
+      const { data, error } = await query
+        .order("snapshot_date", { ascending: false })
+        .order("id", { ascending: true })
+        .range(from, to);
+      if (error) throw new Error("Failed to load usage snapshots", { cause: error });
+      return data;
+    }, SNAPSHOT_MAX_ROWS);
+  const read =
+    accountIds === undefined
+      ? await readOf(undefined)
+      : await readAllByIdChunks<SnapshotInput>(accountIds, readOf, newestDayFirst, SNAPSHOT_MAX_ROWS);
   // Newest first, so what was left out is the oldest history; current values are still shown, and
   // the dashboard names the day from which each part is whole (#336).
   if (!read.complete) log.warn("dashboard.snapshots_truncated", { workspaceId, purpose, rows: read.rows.length });
