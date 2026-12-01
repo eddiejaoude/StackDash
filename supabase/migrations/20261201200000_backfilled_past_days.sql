@@ -35,10 +35,10 @@
 --   function again. On 43,416 synthetic rows with one connection backfilled (744 past day rows)
 --   the whole read went from 2 pages, 1,452 rows, 23 to 24 ms to 2 pages, 1,440 rows, 30 to 32 ms;
 --   on the 73,016 rows above from 4 pages, 3,052 rows, 89 to 95 ms to 4 pages, 3,040 rows, 128 to
---   135 ms, past the 100 ms target for an interactive read that it was near before: the time is
---   the scan and grouping every page repeats, about 22 ms before and 32 ms now, not the rows
---   returned. Returning every daily amount instead took 10 pages and stopped at the 10,000 row cap
---   (797 to 808 ms).
+--   135 ms: the time is the scan and grouping every page repeats, about 22 ms before and 32 ms
+--   now, not the rows returned. That is past the 100 ms target for an interactive read, and
+--   grouping once per read instead of once per page is #673. Returning every daily amount instead
+--   took 10 pages and stopped at the 10,000 row cap (797 to 808 ms).
 --
 -- All measured with explain (analyze, buffers) and quoted on #706.
 

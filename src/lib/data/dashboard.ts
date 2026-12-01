@@ -98,8 +98,10 @@ export async function loadSnapshots(
  * first: everything the monthly trend sums (#317), and the first day the read holds in full (#336).
  * Grouped in the database (`usage_snapshot_monthly_latest`), so the read grows with months, not
  * days, and a long history no longer pushes the oldest months past the cap. The function reads
- * nothing for a non-member. Every page runs the grouping again, about 15 ms for 13 months of 105
- * daily metrics (#317).
+ * nothing for a non-member. Every page runs the grouping again: the cost per page and for the
+ * whole read is measured in the header of the function's last migration
+ * (supabase/migrations/20261201200000_backfilled_past_days.sql), and grouping once per read is
+ * #673.
  */
 export async function loadMonthlySnapshots(workspaceId: string, sinceDate: string): Promise<SnapshotRead> {
   const supabase = await createClient();
