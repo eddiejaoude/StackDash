@@ -76,6 +76,19 @@ function readFrom(rows: readonly Row[], deliveries: readonly Row[] = []) {
   return requests;
 }
 
+/**
+ * Serves loadWebhookEndpoint's read of `row`, with its connection's `status` embedded as PostgREST
+ * answers `connections!inner(status)`; the fake PostgREST does not embed.
+ */
+function readEndpoint(row: Row, status: "active" | "revoked") {
+  const { db } = fakeSupabase({}, {}, ({ table, filters }) =>
+    table === "webhook_endpoints" && filters.some(([column, filter]) => column === "id" && filter === `eq.${String(row.id)}`)
+      ? Response.json([{ ...row, connections: { status } }])
+      : undefined,
+  );
+  vi.mocked(createAdminClient).mockReturnValue(db);
+}
+
 const newEndpoint = (secret: string): NewWebhookEndpoint => ({
   id: ENDPOINT_ID,
   workspaceId: WORKSPACE_ID,
@@ -113,12 +126,25 @@ describe("insertWebhookEndpoint and loadWebhookEndpoint (#28)", () => {
     // Neither the secret nor its bytes (bytea travels as hex) are stored in the clear.
     expect(JSON.stringify(row)).not.toContain(secret);
     expect(JSON.stringify(row)).not.toContain(Buffer.from(secret).toString("hex"));
-    readFrom([row]);
+    readEndpoint(row, "active");
 
     const endpoint = await loadWebhookEndpoint(ENDPOINT_ID);
 
-    expect(endpoint).toEqual({ id: ENDPOINT_ID, provider: "fake", workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, secret: expect.any(Secret) });
+    expect(endpoint).toEqual({
+      id: ENDPOINT_ID,
+      provider: "fake",
+      workspaceId: WORKSPACE_ID,
+      connectionId: CONNECTION_ID,
+      secret: expect.any(Secret),
+      connectionRevoked: false,
+    });
     expect(endpoint?.secret.reveal()).toBe(secret);
+  });
+
+  it("says when the endpoint's connection is disconnected, so the route refuses its deliveries (#534)", async () => {
+    readEndpoint(await sealed("whsec-test"), "revoked");
+
+    expect((await loadWebhookEndpoint(ENDPOINT_ID))?.connectionRevoked).toBe(true);
   });
 
   it.each([

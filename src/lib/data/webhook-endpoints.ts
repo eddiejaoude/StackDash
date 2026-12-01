@@ -29,6 +29,10 @@ export type WebhookEndpoint = Readonly<{
   workspaceId: string;
   connectionId: string;
   secret: Secret;
+  // The endpoint's connection is disconnected: the webhook route refuses every delivery to it like
+  // one to an unknown URL (#534), since disconnect keeps the endpoint while GitLab webhooks it
+  // could not delete are still recorded.
+  connectionRevoked: boolean;
 }>;
 
 export type WebhookSetupMode = Database["public"]["Enums"]["webhook_setup_mode"];
@@ -180,18 +184,19 @@ export async function replaceWebhookEndpointSecret({
 }
 
 /**
- * The endpoint a delivery was sent to, with its secret decrypted, or null when there is no such
- * endpoint (including an id that is not a uuid) or its secret cannot be read: the key is not
- * configured or the record fails authentication. Either way the delivery cannot be verified, so
- * the route refuses it like an unknown endpoint. Only the webhook route may call this, and never
- * log the result.
+ * The endpoint a delivery was sent to, with its secret decrypted and whether its connection is
+ * disconnected, read in one query; or null when there is no such endpoint (including an id that is
+ * not a uuid) or its secret cannot be read: the key is not configured or the record fails
+ * authentication. Either way the delivery cannot be verified, so the route refuses it like an
+ * unknown endpoint. Only the webhook route and the pass after a sync may call this, and never log
+ * the result.
  */
 export async function loadWebhookEndpoint(endpointId: string): Promise<WebhookEndpoint | null> {
   if (!EndpointIdSchema.safeParse(endpointId).success) return null;
 
   const { data, error } = await createAdminClient()
     .from("webhook_endpoints")
-    .select("id, workspace_id, connection_id, provider, key_id, iv, ciphertext, auth_tag")
+    .select("id, workspace_id, connection_id, provider, key_id, iv, ciphertext, auth_tag, connections!inner(status)")
     .eq("id", endpointId)
     .maybeSingle();
   if (error) throw failure("select", error);
@@ -218,6 +223,7 @@ export async function loadWebhookEndpoint(endpointId: string): Promise<WebhookEn
     workspaceId: data.workspace_id,
     connectionId: data.connection_id,
     secret: new Secret(parsed.data.secret),
+    connectionRevoked: data.connections.status === "revoked",
   };
 }
 

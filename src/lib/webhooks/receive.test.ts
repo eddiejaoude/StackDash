@@ -417,6 +417,7 @@ describe("receiveWebhook", () => {
       workspaceId: "11111111-1111-4111-8111-111111111111",
       connectionId: "33333333-3333-4333-8333-333333333333",
       secret: new Secret(SECRET),
+      connectionRevoked: false,
     };
 
     it("verifies against the endpoint's own secret and records the endpoint id", async () => {
@@ -444,6 +445,38 @@ describe("receiveWebhook", () => {
       const response = await receive(deps, delivery(EVENT_BODY), "fake", ENDPOINT_ID);
       expect(response.status).toBe(404);
       expect(webhookJobs()).toHaveLength(0);
+    });
+
+    it("answers an endpoint whose connection is disconnected as it does an unknown one, counting, parsing, and storing nothing (#534)", async () => {
+      const unknown = setup({ getAdapter: () => connectionFake, loadWebhookEndpoint: async () => null });
+      const unknownResponse = await receive(unknown.deps, delivery(EVENT_BODY), "fake", ENDPOINT_ID);
+      const counted: string[] = [];
+      const sources: unknown[] = [];
+      const recorded: RecordWebhookDeliveryInput[] = [];
+      const { deps, webhookJobs } = setup({
+        getAdapter: () => connectionFake,
+        // Signed with the endpoint's own secret, which a disconnect that left GitLab webhooks keeps.
+        loadWebhookEndpoint: async () => ({ ...endpoint, connectionRevoked: true }),
+        loadEndpointConnection: () => Promise.reject(new Error("must not be called")),
+        countEndpointDelivery: async (id) => {
+          counted.push(id);
+          return 1;
+        },
+        recordWebhookSource: async (input) => {
+          sources.push(input);
+          return true;
+        },
+        recordWebhookDelivery: async (input) => {
+          recorded.push(input);
+          return true;
+        },
+      });
+
+      const response = await receive(deps, delivery(EVENT_BODY), "fake", ENDPOINT_ID);
+
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual(await unknownResponse.json());
+      expect({ counted, sources, recorded, jobs: webhookJobs() }).toEqual({ counted: [], sources: [], recorded: [], jobs: [] });
     });
 
     it("rejects a delivery signed with the instance secret instead of the endpoint's with 401", async () => {

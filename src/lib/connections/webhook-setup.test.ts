@@ -815,6 +815,7 @@ describe("one webhook per source (#428)", () => {
       workspaceId: WORKSPACE_ID,
       connectionId: CONNECTION_ID,
       secret: new Secret("stored-endpoint-secret"),
+      connectionRevoked: false,
     };
 
     beforeEach(() => {
