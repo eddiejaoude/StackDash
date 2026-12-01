@@ -119,7 +119,7 @@ Daily line items for every metered product. **Only for organizations on the enha
 | `month` | 1 to 12. No default documented: omitting it returns the whole year |
 | `day` | 1 to 31 |
 
-Each `usageItems[]` entry: `date` (string, one UTC day), `product` (for example `Actions`), `sku` (for example `Actions Linux`), `quantity` (integer, in `unitType`), `unitType` (for example `minutes`), `pricePerUnit` (USD number), `grossAmount`, `discountAmount`, `netAmount` (USD numbers), `organizationName`, `repositoryName` (optional, `owner/repo`).
+Each `usageItems[]` entry: `date` (string, the day of the line item, for example `2023-08-01`; StackDash reads it as a UTC day, which the reference does not state: see [Unverified](#unverified)), `product` (for example `Actions`), `sku` (for example `Actions Linux`), `quantity` (integer, in `unitType`), `unitType` (for example `minutes`), `pricePerUnit` (USD number), `grossAmount`, `discountAmount`, `netAmount` (USD numbers), `organizationName`, `repositoryName` (optional, `owner/repo`).
 
 Granularity: per day, product, SKU, and repository where the product has one. `netAmount = grossAmount - discountAmount` is what GitHub bills; `discountAmount` covers included usage and free usage (for example standard runners in public repositories). StackDash requests `year` and `month` for the current month on each sync, and the previous month too during the first 3 days of a new month to pick up late usage. It keeps each item's `date`, `product`, and `netAmount`: the daily spend per product.
 
@@ -129,7 +129,7 @@ Public preview, subject to change. Aggregated over the requested period (default
 
 StackDash stores the same money at three levels: month to date per product (`github.spend.<product>`), per SKU (`github.spend.<product>.<sku>`), and per product per UTC day (`github.daily_spend.<product>`). Spend totals, alerts, and the daily summary count only the month to date per product. A SKU row is a breakdown of its product, and a day row lies inside the month, so neither is added again (`countedSnapshots` in `src/lib/dashboard/aggregate.ts`).
 
-Each day of `github.daily_spend.<product>` has its own row, stored on the UTC day after it, once the day has ended: a finished day, as `docs/adapters.md` ("Past days on the first sync") describes. Yesterday's spend is the sync's live reading. Every earlier day of the months a sync reads is stated again on every sync, as that day's own row (`forDate`), so late usage for a day replaces its row instead of being lost, and a second sync on the same day replaces the rows the first one stored. Today's spend is still running, so it is first stored tomorrow; the month to date already counts it. Unusual day checks read each stored day, except a day stored beside a month to date that holds it, which they read through the month to date.
+Each day of `github.daily_spend.<product>` has its own row, stored on the UTC day after it, once the day has ended: a finished day, as `docs/adapters.md` ("Past days on the first sync") describes. Yesterday's spend is the sync's live reading. Every earlier day of the months a sync reads is stated again on every sync, as that day's own row (`forDate`), so late usage for a day replaces its row instead of being lost, and a second sync on the same day replaces the rows the first one stored. Today's spend is still running, so it is first stored tomorrow; the month to date already counts it. Unusual day checks read a day's row only where no month to date of the same month is stored beside it: days before the account's first sync, days no sync ran, and a month's last day, stored on the 1st beside the new month. On any other day the row lies inside the month to date stored beside it, which they read instead.
 
 ### AI credits, organization: `GET /organizations/{org}/settings/billing/ai_credit/usage`
 
@@ -222,8 +222,8 @@ A usage metric StackDash derives from the star count snapshots (`stargazers_coun
 
 - Money: every amount is a JSON number in US dollars, with sub-cent prices (`pricePerUnit: 0.008`). No currency field is returned; USD is the inference from GitHub's billing docs, which price everything in USD. StackDash parses each amount to an exact decimal at the parse boundary, sums each metric at full precision, and rounds once to integer cents (`currency: "USD"`), never by multiplying floats, so its totals can differ from GitHub's by rounding.
 - Quantities: `minutes`, `requests`, `credits` or `ai-credits`, and storage in GB-hours for Actions storage (GitHub's GB is 2^30 bytes). StackDash keeps the `unitType` as the usage metric's unit.
-- Dates: billing `date` is a UTC day.
-- Freshness: not documented for the REST endpoints. Actions artifact storage usage updates "within 6 to 12 hours". StackDash reads the whole month again on every sync, so the current day is updated as GitHub adds usage.
+- Dates: StackDash reads billing `date` as a UTC day. GitHub's reference gives no time zone (see [Unverified](#unverified)).
+- Freshness: not documented for the REST endpoints. Actions artifact storage usage updates "within 6 to 12 hours". StackDash reads the whole month again on every sync, so each finished day's row is updated as GitHub adds usage to it, and the month to date carries the current day.
 - Retention: summary, AI credit, and premium request endpoints return the last 24 months only.
 
 ### Timeline events
@@ -671,6 +671,7 @@ Not yet confirmed with a test organization and a test personal account:
 - The automation tutorial says billing usage endpoints do not support fine-grained personal access tokens and asks for a classic token, while the endpoint reference lists installation, user, and fine-grained tokens with Administration read. That an installation token gets `200`.
 - That the organization AI credit endpoint returns data for Copilot Business and Enterprise orgs, and whether the premium request endpoint still returns rows for months after 2026-06-01.
 - Real `product`, `sku`, and `unitType` strings (documented examples disagree).
+- That billing `date` is a UTC day (the reference says only "Date of the usage line item"), and how long after a day ends GitHub can still change its items. StackDash leaves today out of daily spend as still running and stores each day on the UTC day after it, so a `date` in another time zone would shift each day's row.
 - Whether amounts can carry more than two decimal places in `netAmount`, and that all amounts are USD for accounts billed through Azure.
 - Freshness of billing usage (how long after usage it appears) and of star counts.
 - Status codes when minting a token for a deleted or suspended installation.

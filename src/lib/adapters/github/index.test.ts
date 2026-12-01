@@ -7,6 +7,7 @@ import { ingestSyncResult, toSnapshotRow } from "@/lib/jobs/ingest";
 import { MemoryJobStore } from "@/lib/jobs/memory-store";
 import { TICK_BUDGET_MS, TICK_LEASE_SECONDS } from "@/lib/jobs/runner";
 import { achievementRuleMetricKey } from "../achievements";
+import { backfillFrom } from "../backfill";
 import { AuthRevokedError, InvalidResponseError, PermissionMissingError, ProviderUnavailableError, RateLimitedError } from "../errors";
 import { validateAdapterEvents } from "../events";
 import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "../harness";
@@ -895,43 +896,75 @@ describe("sync: daily spend, one row per UTC day", () => {
     expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result)).toEqual([]);
   });
 
-  it("stores one row per day, replaced by a second sync of the same day, and unusual day checks read each one", async () => {
+  it("stores one row per day across daily syncs, and unusual day checks read only the days no month to date holds", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-1", workspace_id: "ws-1" };
-    const account = { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: "2026-10-01T00:00:00.000Z" };
-    const syncAndStore = async (items: readonly unknown[], at: Date) => {
-      const result = await githubAdapter.sync(syncInput(), harness({ [usageRoute]: usage(...items) }, { now: at }).ctx);
-      // A later sync, as the sync runner validates one: no backfillFrom.
-      const validated = validateAdapterMetrics("github", result.metrics);
+    const account = { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null };
+    const firstSyncAt = new Date("2026-10-29T12:00:00Z");
+    // What `/usage` holds so far, today's open day included: each sync reads its months' items up to its own day.
+    const items = [item("2026-10-27", 0.4), ...october.slice(0, 4), item("2026-10-31", 0.4), item("2026-11-01", 0.1)];
+    const syncAndStore = async (at: Date) => {
+      const today = at.toISOString().slice(0, 10);
+      const route = (call: Call) =>
+        Response.json({ usageItems: items.filter((entry) => Number(entry.date.slice(5, 7)) === Number(call.url.searchParams.get("month")) && entry.date <= today) });
+      const result = await githubAdapter.sync(syncInput(), harness({ [usageRoute]: route }, { now: at }).ctx);
+      // Validated as the sync runner does: backfillFrom on the account's first sync only.
+      const firstSync = at === firstSyncAt;
+      const validated = validateAdapterMetrics("github", result.metrics, firstSync ? { backfillFrom: backfillFrom(at) } : {});
       if (!validated.ok) throw new Error(JSON.stringify(validated.issues));
-      await ingestSyncResult({ store, provider: "github", connection, account, metrics: validated.items, events: [], cursor: undefined, syncedAt: at });
+      const synced = { ...account, first_synced_at: firstSync ? null : firstSyncAt.toISOString() };
+      await ingestSyncResult({ store, provider: "github", connection, account: synced, metrics: validated.items, events: [], cursor: undefined, syncedAt: at });
     };
-    const stored = () =>
+    const stored = (key: string) =>
       store.snapshots
-        .filter((row) => row.metric_key === DAILY)
+        .filter((row) => row.metric_key === key)
         .map((row) => [row.snapshot_date, row.period_start, row.amount_minor])
         .sort();
 
-    await syncAndStore(october, NOW);
-    expect(stored()).toEqual([
+    // The first sync on the 29th, then one a day through the 1st.
+    await syncAndStore(firstSyncAt);
+    await syncAndStore(new Date("2026-10-30T12:00:00Z"));
+    await syncAndStore(new Date("2026-10-31T12:00:00Z"));
+    expect(stored(DAILY)).toEqual([
+      ["2026-10-28", "2026-10-27T00:00:00.000Z", 40],
       ["2026-10-29", "2026-10-28T00:00:00.000Z", 75],
       ["2026-10-30", "2026-10-29T00:00:00.000Z", 120],
       ["2026-10-31", "2026-10-30T00:00:00.000Z", 96],
     ]);
 
-    // An hour later GitHub has late usage for the 29th: the same three rows, the 29th's amount replaced.
-    await syncAndStore([...october, item("2026-10-29", 0.3)], new Date("2026-10-31T13:00:00Z"));
-    expect(stored()).toEqual([
+    // An hour later GitHub has late usage for the 29th: a second sync of the day replaces its row.
+    items.push(item("2026-10-29", 0.3));
+    await syncAndStore(new Date("2026-10-31T13:00:00Z"));
+    await syncAndStore(new Date("2026-11-01T00:10:00Z"));
+    expect(stored(DAILY)).toEqual([
+      ["2026-10-28", "2026-10-27T00:00:00.000Z", 40],
       ["2026-10-29", "2026-10-28T00:00:00.000Z", 75],
       ["2026-10-30", "2026-10-29T00:00:00.000Z", 150],
       ["2026-10-31", "2026-10-30T00:00:00.000Z", 96],
+      ["2026-11-01", "2026-10-31T00:00:00.000Z", 40],
+    ]);
+    // Each sync stores its month to date, so a day row from the 29th to the 31st lies inside the
+    // month row beside it. On the 1st only November's month row is stored: October's, read for late
+    // usage on the same key and day, is lost (#732).
+    expect(stored("github.spend.actions").map(([date, start]) => [date, start])).toEqual([
+      ["2026-10-29", "2026-10-01T00:00:00.000Z"],
+      ["2026-10-30", "2026-10-01T00:00:00.000Z"],
+      ["2026-10-31", "2026-10-01T00:00:00.000Z"],
+      ["2026-11-01", "2026-11-01T00:00:00.000Z"],
     ]);
 
-    // Unusual day checks get every past day. Yesterday's day lies inside the month read live beside
-    // it, so it is checked through the month to date, as a day inside the month always was.
-    const checked = checkedRows(await store.listAnomalySnapshots("ws-1", "2026-10-01", "2026-10-31"), [], githubAdapter.dailyTotals ?? []);
-    expect(checked.filter((row) => row.metric_key === DAILY).map((row) => row.snapshot_date)).toEqual(["2026-10-29", "2026-10-30"]);
-    expect(checked.filter((row) => row.metric_key === "github.spend.actions").map((row) => row.snapshot_date)).toEqual(["2026-10-31"]);
+    // Unusual day checks read a day row only where no month to date of its month is stored beside
+    // it: the 27th, from before the first sync, and the 31st, stored on the 1st beside November's
+    // month (month rollover). The 28th to the 30th are read through the month to date, as a day
+    // inside the month always was, so this is not every stored day.
+    const checked = checkedRows(await store.listAnomalySnapshots("ws-1", "2026-10-01", "2026-11-01"), [], githubAdapter.dailyTotals ?? []);
+    expect(checked.filter((row) => row.metric_key === DAILY).map((row) => row.snapshot_date)).toEqual(["2026-10-28", "2026-11-01"]);
+    expect(checked.filter((row) => row.metric_key === "github.spend.actions").map((row) => row.snapshot_date)).toEqual([
+      "2026-10-29",
+      "2026-10-30",
+      "2026-10-31",
+      "2026-11-01",
+    ]);
   });
 });
 
