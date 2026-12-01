@@ -15,12 +15,15 @@ import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
  * provider and queues the workspace's history as one `sample_data` job (#676), so the timeline opens
  * on "Events are on their way", and the spec runs the job tick (POST /api/jobs/tick) to build three
  * weeks of history. The tick is instance-wide, so this spec runs in the `instance-wide` project
- * (playwright.config.ts); another spec's tick may build the history first, which changes nothing
- * here. Once the history is in, the spec makes the connections not due (#621). With simulation
- * off the control is absent; the server always simulates in end-to-end runs, so
- * `sampleDataRefusal`'s unit tests cover that case. Two tabs that submit at once connect one set
- * and queue one history between them, and the other tab says why it added nothing (#287). The
- * refusal sits on its own line under the row of actions, so it never pushes them apart (#666).
+ * (playwright.config.ts), where another spec's tick can claim any due job. While the spec checks
+ * the building state, the build is parked a month out, so no tick can build the history or run an
+ * initial sync under it; once it is released, another spec's tick may build the history before
+ * this one, which changes nothing the spec checks after that. Once the history is in, the spec
+ * makes the connections not due (#621). With simulation off the control is absent; the server
+ * always simulates in end-to-end runs, so `sampleDataRefusal`'s unit tests cover that case. Two
+ * tabs that submit at once connect one set and queue one history between them, and the other tab
+ * says why it added nothing (#287). The refusal sits on its own line under the row of actions, so
+ * it never pushes them apart (#666).
  */
 
 const SAMPLE_BUTTON = "Explore with sample data";
@@ -41,6 +44,31 @@ async function tickUntilBuilt(page: Page, workspaceId: string): Promise<void> {
     if (error) throw new Error(`Reading the sample data request failed (code ${error.code}).`);
     expect(count).toBe(0);
   }).toPass({ timeout: 180_000 });
+}
+
+/**
+ * Queues the workspace's sample data build before anyone asks for it, parked a month out, so no
+ * tick can claim it while the spec checks the building state. Asking for sample data then hands
+ * this build its request (enqueue_sample_data_build takes the request of an open build no tick has
+ * attempted), and the parked build holds the connections' initial syncs as it would on its own.
+ */
+async function parkSampleDataBuild(workspaceId: string): Promise<void> {
+  const { error } = await adminClient().from("sync_jobs").insert({ workspace_id: workspaceId, kind: "sample_data", run_after: notDueForAMonth() });
+  if (error) throw new Error(`Parking the sample data build failed (code ${error.code}).`);
+}
+
+/** Makes the parked, unattempted build due now, so the next tick runs it. */
+async function releaseSampleDataBuild(workspaceId: string): Promise<void> {
+  const { data, error } = await adminClient()
+    .from("sync_jobs")
+    .update({ run_after: new Date().toISOString() })
+    .eq("workspace_id", workspaceId)
+    .eq("kind", "sample_data")
+    .eq("status", "queued")
+    .eq("attempts", 0)
+    .select("id");
+  if (error) throw new Error(`Releasing the sample data build failed (code ${error.code}).`);
+  if (data.length !== 1) throw new Error(`Expected the one parked sample data build to release, found ${data.length}: a tick claimed it early.`);
 }
 
 /** A connection whose first sync has not finished, so the workspace's timeline is still empty. */
@@ -133,6 +161,7 @@ ownerTest.describe("sample data as the owner", () => {
     ownerTest.slow();
     const workspace = await createTestWorkspace("Sample data");
     try {
+      await parkSampleDataBuild(workspace.id);
       await page.goto(`/w/${workspace.slug}/timeline`);
       const empty = page.getByRole("region", { name: "No activity yet" });
       await expect(empty).toBeVisible();
@@ -155,9 +184,19 @@ ownerTest.describe("sample data as the owner", () => {
       await connect.focus();
       await page.keyboard.press("Tab");
       await expect(sample).toBeFocused();
+      // What the dashboard can project depends on the UTC day the history ends, which is now.
+      const askedAt = new Date();
       await page.keyboard.press("Enter");
 
       await expect(page).toHaveURL(`/w/${workspace.slug}/timeline?sample=added`, { timeout: 60_000 });
+      // The action handed the parked build this request rather than queue a second one.
+      const { data: request, error: requestError } = await adminClient()
+        .from("sample_data_requests")
+        .select("requested_at")
+        .eq("workspace_id", workspace.id)
+        .single();
+      if (requestError) throw new Error(`Reading the sample data request failed (code ${requestError.code}).`);
+      expect(Date.parse(request.requested_at)).toBeGreaterThanOrEqual(askedAt.getTime());
       // The action connected the providers and queued their history: nothing is built yet (#676).
       const building = page.getByRole("region", { name: "Events are on their way" });
       const status = building.getByRole("link", { name: "Check connection status" });
@@ -171,6 +210,7 @@ ownerTest.describe("sample data as the owner", () => {
       await expect(status).toBeFocused();
 
       // The next tick builds the history, and the open page fills in without a reload.
+      await releaseSampleDataBuild(workspace.id);
       await tickUntilBuilt(page, workspace.id);
       await expect(banner).toContainText("labeled Simulated", { timeout: 30_000 });
       await expect(banner.getByRole("link", { name: "Connections page" })).toHaveAttribute("href", `/w/${workspace.slug}/connections`);
@@ -216,9 +256,10 @@ ownerTest.describe("sample data as the owner", () => {
       expect(await strip.getByText(/^(Up|Down|No change) .*from /).count()).toBeGreaterThanOrEqual(await strip.getByRole("term").count());
       // An unusual day: the history puts the simulated Vercel team's launch day in the last week.
       await expect(page.getByRole("region", { name: "What changed" }).getByRole("listitem").first()).toContainText("Vercel");
-      // A projection, once the month has the days of data a projection needs (none can on its first days).
+      // A projection, once the month has the days of data a projection needs (none can on its first
+      // days). The history ends on the day the user asked, whatever day this line runs.
       const spending = page.getByRole("region", { name: "Spending this billing period" });
-      if (new Date().getUTCDate() >= MIN_PROJECTION_DAYS) await expect(spending.getByText(/^On track for /).first()).toBeVisible();
+      if (askedAt.getUTCDate() >= MIN_PROJECTION_DAYS) await expect(spending.getByText(/^On track for /).first()).toBeVisible();
       else await expect(spending.getByText(/needs at least \d+ days of data in the current period/).first()).toBeVisible();
       // A trend marker: the replayed events counted under a chart.
       await expect(page.getByRole("region", { name: "Trends" }).getByRole("list", { name: "Event markers" }).first().getByRole("link").first()).toBeVisible();
