@@ -45,7 +45,7 @@ export async function removeSupportMember(member: SupportMember): Promise<void> 
 
 /**
  * A client address in the IPv6 documentation range, new per call. Support chat's rate limit counts
- * by user and by client address (src/lib/support/rate-limit.ts), and every local request comes
+ * by user and by client address (src/lib/rate-limit/attempts.ts), and every local request comes
  * from one address, so a context that sends gets its own: no other test, and no earlier run within
  * the limit's window, shares the count. Reached directly, the app reads the client from
  * x-forwarded-for, as e2e/project-pages.spec.ts relies on too.
@@ -123,7 +123,7 @@ export async function expectStreamReady(channel: SupportChannel, topic: string):
 }
 
 /**
- * The rate limit key of the user's sends, made the way src/lib/support/rate-limit.ts makes it
+ * The rate limit key of the user's sends, made the way src/lib/rate-limit/attempts.ts makes it
  * (`rateLimitKey`, under `derivedKey("support-rate-limit")` from src/lib/crypto/credentials.ts),
  * both server-only modules this spec cannot import. If either changes, the seeded count lands on
  * another key and the rate limit test fails on the missing refusal, never silently.
