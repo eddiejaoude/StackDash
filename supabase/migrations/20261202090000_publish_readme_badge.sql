@@ -22,7 +22,9 @@
 -- transaction ends, is the same to the owner as one made just after publishing: the badge is live
 -- and shows the newest value after each sync. The accounts to assign are locked, because this
 -- function writes them. The reused project's name is checked by the server only: publishing does
--- not make it public while the page is off, and with the page on it is public already.
+-- not make it public while the page is off, and with the page on it is public already. The
+-- project's other live publications the preview listed (alsoChanges) are checked by the server
+-- only: this function never reads published_metrics for them.
 
 create function public.publish_readme_badge(
   p_workspace_id uuid,
