@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { findAnomalies } from "@/lib/alerts/anomaly";
+import { toSnapshotRow } from "@/lib/jobs/ingest";
+import { backfillFrom } from "../backfill";
 import { AuthRevokedError, InvalidResponseError, PermissionMissingError } from "../errors";
 import { validateAdapterEvents, type ActivityEvent } from "../events";
-import { dashboardSpendAfterSync } from "../harness";
+import { checkSyncResult, dashboardSpendAfterSync } from "../harness";
 import { validateAdapterMetrics, type AdapterMetric } from "../metrics";
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential, type SyncResult } from "../types";
 import {
@@ -443,8 +446,10 @@ describe("sync", () => {
       end: new Date("2026-11-05T00:00:00Z"),
     });
     expect(daily[0]?.provenance.source).toBe("derived");
-    const [insights] = api.calls.filter((call) => call.url.pathname.startsWith("/v2/billing/"));
-    expect(insights?.url.pathname).toBe(`/v2/billing/do:team:${TEAM}/insights/2026-11-02/2026-11-04`);
+    // A sync without `backfillFrom` reads the last three whole days, in one request.
+    const insights = api.calls.filter((call) => call.url.pathname.startsWith("/v2/billing/"));
+    expect(insights.map((call) => call.url.pathname)).toEqual([`/v2/billing/do:team:${TEAM}/insights/2026-11-02/2026-11-04`]);
+    expect(daily.every((item) => item.forDate === undefined)).toBe(true);
 
     // First sync: only the latest invoice, with its products ranked by amount.
     const invoices = result.events.filter((event) => event.typeId === "digitalocean.invoice.issued");
@@ -725,5 +730,185 @@ describe("sync", () => {
     expect(api.callsTo("/v2/actions").map((call) => call.url.searchParams.get("per_page"))).toEqual(Array(MAX_PAGES).fill("200"));
     expect(logger.warn).toHaveBeenCalledWith("digitalocean.actions.page_cap_reached", { pages: MAX_PAGES });
     expect(titles(result.events, "digitalocean.droplet.")).toHaveLength(MAX_PAGES * 2);
+  });
+});
+
+describe("sync on an account's first sync (backfillFrom)", () => {
+  // 62 days before 2026-11-05: 2026-09-04 (src/lib/adapters/backfill.ts), read to yesterday in two
+  // ranges of 31 days, newest first.
+  const FROM = backfillFrom(NOW);
+  const NEWEST = `/v2/billing/do:team:${TEAM}/insights/2026-10-05/2026-11-04`;
+  const OLDER = `/v2/billing/do:team:${TEAM}/insights/2026-09-04/2026-10-04`;
+  const LIVE = `/v2/billing/do:team:${TEAM}/insights/2026-11-02/2026-11-04`;
+  const DROPLET = "digitalocean.daily_spend.sku_1_do_drop_0109";
+  const K8S = "digitalocean.daily_spend.sku_1_ks_k8swn_00109";
+
+  function days(from: string, to: string): string[] {
+    const out: string[] = [];
+    for (let time = Date.parse(`${from}T00:00:00Z`); time <= Date.parse(`${to}T00:00:00Z`); time += DAY_MS) {
+      out.push(new Date(time).toISOString().slice(0, 10));
+    }
+    return out;
+  }
+  const point = (date: string, sku: string, amount: string) => ({ usage_team_urn: `do:team:${TEAM}`, start_date: date, total_amount: amount, sku });
+  // A Droplet at $1.00 a day that jumps to $20.00 on 2026-11-04, beside a cluster at $0.50 a day.
+  const steady = (from: string, to: string) =>
+    days(from, to).flatMap((date) => [point(date, "1-DO-DROP-0109", date === "2026-11-04" ? "20.00" : "1.00"), point(date, "1-KS-K8SWN-00109", "0.50")]);
+  const page = (points: readonly unknown[], current = 1, total = 1) =>
+    Response.json({ data_points: points, total_items: points.length, total_pages: total, current_page: current });
+  // Every page full and more to come: the read stops at MAX_PAGES.
+  const capped: Route = (url) => page(steady("2026-09-04", "2026-09-05"), Number(url.searchParams.get("page")), MAX_PAGES + 4);
+  const routes = (overrides: Readonly<Record<string, Route>> = {}) =>
+    fakeDigitalOcean({
+      [NEWEST]: () => page(steady("2026-10-05", "2026-11-04")),
+      [OLDER]: () => page(steady("2026-09-04", "2026-10-04")),
+      [LIVE]: () => page(steady("2026-11-02", "2026-11-04")),
+      ...overrides,
+    });
+  const firstSync = async (api: Readonly<{ fetch: FetchLike }>, from = FROM) => {
+    const { ctx, logger } = makeCtx(api.fetch);
+    const result = await digitaloceanAdapter.sync({ ...syncInput, backfillFrom: from }, ctx);
+    expect(checkSyncResult(digitaloceanAdapter, TEAM, result, { backfillFrom: from })).toEqual([]);
+    return { result, logger };
+  };
+  /** One SKU's readings by the day each covers: [amountMinor, forDate]. */
+  const skuDays = (metrics: readonly AdapterMetric[], key: string) =>
+    new Map(
+      metrics
+        .filter((item) => item.metricKey === key)
+        .map((item) => [
+          item.timeframe.type === "period" ? item.timeframe.start.toISOString().slice(0, 10) : "",
+          ["amountMinor" in item ? item.amountMinor : null, item.forDate],
+        ]),
+    );
+  const billingCalls = (api: Readonly<{ calls: readonly Call[] }>) =>
+    api.calls.filter((call) => call.url.pathname.startsWith("/v2/billing/")).map((call) => call.url.pathname);
+
+  it("stores each SKU's day for the 62 days before today, the latest day live and the rest as finished days", async () => {
+    const api = routes();
+    const { result } = await firstSync(api);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER]);
+    expect(result.partialErrors).toBeUndefined();
+
+    const droplet = skuDays(result.metrics, DROPLET);
+    expect([...droplet.keys()].sort()).toEqual(days("2026-09-04", "2026-11-04"));
+    expect(droplet.get("2026-09-04")).toEqual([100, "2026-09-05"]);
+    expect(droplet.get("2026-10-04")).toEqual([100, "2026-10-05"]);
+    expect(droplet.get("2026-11-03")).toEqual([100, "2026-11-04"]);
+    // The latest day present stays the live reading, stored today.
+    expect(droplet.get("2026-11-04")).toEqual([2000, undefined]);
+    expect(skuDays(result.metrics, K8S).size).toBe(62);
+    const past = result.metrics.find((item) => item.forDate === "2026-09-05");
+    expect(past).toMatchObject({
+      kind: "estimated_spend",
+      currency: "USD",
+      retrievedAt: NOW,
+      timeframe: { type: "period", start: new Date("2026-09-04T00:00:00Z"), end: new Date("2026-09-05T00:00:00Z") },
+      provenance: { source: "derived" },
+    });
+  });
+
+  it("reads two ranges on a first sync that crosses 00:00 UTC (boundary: backfillFrom a day further back)", async () => {
+    // The runner's clock read 2026-11-04 before the adapter's read 2026-11-05.
+    const crossing = backfillFrom(new Date("2026-11-04T23:59:59.999Z"));
+    expect(crossing).toBe("2026-09-03");
+    const api = routes();
+    const { result } = await firstSync(api, crossing);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER]);
+    expect([...skuDays(result.metrics, DROPLET).keys()].sort()).toEqual(days("2026-09-04", "2026-11-04"));
+  });
+
+  it("leaves the spend card on the verified month to date only", async () => {
+    const { result } = await firstSync(routes());
+    const once = [{ currency: "USD", verifiedMinor: 1121, estimatedMinor: null }];
+    expect(dashboardSpendAfterSync(digitaloceanAdapter, result.metrics, NOW)).toEqual({ provider: once, totals: once });
+  });
+
+  it("keeps at most 50 SKUs on a past day, largest first, and logs the days it cut", async () => {
+    const many = Array.from({ length: MAX_SKU_METRICS + 5 }, (_, index) => point("2026-09-10", `SKU-${index}`, `${index + 1}.00`));
+    const { result, logger } = await firstSync(routes({ [OLDER]: () => page([...steady("2026-09-04", "2026-10-04"), ...many]) }));
+    const day = result.metrics.filter((item) => item.forDate === "2026-09-11");
+    expect(day).toHaveLength(MAX_SKU_METRICS);
+    expect(day[0]?.metricKey).toBe(`digitalocean.daily_spend.sku_sku_${MAX_SKU_METRICS + 4}`);
+    expect(day.some((item) => item.metricKey === K8S)).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith("digitalocean.insights.backfill_skus_skipped", { days: 1, maxSkus: MAX_SKU_METRICS });
+  });
+
+  it("states none of a range's days when its pages stop at the cap, logs it, and still succeeds", async () => {
+    const api = routes({ [OLDER]: capped });
+    const { result, logger } = await firstSync(api);
+    expect(api.callsTo(OLDER)).toHaveLength(MAX_PAGES);
+    expect(result.partialErrors).toBeUndefined();
+    expect([...skuDays(result.metrics, DROPLET).keys()].sort()).toEqual(days("2026-10-05", "2026-11-04"));
+    expect(logger.warn).toHaveBeenCalledWith("digitalocean.insights.page_cap_reached", { pages: MAX_PAGES });
+    expect(logger.warn).toHaveBeenCalledWith("digitalocean.insights.backfill_range_skipped", {
+      start: "2026-09-04",
+      end: "2026-10-04",
+      reason: "page_cap",
+    });
+  });
+
+  it("reads the live window on its own when the newest range stops at the cap (boundary: the live reading is kept)", async () => {
+    const api = routes({ [NEWEST]: capped });
+    const { result } = await firstSync(api);
+    expect(billingCalls(api)).toEqual([...Array<string>(MAX_PAGES).fill(NEWEST), OLDER, LIVE]);
+    const droplet = skuDays(result.metrics, DROPLET);
+    expect(droplet.get("2026-11-04")).toEqual([2000, undefined]);
+    // The live read is no past day: 2026-11-02 and 2026-11-03 came from it, so only the older range's days are stated.
+    expect([...droplet.keys()].sort()).toEqual([...days("2026-09-04", "2026-10-04"), "2026-11-04"]);
+  });
+
+  it("loses only an older range's days when it answers 404", async () => {
+    const { result, logger } = await firstSync(routes({ [OLDER]: () => Response.json({ id: "not_found" }, { status: 404 }) }));
+    expect(result.partialErrors).toBeUndefined();
+    expect([...skuDays(result.metrics, DROPLET).keys()].sort()).toEqual(days("2026-10-05", "2026-11-04"));
+    expect(logger.warn).toHaveBeenCalledWith("digitalocean.insights.backfill_range_skipped", {
+      start: "2026-09-04",
+      end: "2026-10-04",
+      reason: "not_found",
+    });
+  });
+
+  it("reads the live window on its own when the newest range answers 404, and keeps the live reading", async () => {
+    const api = routes({ [NEWEST]: () => Response.json({ id: "not_found" }, { status: 404 }) });
+    const { result, logger } = await firstSync(api);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER, LIVE]);
+    expect(result.partialErrors).toBeUndefined();
+    const droplet = skuDays(result.metrics, DROPLET);
+    expect(droplet.get("2026-11-04")).toEqual([2000, undefined]);
+    expect([...droplet.keys()].sort()).toEqual([...days("2026-09-04", "2026-10-04"), "2026-11-04"]);
+    expect(logger.warn).toHaveBeenCalledWith("digitalocean.insights.backfill_range_skipped", {
+      start: "2026-10-05",
+      end: "2026-11-04",
+      reason: "not_found",
+    });
+  });
+
+  it("records the missing Billing Insights gap when the live window answers 404 too, as on any sync", async () => {
+    const notFound = () => Response.json({ id: "not_found" }, { status: 404 });
+    const api = routes({ [NEWEST]: notFound, [LIVE]: notFound });
+    const { result } = await firstSync(api);
+    expect(billingCalls(api)).toEqual([NEWEST, OLDER, LIVE]);
+    expect(result.metrics.some((item) => item.metricKey.startsWith("digitalocean.daily_spend."))).toBe(false);
+    expect(result.partialErrors?.map((error) => error.message)).toEqual(["DigitalOcean has no Billing Insights for this team."]);
+  });
+
+  it("finds an unusual SKU day on the day the team connects, from the days before it", async () => {
+    const rowsOf = (metrics: readonly AdapterMetric[]) =>
+      metrics.map((metric) => toSnapshotRow(metric, { id: "c-digitalocean", workspace_id: "w1" }, { id: "team-account" }));
+    const anomalies = (metrics: readonly AdapterMetric[]) =>
+      findAnomalies({
+        date: "2026-11-05",
+        rows: rowsOf(metrics),
+        connections: [{ id: "c-digitalocean", provider: "digitalocean" }],
+        mutes: [],
+        projectedSpend: digitaloceanAdapter.projectedSpend ?? [],
+        dailyTotals: digitaloceanAdapter.dailyTotals ?? [],
+      });
+    const { result } = await firstSync(routes());
+    expect(anomalies(result.metrics)).toMatchObject([{ date: "2026-11-04", metricKey: DROPLET, value: 2000, usual: 100, source: "estimated" }]);
+    // A sync without backfillFrom has no days before the latest one to compare it with.
+    const later = await digitaloceanAdapter.sync(syncInput, makeCtx(routes().fetch).ctx);
+    expect(anomalies(later.metrics)).toEqual([]);
   });
 });
