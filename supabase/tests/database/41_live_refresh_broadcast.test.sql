@@ -12,7 +12,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(32);
+select plan(34);
 
 -- ---------------------------------------------------------------------------
 -- Shape
@@ -406,6 +406,21 @@ select results_eq(
 
 delete from realtime.messages where topic like 'workspace-live:c62800%';
 
+-- A tick reclaims the build after its lease expired: running to running, the build goes on.
+update public.sync_jobs set status = 'running', attempts = attempts + 1, locked_until = now() + interval '2 minutes'
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+select is_empty(
+  $$ select 1 from live_messages $$,
+  'a running sample data build reclaimed after its lease expired sends no message');
+
+update public.connections set display_name = display_name || ' reclaimed'
+where id = 'c62800c1-0000-4000-8000-000000000000';
+
+select is_empty(
+  $$ select 1 from live_messages $$,
+  'after a reclaim, the sample data build''s workspace''s writes still send nothing');
+
 -- A retry puts the build back in the queue, ending what that attempt wrote.
 update public.sync_jobs set status = 'queued', locked_until = null
 where id = 'c6280101-0000-4000-8000-000000000000';
@@ -421,7 +436,7 @@ select results_eq(
 
 delete from realtime.messages where topic like 'workspace-live:c62800%';
 
-update public.sync_jobs set status = 'running', attempts = 2, locked_until = now() + interval '2 minutes'
+update public.sync_jobs set status = 'running', attempts = 3, locked_until = now() + interval '2 minutes'
 where id = 'c6280101-0000-4000-8000-000000000000';
 
 update public.usage_snapshots set value = 2
