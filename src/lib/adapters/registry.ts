@@ -90,7 +90,8 @@ export function availableProviders(): ProviderAdapter[] {
 
 /**
  * The providers the catalog suggests first (#701, step 4 of #411): a common hosted stack for a solo
- * developer, and all three can backfill history under #411's decision 1. Misjudging the set costs
+ * developer, and the three that #411's decision 1 backfills first. No adapter returns past days yet
+ * (#411 step 6b is not built), and Vercel will only on Pro and Enterprise. Misjudging the set costs
  * a change to this constant only.
  */
 export const START_HERE_PROVIDERS = ["vercel", "github", "stripe"] as const satisfies readonly LiveProviderId[];
