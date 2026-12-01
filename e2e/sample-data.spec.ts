@@ -1,26 +1,47 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Locator, Page, Route } from "@playwright/test";
 
+import { MIN_PROJECTION_DAYS } from "../src/lib/dashboard/projection";
+
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { makeConnectionsNotDue } from "./fixtures/connections";
-import { adminClient, createTestWorkspace, deleteTestWorkspace, notDueForAMonth } from "./fixtures/db";
+import { adminClient, createTestWorkspace, cronSecret, deleteTestWorkspace, notDueForAMonth } from "./fixtures/db";
 import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
 
 /*
  * "Explore with sample data" (#257): the web server simulates providers (playwright.config.ts), so
- * an empty workspace's timeline offers it to owners and admins. The action runs the first sync of
- * this workspace's connections itself, never the instance-wide tick, so this spec stays in the
- * `chromium` project. The action leaves them due, so the spec makes them not due once they are
- * added (#621). With simulation off the control is absent; the server always simulates in
- * end-to-end runs, so `sampleDataRefusal`'s unit tests cover that case. Two tabs that submit at
- * once connect one set between them, and the other tab says why it added nothing (#287). The
+ * an empty workspace's timeline offers it to owners and admins. The action connects every simulated
+ * provider and queues the workspace's history as one `sample_data` job (#676), so the timeline opens
+ * on "Events are on their way", and the spec runs the job tick (POST /api/jobs/tick) to build three
+ * weeks of history. The tick is instance-wide, so this spec runs in the `instance-wide` project
+ * (playwright.config.ts); another spec's tick may build the history first, which changes nothing
+ * here. Once the history is in, the spec makes the connections not due (#621). With simulation
+ * off the control is absent; the server always simulates in end-to-end runs, so
+ * `sampleDataRefusal`'s unit tests cover that case. Two tabs that submit at once connect one set
+ * and queue one history between them, and the other tab says why it added nothing (#287). The
  * refusal sits on its own line under the row of actions, so it never pushes them apart (#666).
  */
 
 const SAMPLE_BUTTON = "Explore with sample data";
 const ALREADY_CONNECTED =
   "This workspace already has connections. Sample data is only added to a workspace with none, so it never mixes with real data.";
+
+/** Ticks until the workspace's sample data history is built; other workspaces' jobs may share a tick. */
+async function tickUntilBuilt(page: Page, workspaceId: string): Promise<void> {
+  const authorization = `Bearer ${cronSecret()}`;
+  await expect(async () => {
+    const response = await page.request.post("/api/jobs/tick", { headers: { Authorization: authorization }, timeout: 120_000 });
+    expect(response.status()).toBe(200);
+    // The build deletes its request once it is done.
+    const { count, error } = await adminClient()
+      .from("sample_data_requests")
+      .select("workspace_id", { count: "exact", head: true })
+      .eq("workspace_id", workspaceId);
+    if (error) throw new Error(`Reading the sample data request failed (code ${error.code}).`);
+    expect(count).toBe(0);
+  }).toPass({ timeout: 180_000 });
+}
 
 /** A connection whose first sync has not finished, so the workspace's timeline is still empty. */
 async function seedPendingConnection(workspaceId: string): Promise<void> {
@@ -137,14 +158,27 @@ ownerTest.describe("sample data as the owner", () => {
       await page.keyboard.press("Enter");
 
       await expect(page).toHaveURL(`/w/${workspace.slug}/timeline?sample=added`, { timeout: 60_000 });
+      // The action connected the providers and queued their history: nothing is built yet (#676).
+      const building = page.getByRole("region", { name: "Events are on their way" });
+      const status = building.getByRole("link", { name: "Check connection status" });
+      await expect(status).toBeVisible();
       const banner = page.getByRole("status", { name: "Sample data added" });
-      await expect(banner).toContainText("labeled Simulated");
+      await expect(banner).toHaveCount(0);
+      await expectNoAxeViolations(page);
+      // Keyboard only: the way to the connections' status is the next stop after the page's header.
+      await page.getByRole("heading", { name: "Events are on their way" }).click();
+      await page.keyboard.press("Tab");
+      await expect(status).toBeFocused();
+
+      // The next tick builds the history, and the open page fills in without a reload.
+      await tickUntilBuilt(page, workspace.id);
+      await expect(banner).toContainText("labeled Simulated", { timeout: 30_000 });
       await expect(banner.getByRole("link", { name: "Connections page" })).toHaveAttribute("href", `/w/${workspace.slug}/connections`);
+      await expect(building).toHaveCount(0);
       await expect(page.getByRole("region", { name: "No activity yet" })).toHaveCount(0);
       const events = page.getByRole("region", { name: "Events", exact: true }).getByRole("listitem");
       await expect(events.first()).toBeVisible();
-      // The action's redirect rendered this page client side; the step below reloads it, so what
-      // the redirect itself shows is checked first.
+      // What the live refresh showed is checked first: the step below reloads the page.
       await makeConnectionsNotDue(page, workspace.id);
       // Every connection is simulated, so the page says it once rather than on every row (#269).
       await expect(page.getByRole("region", { name: "Simulated data" })).toContainText("Every connection in view is simulated");
@@ -172,12 +206,23 @@ ownerTest.describe("sample data as the owner", () => {
       await expect(page.getByRole("region", { name: "Simulated data" })).toContainText("Every connection in view is simulated");
       await expect(page.getByText("Simulated", { exact: true })).toHaveCount(1);
       await expect(cards.first().getByText("Simulated", { exact: true })).toHaveCount(0);
-      // The replayed week gives the headline strip a reading on every day it needs, so Spend has a
-      // figure whatever day of the week this runs, not the "could not report" of a single sync.
+      // Three weeks of history give the headline strip the same days last week to compare with,
+      // whatever day of the week this runs, so every card has a comparison and none says "No
+      // comparison" (#676).
       const strip = page.getByRole("region", { name: "This week so far" });
       await expect(strip.getByText("Simulated", { exact: true })).toHaveCount(0);
       await expect(strip.getByRole("definition").nth(1)).toContainText(/\$[\d,]+\.\d{2}/);
-      await expect(strip.getByRole("definition").nth(1)).not.toContainText("could not report spend for this window");
+      await expect(strip).not.toContainText("No comparison");
+      expect(await strip.getByText(/^(Up|Down|No change) .*from /).count()).toBeGreaterThanOrEqual(await strip.getByRole("term").count());
+      // An unusual day: the history puts the simulated Vercel team's launch day in the last week.
+      await expect(page.getByRole("region", { name: "What changed" }).getByRole("listitem").first()).toContainText("Vercel");
+      // A projection, once the month has the days of data a projection needs (none can on its first days).
+      const spending = page.getByRole("region", { name: "Spending this billing period" });
+      if (new Date().getUTCDate() >= MIN_PROJECTION_DAYS) await expect(spending.getByText(/^On track for /).first()).toBeVisible();
+      else await expect(spending.getByText(/needs at least \d+ days of data in the current period/).first()).toBeVisible();
+      // A trend marker: the replayed events counted under a chart.
+      await expect(page.getByRole("region", { name: "Trends" }).getByRole("list", { name: "Event markers" }).first().getByRole("link").first()).toBeVisible();
+      await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
     }
@@ -287,6 +332,14 @@ ownerTest.describe("sample data from two tabs at once (#287)", () => {
       const providers = connections.map((connection) => connection.provider);
       expect(providers.length).toBeGreaterThan(1);
       expect(new Set(providers).size).toBe(providers.length);
+      // And one history build queued for the workspace, whichever submit queued it.
+      const { count: builds, error: buildsError } = await adminClient()
+        .from("sync_jobs")
+        .select("id", { count: "exact", head: true })
+        .eq("workspace_id", workspace.id)
+        .eq("kind", "sample_data");
+      if (buildsError) throw new Error(`Reading the sample data builds failed (code ${buildsError.code}).`);
+      expect(builds).toBe(1);
     } finally {
       for (const tab of tabs) await tab.unrouteAll({ behavior: "ignoreErrors" });
       await deleteTestWorkspace(workspace);
