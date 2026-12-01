@@ -2217,6 +2217,9 @@ describe("sync: a first sync's star history", () => {
   };
   const pastValues = (metrics: readonly AdapterMetric[], metricKey: string) =>
     Object.fromEntries(metrics.flatMap((item) => (item.metricKey === metricKey && item.forDate !== undefined && "value" in item ? [[item.forDate, item.value]] : [])));
+  // Today's star counts, as [key, value]: every repository's and the total.
+  const liveStars = (metrics: readonly AdapterMetric[]) =>
+    metrics.flatMap((item) => (item.forDate === undefined && item.metricKey.startsWith("github.stars.") && item.metricKey !== GAINED && "value" in item ? [[item.metricKey, item.value]] : []));
 
   /**
    * A star history in the documented shape (stargazers-history.json): `weeks` weeks, newest first,
@@ -2261,15 +2264,33 @@ describe("sync: a first sync's star history", () => {
    * An account's first sync of `repos` from `start`, whose clock moves on by what each request made
    * so far cost, checked by the sync runner's gates.
    */
-  async function firstSync(repos: readonly HistoryRepo[], options: Readonly<{ start?: Date; costMs?: (path: string) => number; routes?: Routes }> = {}) {
+  async function firstSync(
+    repos: readonly HistoryRepo[],
+    options: Readonly<{ start?: Date; costMs?: (path: string) => number; routes?: Routes; stalledPath?: string }> = {},
+  ) {
     const start = options.start ?? NOW;
     const { ctx, calls, callsTo } = harness({ ...routesFor(repos), ...options.routes }, { now: start });
     const logged: { event: string; fields: unknown }[] = [];
     const elapsedMs = () => calls.reduce((sum, call) => sum + (options.costMs?.(call.url.pathname) ?? 0), 0);
+    // GitHub never answers `stalledPath`, so its read times out, here after 20 ms.
+    const fetch: FetchLike = (input, init) => {
+      const signal = init?.signal;
+      if (new URL(input).pathname !== options.stalledPath) return ctx.fetch(input, init);
+      if (!signal) throw new Error("fetchJson must pass a signal");
+      const { promise, reject } = Promise.withResolvers<Response>();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      return promise;
+    };
     const from = backfillFrom(start);
     const result = await githubAdapter.sync(
       { ...syncInput(), backfillFrom: from },
-      { ...ctx, now: () => new Date(start.getTime() + elapsedMs()), logger: { ...ctx.logger, warn: (event, fields) => logged.push({ event, fields }) } },
+      {
+        ...ctx,
+        fetch,
+        timeoutMs: options.stalledPath === undefined ? ctx.timeoutMs : 20,
+        now: () => new Date(start.getTime() + elapsedMs()),
+        logger: { ...ctx.logger, warn: (event, fields) => logged.push({ event, fields }) },
+      },
     );
     expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
     return { result, callsTo, logged, elapsedMs: elapsedMs() };
@@ -2353,23 +2374,57 @@ describe("sync: a first sync's star history", () => {
     expect(result.events.map((event) => event.dedupeKey).filter((key) => key.includes(":5000002:"))).toEqual([]);
   });
 
-  it.each<{ problem: string; history: unknown }>([
+  it.each<{ problem: string; history: unknown; start?: Date }>([
     // The documented sample is from 2025.
     { problem: "not_current", history: starHistory },
     { problem: "not_current", history: [] },
     { problem: "weeks_not_consecutive", history: historyOf(webStars).filter((_, index) => index !== 3) },
     { problem: "days_not_total", history: historyOf(webStars).map((week, index) => (index === 0 ? { ...week, total: week.total + 1 } : week)) },
-    // A full page from a week 25 weeks ahead does not reach back to 2026-08-29.
-    { problem: "too_short", history: historyOf(webStars, { newest: "2027-04-18", weeks: 30 }) },
+    // Read on Saturday 2026-10-31, a history whose newest week starts on Sunday 2026-11-01.
+    { problem: "ahead_of_today", history: historyOf(webStars, { newest: "2026-11-01", weeks: 11 }) },
+    // Read on Wednesday 2026-10-28, a star on Friday 2026-10-30 of the current week.
+    { problem: "ahead_of_today", history: historyOf((date) => (date === "2026-10-30" ? 1 : webStars(date))), start: new Date("2026-10-28T12:00:00Z") },
     // 62 stars since BACKFILL_FROM on a repository with 30.
     { problem: "more_stars_than_count", history: historyOf(() => 1) },
-  ])("states no past day for a repository whose history is $problem", async ({ problem, history }) => {
-    const { result, logged } = await firstSync([apiRepo, { ...webRepo, history: json(history) }]);
+  ])("states no past day for a repository whose history is $problem", async ({ problem, history, start = NOW }) => {
+    // api's two stars a day, up to the day the sync runs.
+    const today = start.toISOString().slice(0, 10);
+    const api = { ...apiRepo, history: json(historyOf((date) => (date <= today ? 2 : 0))) };
+    const { result, logged } = await firstSync([api, { ...webRepo, history: json(history) }], { start });
 
     expect(logged).toContainEqual({ event: "github.sync.star_history_unusable", fields: { problem, endpoint: HISTORY_ENDPOINT } });
     expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual({});
     expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
     expect(Object.keys(pastValues(result.metrics, "github.stars.repo_5000001"))).toHaveLength(62);
+  });
+
+  it("states no past day for a repository whose history GitHub answers 200 to in another shape, and still syncs (boundary: 6 days in a week)", async () => {
+    const sixDays = historyOf(webStars).map((week, index) => (index === 0 ? { ...week, days: week.days.slice(0, 6) } : week));
+    const { result, logged } = await firstSync([apiRepo, { ...webRepo, history: json(sixDays) }]);
+
+    expect(logged).toContainEqual({ event: "github.sync.star_history_unusable", fields: { problem: "unexpected_shape", endpoint: HISTORY_ENDPOINT } });
+    expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual({});
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
+    // The live counts are stored as on any sync.
+    expect(liveStars(result.metrics)).toEqual([
+      ["github.stars.repo_5000001", 200],
+      ["github.stars.repo_5000002", 30],
+      ["github.stars.total", 230],
+    ]);
+  });
+
+  it("states no past day for a repository whose history read times out, and still syncs", async () => {
+    const { result, logged } = await firstSync([apiRepo, webRepo], { stalledPath: "/repos/example-org/web/stargazers/history" });
+
+    expect(logged).toContainEqual({ event: "github.sync.star_history_unavailable", fields: { timeoutMs: 20, endpoint: HISTORY_ENDPOINT } });
+    expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual({});
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
+    expect(Object.keys(pastValues(result.metrics, "github.stars.repo_5000001"))).toHaveLength(62);
+    expect(liveStars(result.metrics)).toEqual([
+      ["github.stars.repo_5000001", 200],
+      ["github.stars.repo_5000002", 30],
+      ["github.stars.total", 230],
+    ]);
   });
 
   it.each([403, 404, 410, 422])("states no past day for a repository whose history GitHub answers %i to, and still syncs", async (status) => {
@@ -2380,7 +2435,7 @@ describe("sync: a first sync's star history", () => {
     expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
   });
 
-  it("fails the sync when GitHub fails a history read, as the other reads do (boundary: 500)", async () => {
+  it("fails the sync when GitHub fails a history read, which a retried first sync can read again (boundary: 500)", async () => {
     const { ctx } = harness(routesFor([{ ...webRepo, history: json({ message: "Server Error" }, { status: 500 }) }]));
     await expect(githubAdapter.sync({ ...syncInput(), backfillFrom: BACKFILL_FROM }, ctx)).rejects.toBeInstanceOf(ProviderUnavailableError);
   });

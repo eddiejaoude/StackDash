@@ -8,7 +8,9 @@ import type { StarHistory } from "./schemas";
  * UTC", and a star day never covers more than one UTC day (#413, `DAY_CLOSE_MAX_DELAY_MS` in
  * ./repositories.ts). So a history is used only when the response itself shows UTC days: every
  * `week` is a Sunday at 00:00 UTC (the documented sample's 1754784000 is 2025-08-10T00:00:00Z), the
- * weeks follow one another without a gap, and each week's days add up to its `total`. Any other
+ * weeks follow one another without a gap, each week's days add up to its `total`, and no week starts
+ * and no star falls on a UTC day after the one the history was read on: stars on a day that has not
+ * started in UTC are the one sign a response can give of days kept in a zone ahead of UTC. Any other
  * history leaves its repository without past days rather than with days that may straddle two.
  */
 
@@ -16,7 +18,10 @@ const DAY_MS = 86_400_000;
 const WEEK_MS = 7 * DAY_MS;
 // 1970-01-01 was a Thursday, so every Sunday 00:00 UTC is 3 days past a whole number of weeks.
 const SUNDAY_OFFSET_MS = 3 * DAY_MS;
-/** Weeks one history page holds at most (`per_page`, max 30): 210 days, more than a first sync reads. */
+/**
+ * Weeks one history page holds at most (`per_page`, max 30): 210 days. A page whose newest week is
+ * current reaches 203 days back or to the repository's first week, more than a first sync reads.
+ */
 export const STAR_HISTORY_PAGE_WEEKS = 30;
 
 export type StarHistoryProblem =
@@ -24,7 +29,7 @@ export type StarHistoryProblem =
   | "weeks_not_consecutive"
   | "days_not_total"
   | "not_current"
-  | "too_short"
+  | "ahead_of_today"
   | "more_stars_than_count";
 
 export type StarDays =
@@ -39,12 +44,20 @@ export function utcDate(ms: number): string {
 /**
  * The stars created on each UTC day of `history`, when it holds what a first sync on `today` with
  * `backfillFrom` needs: every day from the one before `backfillFrom` (the day the first finished day
- * of new stars counts) through `today`. A day before the repository's oldest week has no stars, but
- * only when the history is shorter than a page, so that week is its first. And `count`, the star
- * count read on `today`, must hold every star created after `backfillFrom`, so no day's count comes
- * out negative: more would mean stars since removed are counted, or a history ahead of the count.
+ * of new stars counts) through `today`. Its newest week must be current: it starts within the week
+ * before `today`, and not after `readDay`, the UTC day the history was read on, which a sync that
+ * crosses 00:00 UTC makes the day after `today`; no star may fall after `readDay` either. Thirty
+ * consecutive weeks from a current one reach 203 days back, so a page either covers every day the
+ * first sync needs or holds fewer weeks and ends at the repository's first one, before which it has
+ * no stars. And `count`, the star count read on `today`, must hold every star created after
+ * `backfillFrom`, so no day's count comes out negative: more would mean stars since removed are
+ * counted, or a history ahead of the count.
  */
-export function starDays(history: StarHistory, range: Readonly<{ backfillFrom: string; today: string }>, count: number): StarDays {
+export function starDays(
+  history: StarHistory,
+  range: Readonly<{ backfillFrom: string; today: string; readDay: string }>,
+  count: number,
+): StarDays {
   const stars = new Map<string, number>();
   let newerWeekMs: number | undefined;
   for (const { week, total, days } of history) {
@@ -59,9 +72,9 @@ export function starDays(history: StarHistory, range: Readonly<{ backfillFrom: s
   const todayMs = Date.parse(`${range.today}T00:00:00.000Z`);
   const fromMs = Date.parse(`${range.backfillFrom}T00:00:00.000Z`);
   const newest = history[0];
-  const oldest = history.at(-1);
-  if (newest === undefined || oldest === undefined || newest.week * 1000 + WEEK_MS <= todayMs) return { ok: false, problem: "not_current" };
-  if (history.length === STAR_HISTORY_PAGE_WEEKS && oldest.week * 1000 > fromMs - DAY_MS) return { ok: false, problem: "too_short" };
+  if (newest === undefined || newest.week * 1000 + WEEK_MS <= todayMs) return { ok: false, problem: "not_current" };
+  if (utcDate(newest.week * 1000) > range.readDay) return { ok: false, problem: "ahead_of_today" };
+  for (const [date, day] of stars) if (day > 0 && date > range.readDay) return { ok: false, problem: "ahead_of_today" };
 
   const starsOn = (date: string) => stars.get(date) ?? 0;
   let since = 0;

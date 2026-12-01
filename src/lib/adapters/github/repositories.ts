@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { InvalidResponseError, PermissionMissingError } from "../errors";
+import { AdapterTimeoutError, InvalidResponseError, PermissionMissingError } from "../errors";
 import type { ActivityEvent, EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
 import type { OAuthContext, Secret } from "../types";
@@ -401,20 +401,35 @@ function longestAgoFirst<T>(items: readonly T[], lastReadAt: (item: T) => string
 
 /**
  * One page of a repository's star history: 30 weeks, newest first, more than the 63 days a first
- * sync states. Undefined when GitHub has none to give: the repository went away (`404`, `410`), the
- * read was refused (`403`), or the reference's `422` ("Validation failed, or the endpoint has been
- * spammed"). That is logged by path template and the repository gets no past days. Anything else
- * fails the sync, as the other reads do.
+ * sync states. Undefined when it gives nothing to use, logged by path template, and the repository
+ * then gets no past days:
+ * - `github.sync.star_history_unavailable`: the repository went away (`404`, `410`), the read was
+ *   refused (`403`) or answered the reference's `422` ("Validation failed, or the endpoint has been
+ *   spammed"), or it timed out. A history read's time is not measured, and a history that is always
+ *   slow would otherwise fail every retry of the account's first sync.
+ * - `github.sync.star_history_unusable` with `unexpected_shape`: a `2xx` whose body is not JSON or
+ *   not the documented shape (`StarHistorySchema`), which every retry would read again.
+ * A `5xx` or a rate limit fails the sync, as the other reads do: a retry can heal it, and the
+ * history is read on the first sync only, so a retried first sync is its one chance.
  */
 async function readStarHistory(ctx: OAuthContext, repo: Repository, installationToken: Secret): Promise<StarHistory | undefined> {
+  const endpoint = repositoryEndpoint(STAR_HISTORY_SUFFIX);
   try {
     return await getRepositoryJson(ctx, repo, STAR_HISTORY_SUFFIX, installationToken, StarHistorySchema, {
       per_page: String(STAR_HISTORY_PAGE_WEEKS),
     });
   } catch (error) {
+    if (error instanceof AdapterTimeoutError) {
+      ctx.logger.warn("github.sync.star_history_unavailable", { timeoutMs: ctx.timeoutMs, endpoint });
+      return undefined;
+    }
     const status = error instanceof PermissionMissingError || error instanceof InvalidResponseError ? error.status : undefined;
     if (status === 403 || status === 404 || status === 410 || status === 422) {
-      ctx.logger.warn("github.sync.star_history_unavailable", { status, endpoint: repositoryEndpoint(STAR_HISTORY_SUFFIX) });
+      ctx.logger.warn("github.sync.star_history_unavailable", { status, endpoint });
+      return undefined;
+    }
+    if (error instanceof InvalidResponseError && status !== undefined && status >= 200 && status < 300) {
+      ctx.logger.warn("github.sync.star_history_unusable", { problem: "unexpected_shape", endpoint });
       return undefined;
     }
     throw error;
@@ -582,7 +597,8 @@ export async function collectRepositories(
       read: async (entry) => {
         const history = await readStarHistory(ctx, entry.repo, installationToken);
         if (history === undefined) return;
-        const days = starDays(history, range, entry.repo.stargazers_count);
+        // Against the UTC day the history arrived on: one read after 00:00 UTC may hold the new day.
+        const days = starDays(history, { ...range, readDay: utcDate(ctx.now().getTime()) }, entry.repo.stargazers_count);
         if (days.ok) histories.set(entry.repo.id, days.starsOn);
         else ctx.logger.warn("github.sync.star_history_unusable", { problem: days.problem, endpoint: repositoryEndpoint(STAR_HISTORY_SUFFIX) });
       },

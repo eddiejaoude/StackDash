@@ -183,10 +183,12 @@ StackDash reads it on an account's first sync only: one page per repository with
 
 - every `week` is a Sunday at 00:00 UTC, and the weeks follow one another without a gap;
 - each week's `days` add up to its `total`;
-- the weeks reach this week, and back to the day before the first past day, unless the page holds fewer than 30 weeks: it then ends at the repository's first week, and the days before that have no stars;
+- the newest week is current: it starts within the week before the day the repository list was read, and not after the UTC day the history was read on, and no star falls on a day after that one. Stars on a day that has not started in UTC are the one sign a response can give of days kept in a zone ahead of UTC. The day the history was read on is the later one when a sync crosses 00:00 UTC, so a history that already holds the new day is used;
 - the star count on the repository list holds every star the history says was created after the first past day.
 
-Any other history is logged as `github.sync.star_history_unusable`, naming the check it failed, and its repository gets no past days. A `403`, `404`, `410`, or `422` is logged as `github.sync.star_history_unavailable` with the status, and the repository gets no past days. Any other failure fails the sync, as the other reads do.
+Thirty weeks from a current week reach 203 days back, so a page holds every day the first sync needs, or holds fewer weeks and ends at the repository's first week, before which it has no stars.
+
+Any other history is logged as `github.sync.star_history_unusable`, naming the check it failed, and its repository gets no past days. So is a `2xx` whose body is not JSON or not that shape (`unexpected_shape`, for example a week with 6 `days`): reading it again on a retry would give the same body. A `403`, `404`, `410`, or `422` is logged as `github.sync.star_history_unavailable` with the status, and a read that times out with the time limit; the repository gets no past days. A history read's time is not measured, so a history that always takes too long must not fail every retry of the first sync. A `5xx` or a rate limit fails the sync, as the other reads do: a retry can heal it, and the history is read on the first sync only, so a retried first sync is its one chance.
 
 From the histories it used, the first sync states (`docs/adapters.md`, "Past days on the first sync"):
 
