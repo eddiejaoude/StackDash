@@ -1046,7 +1046,10 @@ describe("sync: a first sync's past days of spend", () => {
     expect(Object.keys(actionsDays)).toEqual(datesUntil(BACKFILL_FROM, "2026-10-31"));
     expect(Object.keys(actionsDays)).toHaveLength(62);
     expect(new Set(Object.values(actionsDays))).toEqual(new Set([100]));
-    expect(pastDays(result.metrics, "github.spend.packages")).toEqual({ "2026-09-10": 50, "2026-09-20": 50 });
+    // Packages billed on two September days; every other day is a day it billed nothing, stated as 0.
+    expect(pastDays(result.metrics, "github.spend.packages")).toEqual(
+      Object.fromEntries(datesUntil(BACKFILL_FROM, "2026-10-31").map((date) => [date, date === "2026-09-10" || date === "2026-09-20" ? 50 : 0])),
+    );
     for (const entry of result.metrics.filter((candidate) => candidate.forDate !== undefined && candidate.metricKey.startsWith("github.spend."))) {
       const start = new Date(`${entry.forDate ?? ""}T00:00:00Z`);
       expect(entry).toMatchObject({
@@ -1094,7 +1097,10 @@ describe("sync: a first sync's past days of spend", () => {
 
     expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: BACKFILL_FROM })).toEqual([]);
     const actionsDays = pastDays(result.metrics, "github.spend.actions");
-    expect(Object.keys(actionsDays)).toEqual(datesUntil("2026-10-01", "2026-10-31").filter((date) => date !== "2026-10-15"));
+    // August and September billed no Actions, so their days are 0; the credit day is left out.
+    expect(Object.keys(actionsDays)).toEqual(datesUntil(BACKFILL_FROM, "2026-10-31").filter((date) => date !== "2026-10-15"));
+    expect(actionsDays["2026-09-30"]).toBe(0);
+    expect(actionsDays["2026-10-14"]).toBe(100);
     // Codespaces' month is a credit, so it has no month to date and none of its days.
     expect(result.metrics.filter((entry) => entry.metricKey === "github.spend.codespaces")).toEqual([]);
     expect(warnings).toEqual(expect.arrayContaining(["github.billing.negative_net_spend", "github.billing.past_days_without_month_to_date"]));
@@ -1146,6 +1152,48 @@ describe("sync: a first sync's past days of spend", () => {
     ]);
   });
 
+  it("states the previous month's product totals when Copilot billed before this month and no day is stated (boundary: month rollover with Copilot)", async () => {
+    const at = new Date("2026-11-02T08:00:00Z");
+    const from = backfillFrom(at);
+    const items = [...datesUntil(from, "2026-11-03").map((date) => usageItem("Actions", date, 1)), usageItem("Copilot", "2026-10-10", 3)];
+    const { ctx, warnings } = harness(
+      {
+        [usageRoute]: usageByMonth(items),
+        // Packages billed in October and not yet in November.
+        [summaryRoute]: (call) => (call.url.searchParams.get("month") === "10" ? summaryOf(["Actions", 31], ["Packages", 4]) : summaryOf(["Actions", 2]))(call),
+        ...noCopilot,
+      },
+      { now: at },
+    );
+    const result = await githubAdapter.sync({ ...syncInput(), backfillFrom: from }, ctx);
+
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
+    expect(warnings).toContain("github.billing.past_days_skipped_for_copilot");
+    expect(result.metrics.filter((entry) => entry.forDate !== undefined && entry.metricKey.startsWith("github.spend."))).toEqual([]);
+    // No day stands in for October, so its product totals are stated as on any sync in a month's first days.
+    expect(liveOf(result.metrics, "github.spend.actions").map((entry) => "amountMinor" in entry && [entry.timeframe, entry.amountMinor])).toEqual([
+      [october, 3_100],
+      [{ type: "period", start: new Date("2026-11-01T00:00:00Z"), end: new Date("2026-12-01T00:00:00Z") }, 200],
+    ]);
+    expect(liveOf(result.metrics, "github.spend.packages")).toEqual([expect.objectContaining({ amountMinor: 400, timeframe: october })]);
+
+    // Storage keeps the last row of a key and day, so November's month to date stays the one stored.
+    const store = new MemoryJobStore(() => at);
+    await ingestSyncResult({
+      store,
+      provider: "github",
+      connection: { id: "conn-1", workspace_id: "ws-1" },
+      account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: null },
+      metrics: result.metrics,
+      events: [],
+      cursor: undefined,
+      syncedAt: at,
+    });
+    expect(store.snapshots.filter((row) => row.metric_key === "github.spend.actions").map((row) => [row.snapshot_date, row.period_start, row.amount_minor])).toEqual([
+      ["2026-11-02", "2026-11-01T00:00:00.000Z", 200],
+    ]);
+  });
+
   it("decides the past days against the day the month to date was read when the sync crosses 00:00 UTC (boundary: midnight)", async () => {
     let clock = new Date("2026-10-31T23:59:59Z");
     const from = backfillFrom(clock);
@@ -1162,6 +1210,46 @@ describe("sync: a first sync's past days of spend", () => {
 
     expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
     expect(Object.keys(pastDays(result.metrics, "github.spend.actions")).at(-1)).toBe("2026-10-30");
+  });
+
+  it("states the other months' days when GitHub refuses an earlier month, without a partial error (boundary: refused month)", async () => {
+    const read = usageByMonth(datesUntil(BACKFILL_FROM, "2026-11-01").map((date) => usageItem("Actions", date, date === "2026-10-31" ? 2 : 1)));
+    const { ctx, warnings } = harness({
+      [usageRoute]: (call) => (call.url.searchParams.get("month") === "9" ? json({ message: "Not Found" }, { status: 404 })(call) : read(call)),
+      [summaryRoute]: octoberSummary,
+      ...noCopilot,
+    });
+    const result = await githubAdapter.sync({ ...syncInput(), backfillFrom: BACKFILL_FROM }, ctx);
+
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: BACKFILL_FROM })).toEqual([]);
+    expect(result.partialErrors).toBeUndefined();
+    expect(warnings).toContain("github.billing.past_month_unavailable");
+    // GitHub did not answer for September, so none of its days is stated, not even as 0.
+    expect(Object.keys(pastDays(result.metrics, "github.spend.actions"))).toEqual([
+      ...datesUntil(BACKFILL_FROM, "2026-09-01"),
+      ...datesUntil("2026-10-01", "2026-10-31"),
+    ]);
+  });
+
+  it("reads a month of more line items than a call can take as arguments (boundary: large organization)", async () => {
+    // 150,000 line items in October, 5,000 a day of one cent each: more than `push(...items)` survives.
+    const items = datesUntil("2026-10-01", "2026-10-31").flatMap((date) => Array.from({ length: 5_000 }, () => ({ date, product: "Actions", netAmount: 0.01 })));
+    const template = usageItem("Actions", "2026-10-01", 0.01);
+    const { ctx } = harness({
+      [usageRoute]: (call) =>
+        Response.json({
+          usageItems:
+            call.url.searchParams.get("month") === "10" ? items.map((item) => ({ ...template, ...item, grossAmount: item.netAmount })) : [],
+        }),
+      [summaryRoute]: summaryOf(["Actions", 1_500]),
+      ...noCopilot,
+    });
+    const result = await githubAdapter.sync({ ...syncInput(), backfillFrom: BACKFILL_FROM }, ctx);
+
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: BACKFILL_FROM })).toEqual([]);
+    const actionsDays = pastDays(result.metrics, "github.spend.actions");
+    expect(Object.keys(actionsDays)).toHaveLength(62);
+    expect(actionsDays["2026-10-30"]).toBe(5_000);
   });
 
   it("names a spike on a backfilled day once, not again from the same day's daily spend (boundary: two series, one day)", async () => {
@@ -1202,7 +1290,7 @@ describe("sync: a first sync's past days of spend", () => {
   });
 
   /** The headline strip's spend card after a first sync of `items`, with the AI credit and premium request answers in `copilot`. */
-  async function headlineSpendAfter(items: readonly Readonly<{ date: string }>[], copilot: Routes, kind: HeadlineWindowKind) {
+  async function headlineSpendAfter(items: readonly Readonly<{ date: string }>[], copilot: Routes, kind: HeadlineWindowKind, summary: Handler = octoberSummary) {
     const connection: ConnectionInput = {
       id: "c-github",
       provider: "github",
@@ -1213,7 +1301,7 @@ describe("sync: a first sync's past days of spend", () => {
       poll_interval_seconds: githubAdapter.pollIntervalSeconds,
       granted_scopes: [...githubAdapter.oauth.scopes],
     };
-    const routes = { [usageRoute]: usageByMonth(items), [summaryRoute]: octoberSummary, ...copilot };
+    const routes = { [usageRoute]: usageByMonth(items), [summaryRoute]: summary, ...copilot };
     const result = await githubAdapter.sync({ ...syncInput(), backfillFrom: BACKFILL_FROM }, harness(routes).ctx);
     return buildHeadline({
       snapshots: result.metrics.map((entry) => toSnapshotRow(entry, { id: connection.id, workspace_id: "w1" }, { id: ACCOUNT_ID })),
@@ -1242,6 +1330,33 @@ describe("sync: a first sync's past days of spend", () => {
     expect(month.lines?.find((line) => line.currency === "USD")?.verified).toMatchObject({
       value: 3_200,
       comparison: { status: "change", direction: "up", previous: 3_000 },
+    });
+  });
+
+  it("compares spend on the day the account connects when products bill on some days only (boundary: quiet days)", async () => {
+    // Actions on weekdays only, 3.00 on Friday 2026-10-30, and Packages on one September day.
+    const weekday = (date: string) => ![0, 6].includes(new Date(`${date}T00:00:00Z`).getUTCDay());
+    const items = [
+      ...datesUntil(BACKFILL_FROM, "2026-11-01")
+        .filter(weekday)
+        .map((date) => usageItem("Actions", date, date === "2026-10-30" ? 3 : 1)),
+      usageItem("Packages", "2026-09-10", 0.5),
+    ];
+    // October's 22 weekdays: 21 at 1.00 and the 30th at 3.00.
+    const summary = summaryOf(["Actions", 24]);
+    // Monday 2026-10-26 to today against 2026-10-19 to 2026-10-24: five weekdays each.
+    const week = await headlineSpendAfter(items, noCopilot, "week", summary);
+    expect(week.comparisonGap).toBeNull();
+    expect(week.lines?.find((line) => line.currency === "USD")?.verified).toMatchObject({
+      value: 700,
+      comparison: { status: "change", direction: "up", previous: 500 },
+    });
+    // October so far against September's 22 weekdays and its Packages day.
+    const month = await headlineSpendAfter(items, noCopilot, "month", summary);
+    expect(month.comparisonGap).toBeNull();
+    expect(month.lines?.find((line) => line.currency === "USD")?.verified).toMatchObject({
+      value: 2_400,
+      comparison: { status: "change", direction: "up", previous: 2_250 },
     });
   });
 
