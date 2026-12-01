@@ -6,6 +6,7 @@ import { ScopeFilter } from "@/components/filters/scope-filter";
 import { buttonClass } from "@/components/ui/button";
 import { LiveRegion } from "@/components/ui/live-region";
 import {
+  allowancesToWatch,
   hasSimulatedSource,
   type CurrencyAmounts,
   type DashboardView as View,
@@ -19,6 +20,7 @@ import type { ScopeFilters, ScopeOptions } from "@/lib/filters/scope";
 import { providerName } from "@/lib/providers";
 import { amountValues } from "@/lib/realtime/arrivals";
 
+import { AllowancesToWatch } from "./allowances-to-watch";
 import { ArrivalCard } from "./arrival-values";
 import { CurrencyAmountsList } from "./currency-amounts";
 import { LinkPendingLabel } from "./link-pending";
@@ -358,6 +360,7 @@ export function DashboardView({
   const count = view.byProvider.length;
   const shown = count === 0 ? "Showing no connections" : `Showing ${count} ${count === 1 ? "connection" : "connections"}`;
   const hasRevenue = view.revenue.length > 0;
+  const watched = allowancesToWatch(view.byProvider);
   return (
     <>
       <ScopeFilter
@@ -369,6 +372,15 @@ export function DashboardView({
       />
 
       {whatChanged}
+
+      {/* Before the headline, so at 1366 by 900 the allowances nearest their limit are above the
+          fold (#675); each one is also listed, unchanged, in its provider card under By provider.
+          No description, because one more line pushes the cards' last line below that fold. */}
+      {watched.length === 0 ? null : (
+        <Section title="Allowances closest to their limit">
+          <AllowancesToWatch entries={watched} quotaProjections={projections.quotas} now={now} />
+        </Section>
+      )}
 
       {headline}
 

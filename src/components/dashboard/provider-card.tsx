@@ -6,6 +6,7 @@ import {
   providerCardFields,
   type Allowance,
   type DeclaredFields,
+  type ProviderId,
   type ProviderSummary,
   type QuantityValue,
 } from "@/lib/dashboard/aggregate";
@@ -58,7 +59,23 @@ function QuantityCell({ label, valueKey, value }: { label: string; valueKey: str
   );
 }
 
-function AllowanceCard({ allowance, quota, now }: { allowance: Allowance; quota: QuotaProjection | undefined; now: Date }) {
+/**
+ * One allowance: its included, used, and remaining quantities, the percent used with its bar, and
+ * the quota projection. Inside a provider card it sits under the card's h4 "Allowances". Given its
+ * `provider`, it stands on its own under a section's h2 (#675), so it shows the provider's mark and
+ * name beside its title, and its heading is an h3, keeping the headings in order.
+ */
+export function AllowanceCard({
+  allowance,
+  quota,
+  now,
+  provider,
+}: {
+  allowance: Allowance;
+  quota: QuotaProjection | undefined;
+  now: Date;
+  provider?: ProviderId;
+}) {
   const titleId = useId();
   const parts = [allowance.included, allowance.used, allowance.remaining].filter((value) => value !== null);
   // The oldest part decides "Updated", and one stale part marks the card stale.
@@ -70,12 +87,28 @@ function AllowanceCard({ allowance, quota, now }: { allowance: Allowance; quota:
   const percent = allowance.percentUsed;
   return (
     <li>
-      <article aria-labelledby={titleId} className="relative isolate rounded-lg border border-line bg-panel-raised p-4">
+      <article aria-labelledby={titleId} className="relative isolate h-full rounded-lg border border-line bg-panel-raised p-4">
         <ArrivalCard values={allowanceValues(allowance)} label={`${allowance.label} for ${allowance.accountName}`}>
-          <h5 id={titleId} className="text-sm font-semibold">
-            {allowance.label}
-          </h5>
-          <p className="text-xs text-muted">{allowance.accountName}</p>
+          {provider === undefined ? (
+            <>
+              <h5 id={titleId} className="text-sm font-semibold">
+                {allowance.label}
+              </h5>
+              <p className="text-xs text-muted">{allowance.accountName}</p>
+            </>
+          ) : (
+            <header className="flex items-start gap-3">
+              <ProviderMark provider={provider} size="sm" />
+              <div className="min-w-0">
+                <h3 id={titleId} className="text-sm font-semibold">
+                  {allowance.label}
+                </h3>
+                <p className="text-xs text-muted">
+                  {providerName(provider)}. {allowance.accountName}
+                </p>
+              </div>
+            </header>
+          )}
           {/* Two columns once provider cards sit two to a row, so quantities and their badges fit. */}
           <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-2">
             <QuantityCell label="Included" valueKey={allowanceKey(allowance, "included")} value={allowance.included} />
