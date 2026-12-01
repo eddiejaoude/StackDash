@@ -43,11 +43,13 @@ export function holdLiveRefresh(): () => void {
  * It listens to the workspace's private Broadcast topic (`liveTopic`), where the database sends one
  * message for each statement that inserts or updates the workspace's activity events, usage
  * snapshots, connections, or triggered alerts, whatever its row count (#628,
- * supabase/migrations/20261122210934_live_refresh_broadcast.sql). Realtime lets a channel join the
- * topic only when the signed-in user is a member of the workspace (the realtime.messages select
- * policy), checks again whenever the client sends a new access token, and lets no client send on
- * it. One channel per workspace, removed when the workspace layout unmounts or the workspace
- * changes.
+ * supabase/migrations/20261122210934_live_refresh_broadcast.sql), except while the workspace's
+ * sample data build runs: then it sends one `sync_jobs` message when the build stops running, which
+ * refreshes every page (#700, supabase/migrations/20261201170000_sample_data_quiet_live_refresh.sql).
+ * Realtime lets a channel join the topic only when the signed-in user is a member of the workspace
+ * (the realtime.messages select policy), checks again whenever the client sends a new access token,
+ * and lets no client send on it. One channel per workspace, removed when the workspace layout
+ * unmounts or the workspace changes.
  *
  * A batch of changes refreshes the page only when one of them wrote a table the page reads, its
  * layout's connections included (`liveTablesRead` in src/lib/realtime/arrivals.ts, #650): an alert

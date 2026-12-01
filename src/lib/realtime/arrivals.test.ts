@@ -315,6 +315,8 @@ describe("liveChange", () => {
   // Still a change the indicator records, of a table every page refreshes for.
   it.each([
     ["a table this build does not know", "project_achievements"],
+    // The table a sample data build's closing message names, so every page refreshes after it.
+    ["the table a sample data build closes with", "sync_jobs"],
     ["a table named in another case", "Connections"],
     ["an empty table name", ""],
     ["a table that is not a string", 7],
