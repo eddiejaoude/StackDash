@@ -3,8 +3,9 @@ import type { ReactNode } from "react";
 /**
  * The page's one `<h1>`, with an optional summary and page-level actions. `titleAside` sits at the
  * end of the title's own row, for compact page-level status such as the timeline's provider
- * badges. `id` names the heading as a focus target, such as where a dialog returns focus when it
- * has no opener, so it also takes `tabIndex={-1}`.
+ * badges, or a control that streams in and must not move the page, such as the dashboard's year in
+ * review link. `id` names the heading as a focus target, such as where a dialog returns focus when
+ * it has no opener, so it also takes `tabIndex={-1}`.
  */
 export function PageHeader({
   title,

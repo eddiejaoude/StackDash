@@ -2,14 +2,52 @@ import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 
 import { expect, ownerTest } from "./fixtures/auth";
-import { createTestWorkspace, deleteTestWorkspace, personalWorkspace } from "./fixtures/db";
+import { waitForTrends } from "./fixtures/axe";
+import { adminClient, createTestWorkspace, deleteTestWorkspace, notDueForAMonth, personalWorkspace, type TestWorkspace } from "./fixtures/db";
 import { anonymous, HISTORY_DAYS, pngSize, seedShareProject } from "./fixtures/share";
 
 // The year in review (#151, slides #262): four slides of the workspace's year, walked by keyboard,
-// each downloadable as a PNG of the same figure, members only. Each test creates its own workspace
-// and seeds only inside it (seedShareProject: 36 days of synthetic events), so tests run in any order.
+// each downloadable as a PNG of the same figure, members only. The dashboard links to it only once
+// the year has data (#704). Each test creates its own workspace and seeds only inside it
+// (seedShareProject: 36 days of synthetic events), so tests run in any order.
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * One real GitHub connection and its account, never due to sync, for a test that seeds a single
+ * event or snapshot on a chosen day.
+ */
+async function seedGitHubAccount(workspace: TestWorkspace): Promise<Readonly<{ connectionId: string; accountId: string }>> {
+  const admin = adminClient();
+  const { data: connection, error: connectionError } = await admin
+    .from("connections")
+    .insert({
+      workspace_id: workspace.id,
+      provider: "github",
+      status: "active",
+      granted_at: new Date().toISOString(),
+      display_name: "github",
+      poll_interval_seconds: 3600,
+      next_sync_at: notDueForAMonth(),
+      last_synced_at: new Date().toISOString(),
+    })
+    .select("id")
+    .single();
+  if (connectionError) throw new Error(`Seeding a connection failed (code ${connectionError.code}).`);
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .insert({
+      workspace_id: workspace.id,
+      connection_id: connection.id,
+      external_id: "year-bound-github",
+      display_name: "example-github",
+      kind: "organization",
+    })
+    .select("id")
+    .single();
+  if (accountError) throw new Error(`Seeding an account failed (code ${accountError.code}).`);
+  return { connectionId: connection.id, accountId: account.id };
+}
 
 /**
  * Scans once every finite animation has finished: mid-entrance, a slide's text is still fading in,
@@ -37,11 +75,21 @@ ownerTest.describe("year in review", () => {
     const wholeHistoryThisYear = Date.now() - (HISTORY_DAYS + 1) * DAY_MS > Date.UTC(year, 0, 1);
     try {
       await seedShareProject(workspace);
-      await page.setViewportSize({ width: 1280, height: 900 });
 
+      // The dashboard links to a year with data. The link is the page header's one control, so
+      // the first stop after the header bar's Jump to; opened by keyboard alone.
+      await page.setViewportSize({ width: 1366, height: 900 });
       await page.goto(`/w/${workspace.slug}/dashboard`);
-      await page.getByRole("link", { name: `Your ${year} so far` }).click();
+      const yearLink = page.getByRole("link", { name: `Your ${year} so far` });
+      await expect(yearLink).toHaveAttribute("href", `/w/${workspace.slug}/year/${year}`);
+      await waitForTrends(page);
+      expect(await axeViolations(page)).toEqual([]);
+      await page.getByRole("button", { name: "Jump to" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(yearLink).toBeFocused();
+      await page.keyboard.press("Enter");
       await expect(page).toHaveURL(new RegExp(`/w/${workspace.slug}/year/${year}$`));
+      await page.setViewportSize({ width: 1280, height: 900 });
       await expect(page.getByRole("heading", { level: 1 })).toHaveText(`Your stack in ${year} so far`);
       await expect(page.getByRole("heading", { level: 2, name: new RegExp(`^Year to date: ${year}-01-01 to `) })).toBeVisible();
       await expect(page.getByText(`${year} is not over yet.`)).toHaveText(
@@ -161,6 +209,20 @@ ownerTest.describe("year in review", () => {
     const year = new Date().getUTCFullYear();
     try {
       await page.emulateMedia({ reducedMotion: "reduce" });
+
+      // The dashboard offers no year in review for a year with nothing in it, so the page header
+      // holds no control: the first stop after the header bar's Jump to is the empty state's action.
+      // The load event waits for the whole streamed document, the link's boundary included.
+      await page.setViewportSize({ width: 1366, height: 900 });
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+      await expect(page.getByRole("heading", { level: 2, name: "Connect your first provider" })).toBeVisible();
+      await expect(page.getByRole("link", { name: /^Your \d{4}/ })).toHaveCount(0);
+      expect(await axeViolations(page)).toEqual([]);
+      await page.getByRole("button", { name: "Jump to" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("link", { name: "Connect a provider" })).toBeFocused();
+
+      // The year page is still there by its address, and says the year is empty.
       await page.goto(`/w/${workspace.slug}/year/${year}`);
       await expect(page.getByText(`No provider was connected in ${year} so far.`)).toBeVisible();
       await expect(page.getByRole("link", { name: "Connect a provider" })).toHaveAttribute("href", `/w/${workspace.slug}/connections`);
@@ -186,6 +248,77 @@ ownerTest.describe("year in review", () => {
       const provider = page.getByRole("group", { name: "Most active provider" });
       await expect(provider).toContainText("No provider activity");
       expect(await provider.evaluate((element) => getComputedStyle(element).animationName)).toBe("feed-content-in");
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("the dashboard links to the year only once an event or a snapshot falls on or after 1 January UTC", async ({ page }) => {
+    const workspace = await createTestWorkspace("Year bound year in review");
+    const year = new Date().getUTCFullYear();
+    const admin = adminClient();
+    const yearLink = page.getByRole("link", { name: `Your ${year} so far` });
+    const dashboard = async () => {
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+      await expect(page.getByRole("heading", { level: 1, name: "Dashboard" })).toBeVisible();
+    };
+    try {
+      const { connectionId, accountId } = await seedGitHubAccount(workspace);
+      const event = (occurredAt: string) => ({
+        workspace_id: workspace.id,
+        connection_id: connectionId,
+        external_account_id: accountId,
+        provider: "github" as const,
+        type_id: "github.release.published",
+        severity: "success" as const,
+        title: "Release published",
+        occurred_at: occurredAt,
+        dedupe_key: `year-bound-${occurredAt}`,
+      });
+      const snapshot = (date: string, pointAt: string) => ({
+        workspace_id: workspace.id,
+        connection_id: connectionId,
+        external_account_id: accountId,
+        metric_key: "github.stars.total",
+        kind: "usage" as const,
+        label: "github.stars.total",
+        snapshot_date: date,
+        value: 1000,
+        unit: "stars",
+        point_at: pointAt,
+        retrieved_at: pointAt,
+        provenance_source: "provider_api" as const,
+      });
+      await page.setViewportSize({ width: 1366, height: 900 });
+
+      // Everything stored predates the year: the last second of last year.
+      const lastYearEnd = `${year - 1}-12-31T23:59:59.000Z`;
+      const seeded = await Promise.all([
+        admin.from("activity_events").insert(event(lastYearEnd)),
+        admin.from("usage_snapshots").insert(snapshot(`${year - 1}-12-31`, lastYearEnd)),
+      ]);
+      for (const { error } of seeded) if (error) throw new Error(`Seeding last year failed (code ${error.code}).`);
+      await dashboard();
+      await expect(yearLink).toHaveCount(0);
+
+      // A snapshot dated 1 January is enough.
+      const yearStart = `${year}-01-01T00:00:00.000Z`;
+      const { error: snapshotError } = await admin.from("usage_snapshots").insert(snapshot(`${year}-01-01`, yearStart));
+      if (snapshotError) throw new Error(`Seeding a snapshot failed (code ${snapshotError.code}).`);
+      await dashboard();
+      await expect(yearLink).toHaveAttribute("href", `/w/${workspace.slug}/year/${year}`);
+      const { error: deleteError } = await admin.from("usage_snapshots").delete().eq("workspace_id", workspace.id).eq("snapshot_date", `${year}-01-01`);
+      if (deleteError) throw new Error(`Deleting the snapshot failed (code ${deleteError.code}).`);
+      await dashboard();
+      await expect(yearLink).toHaveCount(0);
+
+      // So is an event at 00:00 UTC on 1 January.
+      const { error: eventError } = await admin.from("activity_events").insert(event(yearStart));
+      if (eventError) throw new Error(`Seeding an event failed (code ${eventError.code}).`);
+      await dashboard();
+      await expect(yearLink).toHaveAttribute("href", `/w/${workspace.slug}/year/${year}`);
+      await yearLink.click();
+      await expect(page).toHaveURL(new RegExp(`/w/${workspace.slug}/year/${year}$`));
     } finally {
       await deleteTestWorkspace(workspace);
     }
