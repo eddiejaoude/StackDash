@@ -155,6 +155,20 @@ export async function spendSendLimit(userId: string): Promise<void> {
   }
 }
 
+/**
+ * Clears the e2e owner's send count, which every inbox test's replies add to. The owner is the
+ * operator in every e2e run (playwright.config.ts), a user the tests share, where each test makes a
+ * member of its own, so without this the replies of earlier tests, and of earlier repeats of the
+ * same test, refuse a reply within the limit's window. Only the owner's own counter rows go.
+ */
+export async function clearOperatorSendCount(): Promise<void> {
+  const admin = adminClient();
+  const operatorId = await findUserId(admin, E2E_USERS.owner.email);
+  if (operatorId === null) throw new Error("No e2e owner; global setup creates it.");
+  const { error } = await admin.from("support_rate_limit_counters").delete().eq("key", sendLimitUserKey(operatorId));
+  if (error) throw new Error(`Clearing the e2e owner's support send count failed (code ${error.code}).`);
+}
+
 /** How many support emails about the thread the database recorded for `recipient`. */
 export async function supportDeliveries(threadId: string, recipient: string): Promise<number> {
   const { count, error } = await adminClient()

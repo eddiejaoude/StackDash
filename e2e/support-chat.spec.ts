@@ -15,6 +15,8 @@ import { collectHydrationErrors, expectHydrated } from "./fixtures/hydration";
 import { tabTo } from "./fixtures/keyboard";
 import { LIVE_TIMEOUT_MS } from "./fixtures/realtime";
 import {
+  clearOperatorSendCount,
+  clientAddress,
   createSupportMember,
   drawnPng,
   expectImageLoaded,
@@ -106,6 +108,14 @@ ownerTest.describe("support chat between a member and the support inbox", () => 
     const name = member.user.userName;
     const context = await memberContext(browser, member);
     try {
+  // The operator is the e2e owner, a user every inbox test shares, so its replies are made
+  // independent of earlier tests and repeats the way a member's sends are: its send count starts
+  // clear, and its page sends from a client address of its own.
+  ownerTest.beforeEach(async ({ page: operator }) => {
+    await clearOperatorSendCount();
+    await operator.setExtraHTTPHeaders({ "x-forwarded-for": clientAddress() });
+  });
+
       const memberPage = await context.newPage();
       const operatorChannel = watchSupportChannel(operator, SUPPORT_OPERATORS_TOPIC);
       const memberChannel = watchSupportChannel(memberPage, supportUserTopic(member.user.id));
