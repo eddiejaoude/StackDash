@@ -482,9 +482,6 @@ async function syncBilling(
   // billing day runs into the 1st until 07:00 or 08:00 UTC, and is that month's daily amount on a
   // first sync, so the month to date must not count it again.
   const monthCharges = charges.filter((charge) => charge.ChargePeriodStart >= from);
-  if (monthCharges.length < charges.length) {
-    ctx.logger.warn("vercel.billing.rows_before_month_skipped", { count: charges.length - monthCharges.length });
-  }
   const byCategory: ChargesByCategory = new Map(chargeCategories.map((category) => [category, []]));
   for (const charge of monthCharges) byCategory.get(charge.ChargeCategory)?.push(charge.BilledCost);
 

@@ -808,7 +808,7 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
         () => jsonl([charge("2026-10-30", "Usage", 1), lastOfOctober]),
       ),
     });
-    const { ctx, logger } = ctxAt(now, api.fetch);
+    const { ctx } = ctxAt(now, api.fetch);
 
     const result = await vercelAdapter.sync({ ...teamSync, backfillFrom: from }, ctx);
 
@@ -822,7 +822,6 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
     const past = pastDays(result.metrics);
     expect(Object.keys(past)).toHaveLength(62);
     expect(past).toMatchObject({ "2026-10-30": 100, "2026-10-31": 400 });
-    expect(logger.warn).toHaveBeenCalledWith("vercel.billing.rows_before_month_skipped", { count: 1 });
   });
 
   it.each([
