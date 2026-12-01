@@ -9,6 +9,7 @@ import {
 } from "@/lib/adapters/errors";
 import { validateAdapterEvents } from "@/lib/adapters/events";
 import { validateAdapterMetrics } from "@/lib/adapters/metrics";
+import { declaredProjectedSpend } from "@/lib/adapters/registry";
 import { isSimulatedAdapter, SIMULATE_PROVIDERS_ENV } from "@/lib/adapters/simulated";
 import { isSimulatedCredential } from "@/lib/adapters/simulated/marker";
 import { credentialInstallationId, type OAuthClient, type OAuthContext, type ProviderAdapter, type ProviderId } from "@/lib/adapters/types";
@@ -19,6 +20,7 @@ import { providerName } from "@/lib/providers";
 import type { Database } from "@/lib/supabase/database.types";
 
 import { BACKOFF_CAP_MS, backoffDelayMs, rateLimitDelayMs } from "./backoff";
+import { buildFirstSyncSummary } from "./first-sync-summary";
 import { ingestSyncResult } from "./ingest";
 import type { ClaimedJob, ConnectionKey, ConnectionPatch, EventRow, JobStore, SyncConnection } from "./store";
 
@@ -229,6 +231,25 @@ async function syncConnection(
       }
     }
 
+    // An account that has never completed a sync gets a summary of what this sync found (#677).
+    // ingestSyncResult then sets first_synced_at, whether or not there was anything to report, so
+    // no later sync writes one. The cursor is no signal for this: adapters leave it null until they
+    // see something (Vercel and Railway until a deployment).
+    const syncedAt = deps.now();
+    const summary =
+      account.first_synced_at === null
+        ? buildFirstSyncSummary({
+            connection,
+            account,
+            providerName: providerName(adapter.id),
+            eventTypes: adapter.eventTypes,
+            events: events.items,
+            metrics: metrics.items,
+            projectedSpend: declaredProjectedSpend,
+            now: syncedAt,
+          })
+        : null;
+
     await ingestSyncResult({
       store: deps.store,
       provider: adapter.id,
@@ -236,7 +257,9 @@ async function syncConnection(
       account,
       metrics: metrics.items,
       events: events.items,
+      extraEvents: summary === null ? [] : [summary],
       cursor: result.cursor,
+      syncedAt,
     });
   }
 

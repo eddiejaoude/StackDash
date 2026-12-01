@@ -4,7 +4,7 @@ import type { ProviderId } from "@/lib/adapters/types";
 import type { SnapshotInput } from "@/lib/dashboard/aggregate";
 import { providerName } from "@/lib/providers";
 
-import type { EventRow, JobStore, SnapshotRow, SyncAccount, SyncConnection } from "./store";
+import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncConnection } from "./store";
 
 /*
  * Writes one external account's validated sync output (#44, #53).
@@ -15,8 +15,8 @@ import type { EventRow, JobStore, SnapshotRow, SyncAccount, SyncConnection } fro
  * - Events insert on (workspace_id, dedupe_key). An event already stored only gains a body it was
  *   stored without (#499): a webhook delivery that lacks a detail the poll reads, such as Vercel's
  *   error code, gets it from the next poll. Nothing else of a stored event ever changes.
- * - The cursor is stored last, so a crash before it only makes the next sync re-read events that
- *   the dedupe key then skips.
+ * - The cursor and the account's first_synced_at (#677) are stored last, in one update, so a crash
+ *   before it only makes the next sync re-read events that the dedupe key then skips.
  */
 
 export const ALLOWANCE_RESET_TYPE_ID = "stackdash.allowance_reset";
@@ -156,7 +156,13 @@ export type IngestInput = Readonly<{
   // this account.
   metrics: readonly AdapterMetric[];
   events: readonly ActivityEvent[];
+  // Rows StackDash writes for this sync itself, such as the account's first sync summary (#677):
+  // stored in the same batch as the adapter's events, each protected by its own dedupe key, so a
+  // retry of a sync that failed after this batch never writes one twice.
+  extraEvents?: readonly EventRow[];
   cursor: string | undefined;
+  // When the sync ran: stored as the account's first_synced_at if it has none yet (#677).
+  syncedAt: Date;
 }>;
 
 export async function ingestSyncResult(input: IngestInput): Promise<void> {
@@ -177,9 +183,15 @@ export async function ingestSyncResult(input: IngestInput): Promise<void> {
   await store.insertEvents([
     ...input.events.map((event) => toEventRow(event, provider, connection, account)),
     ...resetRows,
+    ...(input.extraEvents ?? []),
   ]);
   await store.upsertSnapshots(lastPerConflictKey(input.metrics.map((metric) => toSnapshotRow(metric, connection, account))));
 
+  // Last, so an account is marked synced only once its events and snapshots are stored: a sync
+  // that fails before this point is retried as the account's first sync again.
+  const patch: AccountPatch = {};
   const cursor = input.cursor ?? null;
-  if (cursor !== account.sync_cursor) await store.setCursor(connection.workspace_id, account.id, cursor);
+  if (cursor !== account.sync_cursor) patch.sync_cursor = cursor;
+  if (account.first_synced_at === null) patch.first_synced_at = input.syncedAt.toISOString();
+  if (Object.keys(patch).length > 0) await store.updateAccount(connection.workspace_id, account.id, patch);
 }

@@ -3,7 +3,9 @@ import type { Page } from "@playwright/test";
 
 import { expect, ownerTest } from "./fixtures/auth";
 import { connectSimulated } from "./fixtures/connections";
-import { adminClient, createTestWorkspace, cronSecret, deleteTestWorkspace, notDueForAMonth, type TestWorkspace } from "./fixtures/db";
+import { adminClient, createTestWorkspace, cronSecret, deleteTestWorkspace, hideSetupChecklist, notDueForAMonth, type TestWorkspace } from "./fixtures/db";
+import { openFilters } from "./fixtures/filters";
+import { tabTo } from "./fixtures/keyboard";
 
 /*
  * Simulated providers (#131), end to end: the web server runs with STACKDASH_SIMULATE_PROVIDERS=1
@@ -32,8 +34,8 @@ const SIMULATED_CONNECTIONS = [VERCEL_CONNECTION, STRIPE_CONNECTION, POLAR_CONNE
 const REAL_CONNECTION = "Vercel (real team)";
 const REAL_EVENT = "Real deployment ready";
 
-/** Ticks until every simulated connection has synced; other specs' jobs may share a tick. */
-async function tickUntilSynced(page: Page, workspace: TestWorkspace): Promise<void> {
+/** Ticks until every simulated connection named has synced; other specs' jobs may share a tick. */
+async function tickUntilSynced(page: Page, workspace: TestWorkspace, providers: readonly string[]): Promise<void> {
   const authorization = `Bearer ${cronSecret()}`;
   await expect(async () => {
     const response = await page.request.post("/api/jobs/tick", { headers: { Authorization: authorization }, timeout: 120_000 });
@@ -44,13 +46,7 @@ async function tickUntilSynced(page: Page, workspace: TestWorkspace): Promise<vo
       .eq("workspace_id", workspace.id)
       .limit(10);
     if (error) throw new Error(`Reading connections failed (code ${error.code}).`);
-    expect(data.filter((row) => row.last_synced_at !== null).map((row) => row.provider).sort()).toEqual([
-      "polar",
-      "railway",
-      "sentry",
-      "stripe",
-      "vercel",
-    ]);
+    expect(data.filter((row) => row.last_synced_at !== null).map((row) => row.provider).sort()).toEqual([...providers].sort());
   }).toPass({ timeout: 90_000 });
 }
 
@@ -128,7 +124,7 @@ ownerTest.describe("simulated providers", () => {
       const scan = await new AxeBuilder({ page }).analyze();
       expect(scan.violations).toEqual([]);
 
-      await tickUntilSynced(page, workspace);
+      await tickUntilSynced(page, workspace, ["polar", "railway", "sentry", "stripe", "vercel"]);
 
       // Each provider is checked on its own filtered timeline (the shared scope filter's
       // `provider` parameter), so one provider's volume never pushes another off the first page.
@@ -229,6 +225,60 @@ ownerTest.describe("simulated providers", () => {
       for (let index = 0; index < (await trends.count()); index += 1) {
         await expect(trends.nth(index).getByText("Simulated", { exact: true })).toBeVisible();
       }
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  // #677: an account's first sync writes one summary of what it found, StackDash's own event.
+  ownerTest("summarizes an account's first sync on the timeline under its own event type", async ({ page }) => {
+    ownerTest.slow();
+    const workspace = await createTestWorkspace("First sync summary");
+    try {
+      await hideSetupChecklist(workspace);
+      // Simulated GitLab reports its compute minutes quota with the minutes used, so the summary
+      // always has a line, whatever the 30 minute backfill holds.
+      await connectSimulated(page, workspace.slug, "GitLab");
+      await tickUntilSynced(page, workspace, ["gitlab"]);
+
+      const title = "GitLab first sync summary for example-group";
+      const link = page.getByRole("link", { name: title, exact: true });
+      const status = page.getByRole("status").filter({ hasText: /^Showing/ });
+
+      await page.goto(`/w/${workspace.slug}/timeline`);
+      await openFilters(page);
+      await expect(page.getByRole("checkbox", { name: "StackDash: First sync summary", exact: true })).toBeVisible();
+
+      // One event for the group's one account, with its own emoji in the status pill.
+      await page.goto(`/w/${workspace.slug}/timeline?type=stackdash.first_sync_summary`);
+      await expect(status).toHaveText(/^Showing 1 of 1 events?$/);
+      await expect(page.getByRole("list", { name: "Active filters", exact: true }).getByRole("link")).toHaveAccessibleName(
+        "Remove filter: event type StackDash: First sync summary",
+      );
+      const row = page.getByRole("region", { name: "Events", exact: true }).getByRole("listitem").filter({ has: link });
+      await expect(row).toHaveCount(1);
+      await expect(row.getByText("📥", { exact: true })).toBeVisible();
+      const timelineScan = await new AxeBuilder({ page }).analyze();
+      expect(timelineScan.violations).toEqual([]);
+
+      // Keyboard only: the details say what the sync found, and Escape returns focus to the row.
+      await tabTo(page, link, 60);
+      await page.keyboard.press("Enter");
+      const inspector = page.getByRole("dialog", { name: "Event details" });
+      await expect(inspector.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(inspector).toContainText(
+        /Monthly compute minutes on the Free plan \(estimated\): [\d.]+% used, [\d,]+ minutes of 400 minutes\./,
+      );
+      const detailsScan = await new AxeBuilder({ page }).analyze();
+      expect(detailsScan.violations).toEqual([]);
+      await page.keyboard.press("Escape");
+      await expect(inspector).toBeHidden();
+      await expect(link).toBeFocused();
+
+      // A provider filter leaves StackDash's own events out, as it does the daily summary.
+      await page.goto(`/w/${workspace.slug}/timeline?provider=gitlab`);
+      await expect(status).toHaveText(/^Showing (no events|\d+ of [\d,]+ events?) for provider GitLab$/);
+      await expect(link).toHaveCount(0);
     } finally {
       await deleteTestWorkspace(workspace);
     }

@@ -1,0 +1,28 @@
+-- When an external account's first sync completed (#677). The sync writes a first sync summary to
+-- the timeline only while this is null, and sets it on the account's first completed sync whether
+-- or not that sync had anything to summarise, so "nothing to report at first sync" stays final.
+--
+-- sync_cursor was the first signal tried and is not one: an adapter leaves it null until it sees
+-- something (Vercel and Railway until a deployment, Resend, PostHog, Polar, and Stripe after an
+-- incomplete read, Supabase for a paused project), so a cursor-less account would get its "first
+-- sync" summary from whichever later sync first found data, and again once the 13 month event
+-- retention purged the first one.
+--
+-- - external_accounts.first_synced_at: written by the sync job (ingestSyncResult in
+--   src/lib/jobs/ingest.ts) in the same update as the account's sync cursor, after the sync's
+--   events and snapshots are stored. Null for an account that has not completed a sync yet.
+--   Reconnecting keeps it: completeConnection (src/lib/connections/connect.ts) upserts the
+--   discovery columns only.
+-- - Existing accounts are backfilled in the next migration,
+--   20261201130100_external_account_first_synced_at_backfill.sql, so an account connected before
+--   this change never gets a summary.
+--
+-- Expand step only: nothing is renamed or dropped, so there is no contract step. An account the
+-- previous deployment adds between the backfill and the promote of the code that writes this column
+-- stays null and gets one summary on its first sync under the new code, of what that sync finds.
+--
+-- Members read first_synced_at with the rest of the account row (table-wide select, as
+-- 20261031090100_integrations.sql grants); nobody writes it through the Data API: authenticated
+-- keeps update (included, project_id) and nothing else.
+
+alter table public.external_accounts add column first_synced_at timestamptz;
