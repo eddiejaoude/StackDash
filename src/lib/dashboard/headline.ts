@@ -31,9 +31,12 @@
  * - A comparison needs every connection behind the current figure to be available in the previous
  *   window as well, and the previous figure is taken over those same connections.
  * - A connection that first reported after the previous window to date began is too new to compare
- *   (#678): the figure says the first window it can be, the first whose whole previous window
- *   comes after its first reading (`comparisonStartDate`). One that reported earlier and still
- *   cannot is named, and so is every one in a last complete window, which is past.
+ *   (#678): the figure says the first window whose whole previous window comes after its first
+ *   reading (`comparisonStartDate`). For events and daily totals that is the first window it can be
+ *   compared in. For money it is the latest: a reading counts from its period's start, so a
+ *   comparison can appear sooner, once the same days of the previous window reach past the first
+ *   reading. One that reported earlier and still cannot is named, and so is every one in a last
+ *   complete window, which is past.
  * - When no figure can be reported for the window to date because a connection in view has not
  *   synced since its last required day (stale, #267), the strip shows the last complete week or
  *   month instead: the newest one that ended before the day of the newest of those stale syncs,
