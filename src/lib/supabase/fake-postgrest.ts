@@ -114,7 +114,9 @@ function predicate(filter: string): ((value: string | null) => boolean) | null {
       let source = "";
       for (let index = 0; index < operand.length; index += 1) {
         const char = operand[index] ?? "";
-        if (char === "\\" && index + 1 < operand.length) {
+        if (char === "\\") {
+          // Postgres refuses a pattern that ends with its escape character, so the fake does too.
+          if (index + 1 === operand.length) return null;
           index += 1;
           source += literal(operand[index] ?? "");
         } else source += wildcard[char] ?? literal(char);

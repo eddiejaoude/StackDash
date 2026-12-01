@@ -27,6 +27,43 @@ describe("fakeSupabase like", () => {
   });
 });
 
+const names = ["Acme 100%", "Acme 1000", "acme_web", "AcmeXweb", "C:\\acme", "C:Xacme"];
+
+async function match(operator: "like" | "ilike", pattern: string) {
+  const { db } = fakeSupabase({ projects: names.map((name) => ({ name })) });
+  return operator === "like" ? db.from("projects").select("name").like("name", pattern) : db.from("projects").select("name").ilike("name", pattern);
+}
+
+async function matched(operator: "like" | "ilike", pattern: string): Promise<string[]> {
+  const { data, error } = await match(operator, pattern);
+  if (error) throw new Error(error.message);
+  return data.map((row) => row.name);
+}
+
+describe("fakeSupabase ilike and escapes", () => {
+  it("ignores case with ilike, where like does not (happy path)", async () => {
+    expect(await matched("ilike", "ACME\\_WEB")).toEqual(["acme_web"]);
+    expect(await matched("like", "ACME\\_WEB")).toEqual([]);
+  });
+
+  it("matches only a literal `%` or `_` when escaped (boundary: escaped wildcards)", async () => {
+    expect(await matched("like", "Acme 100\\%")).toEqual(["Acme 100%"]);
+    expect(await matched("like", "Acme 100%")).toEqual(["Acme 100%", "Acme 1000"]);
+    expect(await matched("ilike", "acme\\_web")).toEqual(["acme_web"]);
+    expect(await matched("ilike", "acme_web")).toEqual(["acme_web", "AcmeXweb"]);
+  });
+
+  it("matches one backslash with `\\\\` (boundary: escaped escape)", async () => {
+    expect(await matched("like", "C:\\\\acme")).toEqual(["C:\\acme"]);
+  });
+
+  it("refuses a pattern that ends with a lone backslash, as Postgres does (boundary: trailing escape)", async () => {
+    const { data, error } = await match("like", "C:\\");
+    expect(data).toBeNull();
+    expect(error).not.toBeNull();
+  });
+});
+
 describe("fakeSupabase update", () => {
   const rows = [
     { connection_id: "a", key_id: "old" },
