@@ -9,6 +9,8 @@ import { declaredProjectedSpend } from "@/lib/adapters/registry";
 import { SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
 import { toSnapshotRow } from "@/lib/jobs/ingest";
 
+import { projectDashboard } from "./projection";
+
 import {
   aggregateDashboard,
   allowanceGroups,
@@ -22,6 +24,7 @@ import {
   freshnessLabel,
   hasSimulatedSource,
   isCurrentPeriod,
+  isDailyAmount,
   isStale,
   laterCompleteFrom,
   latestSnapshots,
@@ -1121,5 +1124,68 @@ describe("freshnessLabel", () => {
   it("labels stale values with when they were last updated", () => {
     expect(freshnessLabel("2026-10-15T07:00:00.000Z", true, NOW)).toBe("Stale: last updated 5 hours ago");
     expect(freshnessLabel("2026-10-15T11:00:00.000Z", false, NOW)).toBe("Updated 1 hour ago");
+  });
+});
+
+describe("a first sync's past days (#706)", () => {
+  const DAY_MS = 86_400_000;
+  const day = (date: string, offset: number) => new Date(Date.parse(`${date}T00:00:00.000Z`) + offset * DAY_MS).toISOString().slice(0, 10);
+  const SYNCED_AT = "2026-10-11T09:00:00.000Z";
+  /** What the month to date spend gained on `date`, stated on the first sync on 2026-10-11. */
+  const dailyAmount = (date: string, overrides: Partial<SnapshotInput> = {}) =>
+    money({
+      metric_key: "fake.spend.month",
+      amount_minor: 50_000,
+      currency: "USD",
+      snapshot_date: date,
+      period_start: `${date}T00:00:00.000Z`,
+      period_end: `${day(date, 1)}T00:00:00.000Z`,
+      retrieved_at: SYNCED_AT,
+      ...overrides,
+    });
+
+  it.each<[string, SnapshotInput, boolean]>([
+    ["a past day of a running total, read on a later day", dailyAmount("2026-10-10"), true],
+    ["a usage past day", { ...dailyAmount("2026-10-10"), kind: "usage", amount_minor: null, currency: null, value: 4, unit: "requests" }, true],
+    ["a live month to date reading", money({ metric_key: "fake.spend.month", amount_minor: 100, currency: "USD" }), false],
+    [
+      "a finished day stored the day after (boundary: period is the day before)",
+      dailyAmount("2026-10-10", { snapshot_date: "2026-10-11", retrieved_at: "2026-10-11T09:00:00.000Z" }),
+      false,
+    ],
+    ["a day read on that same day (boundary: 23:59:59.999)", dailyAmount("2026-10-10", { retrieved_at: "2026-10-10T23:59:59.999Z" }), false],
+    ["a day read at the first instant of the next (boundary)", dailyAmount("2026-10-10", { retrieved_at: "2026-10-11T00:00:00.000Z" }), true],
+    ["two days long", dailyAmount("2026-10-10", { period_end: "2026-10-12T00:00:00.000Z" }), false],
+    ["a point", dailyAmount("2026-10-10", { period_start: null, period_end: null, point_at: "2026-10-10T12:00:00.000Z" }), false],
+    ["an allowance", { ...dailyAmount("2026-10-10"), kind: "included_allowance", amount_minor: null, currency: null, value: 4, unit: "requests" }, false],
+  ])("isDailyAmount: %s", (_case, row, expected) => {
+    expect(isDailyAmount(row)).toBe(expected);
+  });
+
+  it("leaves the provider cards and the projections as they are without them", () => {
+    // Live readings from 2026-10-11 to 2026-10-15: $5.00 a day of spend and 100 requests a day.
+    const live = [11, 12, 13, 14, 15].flatMap((date) => {
+      const snapshotDate = `2026-10-${date}`;
+      const at = `${snapshotDate}T09:00:00.000Z`;
+      return [
+        money({ metric_key: "fake.spend.month", amount_minor: 500 * date, currency: "USD", snapshot_date: snapshotDate, retrieved_at: at, period_end: at }),
+        quantity({ metric_key: "fake.requests.used", kind: "usage", value: 100 * date, unit: "requests", snapshot_date: snapshotDate, retrieved_at: at }),
+        quantity({ metric_key: "fake.requests.included", kind: "included_allowance", value: 5_000, unit: "requests", snapshot_date: snapshotDate, retrieved_at: at }),
+      ];
+    });
+    // 62 days of past days on the first sync, far larger than any live day.
+    const past: SnapshotInput[] = [];
+    for (let date = "2026-08-10"; date < "2026-10-11"; date = day(date, 1)) {
+      past.push(
+        dailyAmount(date),
+        { ...dailyAmount(date), metric_key: "fake.requests.used", kind: "usage", amount_minor: null, currency: null, value: 9_000, unit: "requests" },
+      );
+    }
+
+    expect(aggregateDashboard(input([...past, ...live]))).toEqual(aggregateDashboard(input(live)));
+    const projections = projectDashboard(input(live));
+    // Five live days are enough to project both, so the comparison is not of two empty results.
+    expect(projections.totals).toEqual([expect.objectContaining({ projection: expect.objectContaining({ status: "projected" }) })]);
+    expect(projectDashboard(input([...past, ...live]))).toEqual(projections);
   });
 });

@@ -20,6 +20,11 @@
  *   running total that went down (a provider correction) makes the day unavailable, never zero.
  *   Rolling windows ("last 30 days", not on a day boundary) cannot be turned into daily amounts
  *   and are skipped.
+ * - A past day an account's first sync stated as a daily amount (`isDailyAmount`, #706) is that
+ *   day's amount in either kind of account, except on the first day of a UTC month, where a plan
+ *   fee lands, so a backfilled fee day is never flagged. The first running total reading after
+ *   daily amounts is unavailable: it can carry corrections to earlier days. So a first sync's own
+ *   day has no amount, and the next day is checked against the backfilled days before it.
  * - The checked day depends on when its amount exists. The daily summary job for day D runs in
  *   the first minute after D ends. A running total's reading for D is the last sync of D, so it is
  *   checked on D. A provider reports a finished one day period the day after (Supabase daily
@@ -55,6 +60,7 @@
 import {
   dropSubWindows,
   dropSupersededBreakdowns,
+  isDailyAmount,
   isDeclaredProjection,
   isEstimated,
   type ProviderId,
@@ -259,12 +265,15 @@ function newer(a: AnomalyRow, b: AnomalyRow): boolean {
 function cellAmount(cell: Cell, day: string): number | null {
   const row = cell.rows.get(day);
   if (row === undefined) return null;
+  if (isDailyAmount(row)) return day.endsWith("-01") ? null : amountOf(row);
   if (cell.accrual === "daily") return amountOf(row);
   if (row.period_start === null) return null;
   const periodStart = Date.parse(row.period_start);
   if (new Date(periodStart).toISOString().slice(0, 10) === day) return null;
+  // A daily amount is no previous reading: a running total read after daily amounts can correct
+  // earlier days, so its first difference is unavailable.
   const samePeriod = (other: AnomalyRow | undefined): other is AnomalyRow =>
-    other?.period_start != null && Date.parse(other.period_start) === periodStart;
+    other !== undefined && !isDailyAmount(other) && other.period_start !== null && Date.parse(other.period_start) === periodStart;
   const previous = cell.rows.get(addUtcDays(day, -1));
   if (!samePeriod(previous)) return null;
   // A reading below the one before it was a correction or a glitch, so it is no baseline either.

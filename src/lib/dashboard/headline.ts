@@ -10,8 +10,14 @@
  *   is never compared with a whole one.
  * - Money comes from the daily snapshots of running billing period totals. A day's amount is the
  *   change in a running total since the previous reading of the same period; the first reading of
- *   a period counts everything since the period started. A change that spans a window edge cannot
- *   be split, so it makes its connection unavailable for that window instead of counting a part.
+ *   a period counts everything since the period started. A daily amount (`isDailyAmount`: a past
+ *   day an account's first sync stated, #706) is its own day's amount. A running total read after
+ *   daily amounts counts only what they have not: its amount less the previous reading of its
+ *   period and the daily amounts since. That is its own day's amount when those daily amounts
+ *   leave no day since uncovered; otherwise it keeps its whole span and the daily amounts inside
+ *   it are dropped, so no day counts twice and a day missing from the backfill never makes an
+ *   amount smaller. A change that spans a window edge cannot be split, so it makes its connection
+ *   unavailable for that window instead of counting a part.
  *   A total read after its period ended (an invoice) is not a running total and does not count,
  *   and neither does an estimate its adapter declares a projection of the whole period
  *   (`isDeclaredProjection`, the rule every reading of spend shares), on any day it is read.
@@ -22,7 +28,9 @@
  *   in revenue minus spend and in cost per signup too.
  * - Signups and deploys are counts of synced events of the types adapters declare in that
  *   category. A connection counts in a window when it had reported by the window's first day (its
- *   oldest reading, read on its own) and has synced since the start of the last required day.
+ *   first live reading, read on its own: a past day its first sync stated is not one, since no
+ *   event before that sync's own lookback was read) and has synced since the start of the last
+ *   required day.
  * - A provider that reports signups only as one total per UTC day (PostHog) declares the usage
  *   metric holding it, and its signups are the sum of those daily readings. A day's total exists
  *   once the day has ended, so such a provider counts the current window's whole days, up to
@@ -33,10 +41,10 @@
  * - A connection that first reported after the previous window to date began is too new to compare
  *   (#678): the figure says the first window whose whole previous window comes after its first
  *   reading (`comparisonStartDate`). For events and daily totals that is the first window it can be
- *   compared in. For money it is the latest: a reading counts from its period's start, so a
- *   comparison can appear sooner, once the same days of the previous window reach past the first
- *   reading. One that reported earlier and still cannot is named, and so is every one in a last
- *   complete window, which is past.
+ *   compared in. For money it is the latest: a reading counts from its period's start, and a
+ *   series from its first daily amount, so a comparison can appear sooner, once the same days of
+ *   the previous window reach past the first reading. One that reported earlier and still cannot
+ *   is named, and so is every one in a last complete window, which is past.
  * - When no figure can be reported for the window to date because a connection in view has not
  *   synced since its last required day (stale, #267), the strip shows the last complete week or
  *   month instead: the newest one that ended before the day of the newest of those stale syncs,
@@ -52,6 +60,7 @@ import { providerName } from "@/lib/providers";
 import {
   dropSubWindows,
   dropSupersededBreakdowns,
+  isDailyAmount,
   isDeclaredProjection,
   isEstimated,
   type ConnectionInput,
@@ -109,8 +118,10 @@ export type EventCount = Readonly<{ connection_id: string; type_id: string; even
 
 /**
  * What the event figures read, for the included accounts in scope: counts per window, and each
- * connection's oldest reading on or before the current window's first day (UTC date), read on its
- * own so a truncated snapshot history cannot move it. No entry means no reading by then.
+ * connection's first live reading on or before the current window's first day (UTC date), read on
+ * its own so a truncated snapshot history cannot move it. A row a first sync stored for a day
+ * before it (#706) is not a reading of that day, so it never moves it. No entry means no reading
+ * by then.
  */
 export type HeadlineEvents = Readonly<{
   current: readonly EventCount[];
@@ -259,11 +270,14 @@ function moneyMeasure(kind: SnapshotInput["kind"]): MoneyMeasure | null {
 
 /**
  * A row of a running total over a period that starts on a UTC day boundary and was still open
- * when it was read, as `isCurrentPeriod` decides for the dashboard's current values.
+ * when it was read, as `isCurrentPeriod` decides for the dashboard's current values, or a daily
+ * amount (`isDailyAmount`): one day of such a total, stated on the account's first sync.
  */
 function isRunningTotal(row: SnapshotInput): boolean {
   if (moneyMeasure(row.kind) === null || row.currency === null || row.amount_minor === null) return false;
   if (row.period_start === null || row.period_end === null) return false;
+  // Its period ended before it was read, but it is the day's amount, not a final total.
+  if (isDailyAmount(row)) return true;
   // A period that had ended when it was read is a final total, such as DigitalOcean's last
   // invoice or one day's estimated spend read the next day, not a total still running.
   if (Date.parse(row.period_end) < Date.parse(row.retrieved_at)) return false;
@@ -280,12 +294,12 @@ type MoneySeries = Readonly<{
   currency: string;
   estimated: boolean;
   increments: readonly Increment[];
-  /** The first UTC day of every period read, so a last complete month is checked against its own. */
+  /** The first UTC day of every billing period read, so a last complete month is checked against its own. */
   periodStarts: ReadonlySet<string>;
   /**
    * The first UTC day the series reports on its own, so a window can start on it: the first
-   * reading's day when that reading covers it alone, else the day after, since a first reading's
-   * amount spans every day since its period began.
+   * amount's day when that amount covers it alone (a daily amount always does), else the day
+   * after, since a first reading's amount spans every day since its period began.
    */
   reportsFrom: string;
 }>;
@@ -315,26 +329,36 @@ function buildMoneySeries(rows: readonly SnapshotInput[], projectedSpend: readon
   const series: MoneySeries[] = [];
   for (const list of bySeries.values()) {
     list.sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date));
+    // Each daily amount is its day's amount, unless a running total's span below takes its day.
+    const dailyAmounts = new Map(list.filter(isDailyAmount).map((row) => [row.snapshot_date, row.amount_minor ?? 0]));
+    const spanned = new Set<string>();
     const increments: Increment[] = [];
     let previous: SnapshotInput | undefined;
     for (const row of list) {
+      if (isDailyAmount(row)) continue;
       const amountMinor = row.amount_minor ?? 0;
       const periodStart = Date.parse(row.period_start ?? "");
-      const periodFirstDay = isoDate(periodStart);
-      if (previous !== undefined && Date.parse(previous.period_start ?? "") === periodStart) {
-        increments.push({
-          from: addDays(previous.snapshot_date, 1),
-          to: row.snapshot_date,
-          amountMinor: amountMinor - (previous.amount_minor ?? 0),
-        });
-      } else if (periodFirstDay <= row.snapshot_date) {
-        increments.push({ from: periodFirstDay, to: row.snapshot_date, amountMinor });
+      const before = previous !== undefined && Date.parse(previous.period_start ?? "") === periodStart ? previous : null;
+      // The days since the previous reading of the period, or since the period began.
+      const from = before === null ? isoDate(periodStart) : addDays(before.snapshot_date, 1);
+      // Read before its period started: nothing has accrued yet.
+      if (from > row.snapshot_date) continue;
+      const counted = before?.amount_minor ?? 0;
+      const earlier = datesBetween(from, addDays(row.snapshot_date, -1));
+      if (earlier.every((day) => dailyAmounts.has(day))) {
+        // Every earlier day has its own amount, so the reading adds only its own day.
+        const netted = earlier.reduce((sum, day) => sum + (dailyAmounts.get(day) ?? 0), 0);
+        increments.push({ from: row.snapshot_date, to: row.snapshot_date, amountMinor: amountMinor - counted - netted });
       } else {
-        // Read before its period started: nothing has accrued yet.
-        continue;
+        for (const day of earlier) spanned.add(day);
+        increments.push({ from, to: row.snapshot_date, amountMinor: amountMinor - counted });
       }
       previous = row;
     }
+    for (const [day, amountMinor] of dailyAmounts) {
+      if (!spanned.has(day)) increments.push({ from: day, to: day, amountMinor });
+    }
+    increments.sort((a, b) => a.from.localeCompare(b.from));
     const first = list[0];
     const opening = increments[0];
     const measure = first === undefined ? null : moneyMeasure(first.kind);
@@ -345,7 +369,7 @@ function buildMoneySeries(rows: readonly SnapshotInput[], projectedSpend: readon
       currency: first.currency ?? "",
       estimated: isEstimated(first),
       increments,
-      periodStarts: new Set(list.map((row) => isoDate(Date.parse(row.period_start ?? "")))),
+      periodStarts: new Set(list.flatMap((row) => (isDailyAmount(row) ? [] : [isoDate(Date.parse(row.period_start ?? ""))]))),
       reportsFrom: opening.from === opening.to ? opening.to : addDays(opening.to, 1),
     });
   }

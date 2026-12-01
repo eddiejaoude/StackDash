@@ -5,7 +5,7 @@ import type { HeadlineEventTypes, HeadlineWindows } from "@/lib/dashboard/headli
 import { EMPTY_SCOPE } from "@/lib/filters/scope";
 
 import type { WorkspaceScope } from "./dashboard";
-import { getHeadlineEvents } from "./headline";
+import { getHeadlineEvents, getHeadlineSnapshots } from "./headline";
 
 /*
  * The headline's event reads (#346): every connection's first reading comes from one
@@ -16,8 +16,9 @@ import { getHeadlineEvents } from "./headline";
 type Rpc = Readonly<{ name: string; args: Readonly<Record<string, unknown>> }>;
 type RpcResult = { data: unknown; error: { message: string } | null };
 
-const { rpcs, results, scope } = vi.hoisted(() => ({
+const { rpcs, results, scope, loads } = vi.hoisted(() => ({
   rpcs: [] as Rpc[],
+  loads: [] as Array<Readonly<{ since: string; purpose: string }>>,
   results: new Map<string, RpcResult>(),
   scope: { current: { connections: [], accounts: [], projects: [] } as WorkspaceScope },
 }));
@@ -33,7 +34,10 @@ vi.mock("@/lib/supabase/server", () => ({
 
 vi.mock("./dashboard", () => ({
   getWorkspaceScope: async () => scope.current,
-  loadSnapshots: async () => ({ rows: [], completeFrom: null }),
+  loadSnapshots: async (_workspaceId: string, since: string, purpose: string) => {
+    loads.push({ since, purpose });
+    return { rows: [], completeFrom: null };
+  },
 }));
 
 const WORKSPACE_ID = "34600000-0000-4000-8000-000000000001";
@@ -157,5 +161,46 @@ describe("getHeadlineEvents first readings", () => {
     await expect(getHeadlineEvents(WORKSPACE_ID, EMPTY_SCOPE, WINDOWS, EVENT_TYPES)).rejects.toThrow(
       "Failed to read the connections' first snapshots",
     );
+  });
+});
+
+describe("getHeadlineSnapshots read bounds (#706)", () => {
+  beforeEach(() => {
+    loads.length = 0;
+  });
+
+  const signupTotals: HeadlineEventTypes = { ...EVENT_TYPES, signupDailyTotals: ["posthog.signups.daily"] };
+
+  it.each([
+    {
+      case: "a week reads money from the first day of the month holding the day before its previous window",
+      windows: { ...WINDOWS, previous: { start: "2026-11-09", end: "2026-11-12" }, current: { start: "2026-11-16", end: "2026-11-19" } },
+      money: "2026-11-01",
+      signups: "2026-11-08",
+    },
+    {
+      case: "a week whose previous window starts on the 2nd reads from the 1st (boundary)",
+      windows: WINDOWS,
+      money: "2026-11-01",
+      signups: "2026-11-01",
+    },
+    {
+      case: "a week whose previous window starts on the 1st reads the whole month before it (boundary)",
+      windows: { ...WINDOWS, previous: { start: "2026-06-01", end: "2026-06-03" }, current: { start: "2026-06-08", end: "2026-06-10" } },
+      money: "2026-05-01",
+      signups: "2026-05-31",
+    },
+    {
+      case: "a month reads both from the day before its previous window",
+      windows: { kind: "month", complete: false, previous: { start: "2026-10-01", end: "2026-10-12" }, current: { start: "2026-11-01", end: "2026-11-12" } },
+      money: "2026-09-30",
+      signups: "2026-09-30",
+    },
+  ] satisfies Array<{ case: string; windows: HeadlineWindows; money: string; signups: string }>)("$case", async ({ windows, money, signups }) => {
+    await getHeadlineSnapshots(WORKSPACE_ID, EMPTY_SCOPE, windows, signupTotals);
+    expect(loads).toEqual([
+      { since: money, purpose: "headline money" },
+      { since: signups, purpose: "headline signups" },
+    ]);
   });
 });

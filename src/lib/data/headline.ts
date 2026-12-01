@@ -12,11 +12,13 @@ const DAY_MS = 86_400_000;
 /**
  * The snapshot rows the headline's money and daily signup totals read, narrowed to `scope`: the
  * money kinds and the declared daily totals, from the day before the previous window (that day's
- * reading is where the window's first amount starts) to today. Read on their own rather than
- * from the trend history, so the allowance and usage rows that make up most of a busy workspace's
- * history do not count toward the read cap. The cap still applies (`loadSnapshots`, 10,000 rows
- * each, newest first): past it the oldest days are left out, so the previous window is named
- * unavailable and the figures lose their comparison, with a `dashboard.snapshots_truncated`
+ * reading is where the window's first amount starts) to today. A week's money is read from the
+ * first day of that day's UTC month instead, so a running total read after a first sync's daily
+ * amounts (#706) is netted against every day of its month (`buildMoneySeries`). Read on their own
+ * rather than from the trend history, so the allowance and usage rows that make up most of a busy
+ * workspace's history do not count toward the read cap. The cap still applies (`loadSnapshots`,
+ * 10,000 rows each, newest first): past it the oldest days are left out, so the previous window is
+ * named unavailable and the figures lose their comparison, with a `dashboard.snapshots_truncated`
  * warning. `completeFrom` is then the later of the two reads' first whole days, which the
  * dashboard's notice names (#336). Call only after `requireWorkspace` has confirmed membership.
  */
@@ -27,9 +29,10 @@ export async function getHeadlineSnapshots(
   eventTypes: HeadlineEventTypes,
 ): Promise<SnapshotRead> {
   const since = new Date(Date.parse(`${windows.previous.start}T00:00:00.000Z`) - DAY_MS).toISOString().slice(0, 10);
+  const moneySince = windows.kind === "week" ? `${since.slice(0, 7)}-01` : since;
   const [workspaceScope, money, dailyTotals] = await Promise.all([
     getWorkspaceScope(workspaceId),
-    loadSnapshots(workspaceId, since, "headline money", { kinds: ["revenue", "verified_spend", "estimated_spend"] }),
+    loadSnapshots(workspaceId, moneySince, "headline money", { kinds: ["revenue", "verified_spend", "estimated_spend"] }),
     eventTypes.signupDailyTotals.length === 0
       ? { rows: [], completeFrom: null }
       : loadSnapshots(workspaceId, since, "headline signups", { kinds: ["usage"], metricKeys: eventTypes.signupDailyTotals }),

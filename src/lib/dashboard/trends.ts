@@ -9,6 +9,13 @@
  * - Each account contributes its latest row in a bucket (day or month). A bucket's value is the
  *   sum over the series' accounts. If any account expected in the bucket has no row in it, the
  *   bucket is unavailable (null), never zero and never a partial sum.
+ * - A daily amount (`isDailyAmount`: a running total's past day, stated on an account's first
+ *   sync, #706) is plotted as the running total it belongs to when its account also has a running
+ *   total in the series: on a day, the sum of that account's daily amounts from the first day of
+ *   the day's UTC month through it; in a month, through the month's last day. A day in between
+ *   with no daily amount makes the account's value unavailable, never a partial sum, and so does a
+ *   month that began before the rows read (the daily view reads 45 days). A series with no running
+ *   total plots its rows as they are.
  * - An account is expected in a bucket from its first row on. One that has stopped reporting (no
  *   row since `snapshotWindowStart(now)`, the dashboard's window) is expected only up to the
  *   bucket of its last row, in both granularities (#308), so a stopped account never makes a
@@ -28,7 +35,16 @@ import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { formatMoney, formatQuantity, formatUtcMonth } from "@/lib/format";
 import { providerName } from "@/lib/providers";
 
-import { ACCUMULATING_KINDS, countedSnapshots, isCurrentPeriod, isEstimated, snapshotWindowStart, type ProviderId, type SnapshotInput } from "./aggregate";
+import {
+  ACCUMULATING_KINDS,
+  countedSnapshots,
+  isCurrentPeriod,
+  isDailyAmount,
+  isEstimated,
+  snapshotWindowStart,
+  type ProviderId,
+  type SnapshotInput,
+} from "./aggregate";
 
 export type TrendGranularity = "daily" | "monthly";
 
@@ -49,6 +65,8 @@ export type TrendRow = Pick<
   | "unit"
   | "amount_minor"
   | "currency"
+  | "period_start"
+  | "period_end"
   | "retrieved_at"
   | "provenance_source"
 >;
@@ -146,8 +164,34 @@ type SeriesBuilder = {
   spans: Map<string, { first: string; last: string }>;
   /** Bucket, then account, then that account's latest row in the bucket. */
   cells: Map<string, Map<string, TrendRow>>;
+  /** Account, then date, then that account's daily amount (`isDailyAmount`) of the day. */
+  dailyAmounts: Map<string, Map<string, number>>;
+  /** The accounts with a running total in the series, whose daily amounts add up to it. */
+  runningTotals: Set<string>;
   simulated: boolean;
 };
+
+/**
+ * An account's value in a bucket from its latest row there: the row's own amount, or for a daily
+ * amount of an account with a running total, the running total its daily amounts make from the
+ * first day of the row's UTC month through the bucket's last day. Null when a day in between has
+ * no daily amount, so a missing day never shows a smaller total.
+ */
+function plottedValue(builder: SeriesBuilder, account: string, row: TrendRow, granularity: TrendGranularity): number | null {
+  const own = (builder.measure.type === "money" ? row.amount_minor : row.value) ?? 0;
+  if (!isDailyAmount(row) || !builder.runningTotals.has(account)) return own;
+  const days = builder.dailyAmounts.get(account);
+  const monthStart = Date.parse(`${row.snapshot_date.slice(0, 7)}-01T00:00:00.000Z`);
+  const month = new Date(monthStart);
+  const through = granularity === "daily" ? Date.parse(`${row.snapshot_date}T00:00:00.000Z`) : Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 0);
+  let total = 0;
+  for (let day = monthStart; day <= through; day += DAY_MS) {
+    const amount = days?.get(isoDate(day));
+    if (amount === undefined) return null;
+    total += amount;
+  }
+  return total;
+}
 
 /** `current` against `previous`; a missing value on either side means no comparison. */
 export function compareValues(current: number | null, previous: number | null): TrendComparison {
@@ -188,7 +232,17 @@ export function buildTrends(
     const key = seriesKey(provider, row.metric_key, measure);
     let builder = builders.get(key);
     if (builder === undefined) {
-      builder = { provider, metricKey: row.metric_key, measure, latest: row, spans: new Map(), cells: new Map(), simulated: false };
+      builder = {
+        provider,
+        metricKey: row.metric_key,
+        measure,
+        latest: row,
+        spans: new Map(),
+        cells: new Map(),
+        dailyAmounts: new Map(),
+        runningTotals: new Set(),
+        simulated: false,
+      };
       builders.set(key, builder);
     }
     if (newer(row, builder.latest)) builder.latest = row;
@@ -196,6 +250,19 @@ export function buildTrends(
     if (span === undefined) builder.spans.set(row.external_account_id, { first: row.snapshot_date, last: row.snapshot_date });
     else if (row.snapshot_date < span.first) span.first = row.snapshot_date;
     else if (row.snapshot_date > span.last) span.last = row.snapshot_date;
+    if (isDailyAmount(row)) {
+      const days = builder.dailyAmounts.get(row.external_account_id) ?? new Map<string, number>();
+      days.set(row.snapshot_date, (measure.type === "money" ? row.amount_minor : row.value) ?? 0);
+      builder.dailyAmounts.set(row.external_account_id, days);
+    } else if (
+      row.period_start !== null &&
+      row.period_end !== null &&
+      Date.parse(row.period_start) % DAY_MS === 0 &&
+      Date.parse(row.period_end) >= Date.parse(row.retrieved_at)
+    ) {
+      // A period from a UTC day boundary that was still open when it was read: a running total.
+      builder.runningTotals.add(row.external_account_id);
+    }
 
     const bucket = granularity === "daily" ? row.snapshot_date : row.snapshot_date.slice(0, 7);
     if (!inWindow.has(bucket)) continue;
@@ -223,8 +290,9 @@ export function buildTrends(
       let estimated = false;
       for (const account of expected) {
         const row = cell?.get(account);
-        if (row === undefined) return { bucket, value: null, estimated: false };
-        value += (builder.measure.type === "money" ? row.amount_minor : row.value) ?? 0;
+        const amount = row === undefined ? null : plottedValue(builder, account, row, granularity);
+        if (row === undefined || amount === null) return { bucket, value: null, estimated: false };
+        value += amount;
         estimated ||= isEstimated(row);
       }
       return expected.length === 0 ? { bucket, value: null, estimated: false } : { bucket, value, estimated };

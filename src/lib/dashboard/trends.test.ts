@@ -37,6 +37,8 @@ function spend(overrides: Partial<TrendRow> & Pick<TrendRow, "snapshot_date" | "
     value: null,
     unit: null,
     currency: "USD",
+    period_start: null,
+    period_end: null,
     retrieved_at: `${overrides.snapshot_date}T10:00:00.000Z`,
     provenance_source: "provider_api",
     ...overrides,
@@ -442,5 +444,73 @@ describe("toggleExpanded and canonicalExpanded", () => {
     expect(canonicalExpanded(["vercel", "github", "vercel"])).toEqual(["github", "vercel"]);
     expect(toggleExpanded(["github"], "github")).toEqual([]);
     expect(canonicalExpanded([])).toEqual([]);
+  });
+});
+
+describe("buildTrends daily amounts of a first sync (#706)", () => {
+  const DAY_MS = 86_400_000;
+  const day = (date: string, offset: number) => new Date(Date.parse(`${date}T00:00:00.000Z`) + offset * DAY_MS).toISOString().slice(0, 10);
+  const days = (from: string, to: string) => {
+    const out: string[] = [];
+    for (let date = from; date <= to; date = day(date, 1)) out.push(date);
+    return out;
+  };
+
+  /** What the month to date spend gained on `date`, stated on the first sync at 2026-01-10 09:00. */
+  const dailyAmount = (date: string, amountMinor = 100) =>
+    spend({
+      snapshot_date: date,
+      amount_minor: amountMinor,
+      period_start: `${date}T00:00:00.000Z`,
+      period_end: `${day(date, 1)}T00:00:00.000Z`,
+      retrieved_at: "2026-01-10T09:00:00.000Z",
+    });
+  /** The live month to date reading of `date`, at $1.00 a day. */
+  const live = (date: string) =>
+    spend({ snapshot_date: date, amount_minor: 100 * Number(date.slice(8, 10)), period_start: `${date.slice(0, 7)}-01T00:00:00.000Z`, period_end: `${date}T10:00:00.000Z` });
+  /** Connected on 2026-01-10: 62 backfilled days from 2025-11-09, and a live reading each day since. */
+  const connected = (skip: readonly string[] = [], from = "2025-11-09") => [
+    ...days(from, "2026-01-09").filter((date) => !skip.includes(date)).map((date) => dailyAmount(date)),
+    ...days("2026-01-10", "2026-01-15").map(live),
+  ];
+
+  it("plots each backfilled day as the month to date its daily amounts make", () => {
+    const rows = connected();
+    expect(valueOn(rows, "2025-12-17")?.value).toBe(1_700);
+    expect(valueOn(rows, "2025-12-31")?.value).toBe(3_100);
+    expect(valueOn(rows, "2026-01-01")?.value).toBe(100);
+    expect(valueOn(rows, "2026-01-09")?.value).toBe(900);
+    // The first live reading continues the same line.
+    expect(valueOn(rows, "2026-01-10")?.value).toBe(1_000);
+  });
+
+  it("makes every day from a missing one to its month's end unavailable, never a smaller sum (boundary)", () => {
+    const rows = connected(["2025-12-20"]);
+    expect(valueOn(rows, "2025-12-19")?.value).toBe(1_900);
+    expect(valueOn(rows, "2025-12-20")?.value).toBeNull();
+    expect(valueOn(rows, "2025-12-31")?.value).toBeNull();
+    expect(valueOn(rows, "2026-01-01")?.value).toBe(100);
+  });
+
+  it("makes a day unavailable when its month began before the rows read (boundary: the 45 day read)", () => {
+    const rows = connected([], "2025-12-05");
+    expect(valueOn(rows, "2025-12-17")?.value).toBeNull();
+    expect(valueOn(rows, "2026-01-03")?.value).toBe(300);
+  });
+
+  it("shows the previous month's total in the monthly view, so the month compares", () => {
+    const [series] = buildTrends(connected(), connections, "monthly", NOW);
+    expect(series?.points.slice(-3)).toEqual([point("2025-11", null), point("2025-12", 3_100), point("2026-01", 1_500)]);
+    expect(series?.comparison).toMatchObject({ status: "change", direction: "down", previous: 3_100 });
+  });
+
+  it("leaves a month whose last day is missing unavailable in the monthly view (boundary)", () => {
+    expect(valueOn(connected(["2025-12-31"]), "2025-12", "monthly")?.value).toBeNull();
+  });
+
+  it("plots daily amounts as they are in a series with no running total (boundary)", () => {
+    const rows = days("2025-12-17", "2026-01-09").map((date) => dailyAmount(date, 40));
+    expect(valueOn(rows, "2025-12-20")?.value).toBe(40);
+    expect(valueOn(rows, "2026-01-09")?.value).toBe(40);
   });
 });

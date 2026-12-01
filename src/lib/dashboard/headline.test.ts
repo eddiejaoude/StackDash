@@ -10,6 +10,7 @@ import {
   revenueProviderIds,
   spendProviderIds,
 } from "@/lib/adapters/registry";
+import { backfillFrom } from "@/lib/adapters/backfill";
 import { SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
 import { toSnapshotRow } from "@/lib/jobs/ingest";
 import { providerName } from "@/lib/providers";
@@ -222,10 +223,14 @@ function postHogSpend(options: Readonly<{ perDay: number; from: string; to: stri
 const NO_EVENTS = { current: [], previous: [] } as const;
 const EVENT_TYPES = headlineEventTypes(declaredEventTypes, declaredSignupDailyTotals);
 
-/** What `getHeadlineEvents` reads on its own: each connection's oldest reading. */
+/**
+ * What `getHeadlineEvents` reads on its own: each connection's oldest live reading, leaving out the
+ * past days a first sync stored (`headline_first_readings`, #706).
+ */
 function firstReadings(snapshots: readonly SnapshotInput[]): Map<string, string> {
   const first = new Map<string, string>();
   for (const row of snapshots) {
+    if (row.snapshot_date !== new Date(row.retrieved_at).toISOString().slice(0, 10)) continue;
     const known = first.get(row.connection_id);
     if (known === undefined || row.snapshot_date < known) first.set(row.connection_id, row.snapshot_date);
   }
@@ -1114,5 +1119,120 @@ describe("headlineEventTypes", () => {
     const payments = ["stripe.customer.created", "stripe.customer.subscription.created", "polar.order.paid", "polar.subscription.started"];
     expect([...EVENT_TYPES.signups, ...EVENT_TYPES.deploys].filter((id) => payments.includes(id))).toEqual([]);
     expect(revenueProviderIds).toEqual(expect.arrayContaining(["stripe", "polar"]));
+  });
+});
+
+describe("a connection whose first sync stored past days (#706)", () => {
+  /** Two dollars a day in the month before November, one before that, three from December. */
+  const rate = (date: string) => (date >= "2026-12-01" ? 300 : date >= "2026-11-01" ? 200 : 100);
+
+  /**
+   * The fake connection's month to date spend, first synced at 09:00 on `connectedOn`: what it
+   * gained on each of the 62 days before, stated on that sync, and a live reading every day since.
+   */
+  function backfilledSpend(connectedOn: string, to: string, skip: readonly string[] = []): SnapshotInput[] {
+    const syncedAt = `${connectedOn}T09:00:00.000Z`;
+    const live = dates(connectedOn, to).map((date) => {
+      const [row] = runningTotal({ connectionId: fake.id, metricKey: "fake.spend.month", perDay: 0, from: date, to: date });
+      if (row === undefined) throw new Error("no reading");
+      const monthToDate = dates(`${date.slice(0, 7)}-01`, date).reduce((sum, day) => sum + rate(day), 0);
+      return { ...row, amount_minor: monthToDate };
+    });
+    const first = live[0];
+    if (first === undefined) throw new Error("no live reading");
+    const dayBefore = new Date(Date.parse(syncedAt) - DAY_MS).toISOString().slice(0, 10);
+    const past = dates(backfillFrom(new Date(syncedAt)), dayBefore)
+      .filter((date) => !skip.includes(date))
+      .map((date): SnapshotInput => {
+        const start = `${date}T00:00:00.000Z`;
+        return {
+          ...first,
+          snapshot_date: date,
+          amount_minor: rate(date),
+          period_start: start,
+          period_end: new Date(Date.parse(start) + DAY_MS).toISOString(),
+          retrieved_at: syncedAt,
+        };
+      });
+    return [...past, ...live];
+  }
+
+  const deploys = { current: [{ connection_id: fake.id, type_id: "fake.deploy.succeeded", events: 3 }], previous: [] };
+
+  it("compares spend on the week and month views on the day a mid-month connection connects, its month to date the provider's", () => {
+    // Connected on Monday 2026-11-02, read on 2026-11-05.
+    const snapshots = backfilledSpend("2026-11-02", "2026-11-05");
+    const week = headline({ snapshots, connections: [fake], events: deploys });
+    expect(line(week.spend.lines, "USD")?.verified).toEqual({
+      value: 800,
+      comparison: { status: "change", direction: "up", percent: 100, previous: 400 },
+    });
+    expect(week.spend.comparisonGap).toBeNull();
+    // Deploys are counted from the first live day, so they still say when they compare from.
+    expect(week.deploys).toMatchObject({ value: { value: 3 }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
+
+    const month = headline({ snapshots, connections: [fake], events: deploys, kind: "month" });
+    // The provider's month to date on 2026-11-05 is 5 days at $2.00.
+    expect(line(month.spend.lines, "USD")?.verified).toEqual({
+      value: 1_000,
+      comparison: { status: "change", direction: "up", percent: 100, previous: 500 },
+    });
+    expect(month.spend.comparisonGap).toBeNull();
+  });
+
+  it("compares spend on the day it connects when that is the first of a month (boundary)", () => {
+    const now = new Date("2026-12-01T12:00:00.000Z");
+    const snapshots = backfilledSpend("2026-12-01", "2026-12-01");
+    // Tuesday: this week is 2026-11-30 to 2026-12-01, against 2026-11-23 to 2026-11-24.
+    const week = headline({ snapshots, connections: [fake], now });
+    expect(line(week.spend.lines, "USD")?.verified).toEqual({
+      value: 500,
+      comparison: { status: "change", direction: "up", percent: 25, previous: 400 },
+    });
+    const month = headline({ snapshots, connections: [fake], now, kind: "month" });
+    expect(line(month.spend.lines, "USD")?.verified).toEqual({
+      value: 300,
+      comparison: { status: "change", direction: "up", percent: 50, previous: 200 },
+    });
+  });
+
+  it("compares a week that crosses a month boundary on the day it connects (boundary)", () => {
+    const now = new Date("2026-12-02T12:00:00.000Z");
+    const snapshots = backfilledSpend("2026-12-02", "2026-12-02");
+    // This week is 2026-11-30 to 2026-12-02: $2.00, $3.00, and the live day's $3.00.
+    const week = headline({ snapshots, connections: [fake], now });
+    expect(line(week.spend.lines, "USD")?.verified).toEqual({
+      value: 800,
+      comparison: { status: "change", direction: "up", percent: expect.closeTo(33.3, 1), previous: 600 },
+    });
+    expect(week.spend.comparisonGap).toBeNull();
+  });
+
+  it("makes a window that holds a day missing from the backfill unavailable, never smaller (boundary)", () => {
+    // 2026-10-27 is in the previous week; 2026-11-03 is before the live reading of 2026-11-05.
+    const snapshots = backfilledSpend("2026-11-05", "2026-11-05", ["2026-10-27", "2026-11-03"]);
+    const week = headline({ snapshots, connections: [fake] });
+    // The live reading spans every day since the 1st, which the week's edge splits.
+    expect(week.spend).toMatchObject({ lines: null, unavailable: ["Example provider"] });
+
+    const month = headline({ snapshots, connections: [fake], kind: "month" });
+    // The month to date is the provider's whole total, not the days around the missing one.
+    expect(line(month.spend.lines, "USD")?.verified).toMatchObject({ value: 1_000 });
+
+    const lastWeek = headline({ snapshots, connections: [fake], now: new Date("2026-11-01T12:00:00.000Z") });
+    // Sunday 2026-11-01 against Sunday 2026-10-25: the week holding 2026-10-27 is unavailable.
+    expect(lastWeek.spend.lines).toBeNull();
+  });
+
+  it("nets the first live reading against the daily amounts of its whole month, so no day counts twice", () => {
+    const snapshots = backfilledSpend("2026-11-04", "2026-11-05");
+    const week = headline({ snapshots, connections: [fake] });
+    // 2026-11-02 to 2026-11-05 at $2.00 a day, whichever row holds each day.
+    expect(line(week.spend.lines, "USD")?.verified).toMatchObject({ value: 800 });
+  });
+
+  it("names no other billing period for a backfilled month: daily amounts are not billing periods", () => {
+    const strip = headline({ snapshots: backfilledSpend("2026-11-02", "2026-11-05"), connections: [fake], kind: "month" });
+    expect(strip.otherBillingPeriods).toEqual([]);
   });
 });
