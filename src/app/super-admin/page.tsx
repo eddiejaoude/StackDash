@@ -60,6 +60,7 @@ const JOB_KIND_LABELS: Record<Database["public"]["Enums"]["sync_job_kind"], stri
   alert_dispatch: "Alert dispatch",
   digest: "Digest",
   webhook: "Webhook delivery",
+  sample_data: "Sample data",
 };
 
 const MIGRATION_STATES: Record<MigrationState, Readonly<{ status: CheckStatus; summary: string; detail: string }>> = {

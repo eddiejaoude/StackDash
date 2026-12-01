@@ -12,7 +12,7 @@ Under the **Timeline** heading, **Set up this workspace** lists four steps: **Co
 
 ## 2. Explore with sample data
 
-A new workspace has nothing to show yet, so the timeline says **No activity yet**. On a site that simulates providers (only a local install with `STACKDASH_SIMULATE_PROVIDERS=1`, never a production deployment), owners and admins of a workspace with no connections also see **Explore with sample data**. Select it to connect every simulated provider to this workspace with this week's made-up history. The timeline opens with **Sample data added**, and everything that data shows is labeled **Simulated**.
+A new workspace has nothing to show yet, so the timeline says **No activity yet**. On a site that simulates providers (only a local install with `STACKDASH_SIMULATE_PROVIDERS=1`, never a production deployment), owners and admins of a workspace with no connections also see **Explore with sample data**. Select it to connect every simulated provider to this workspace. The timeline opens at once and says **Events are on their way** while three weeks of made-up history are built in the background, which takes the site's next run of background jobs (about a minute; on a local install, run `npm run jobs:tick`). The page fills in without a reload and then shows **Sample data added**, and everything that data shows is labeled **Simulated**.
 
 When you are done looking around, open each simulated connection from **Connections** and select **Delete connection and history**. A site that simulates providers simulates every provider, so real providers connect only after the person who runs the site removes `STACKDASH_SIMULATE_PROVIDERS` and restarts StackDash. Skip this step if your site does not offer the button.
 

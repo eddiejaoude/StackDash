@@ -5,17 +5,19 @@ import type { SupabaseClient, User } from "@supabase/supabase-js";
 import { createOAuthContext, loadOAuthClient } from "@/lib/adapters/registry";
 import { SIMULATED_CODE_PREFIX, simulatedAdapters } from "@/lib/adapters/simulated";
 import { simulatedCredentialMetadata } from "@/lib/adapters/simulated/marker";
+import { isLaunchDay } from "@/lib/adapters/simulated/simulation";
+import { vercelProfile } from "@/lib/adapters/simulated/vercel";
 import type { ProviderId } from "@/lib/adapters/types";
 import { alertRuleInputSchema, budgetInputSchema } from "@/lib/alerts/rule-schema";
 import { completeConnection, WorkspaceNotEmptyError } from "@/lib/connections/connect";
-import { createJobDeps } from "@/lib/jobs/queue";
+import { recentAnomaliesFrom } from "@/lib/data/anomalies";
+import { createSupabaseJobStore } from "@/lib/jobs/store";
 import { countsProvider, PUBLIC_METRICS, publicMetricDefinition, type PublicMetricId } from "@/lib/public-metrics/definitions";
 import { publicationSummary } from "@/lib/public-metrics/display";
 import { projectPagePath } from "@/lib/public-metrics/project-page";
-import { createAdminClient } from "@/lib/supabase/admin";
 import type { Database } from "@/lib/supabase/database.types";
 
-import { demoAccountSeed, headlineWeekDays, historySteps, replayClock, replayHistory } from "./history";
+import { demoAccountSeed, historySteps, SAMPLE_DATA_HISTORY_DAYS } from "./history";
 import { DEMO_USER_MARKER, isDemoAccount } from "./sign-in";
 
 /*
@@ -218,46 +220,70 @@ export function sampleDataRefusal(input: Readonly<{ simulationEnabled: boolean; 
   return null;
 }
 
+// Far more seeds than `sampleDataSeed` ever tries: about one in six puts the launch day in place.
+const SAMPLE_DATA_SEED_ATTEMPTS = 1000;
+
+/**
+ * The seed text sample data connects the simulated providers with (#676): the workspace id, or the
+ * workspace id and the first counter, that puts the simulated Vercel team's launch day
+ * (`isLaunchDay`: its spend spike and deploy burst, the only day the simulator makes unusual) on a
+ * day the dashboard lists as unusual. That is a day the history summarizes inside the dashboard's
+ * recent window (`recentAnomaliesFrom`), and not a month's first day, which anomaly detection never
+ * checks. Left to the workspace id alone, about one workspace in five would show an unusual day.
+ * The same workspace and day always give the same seed.
+ */
+export function sampleDataSeed(workspaceId: string, now: Date): string {
+  const recentFrom = recentAnomaliesFrom(now);
+  const days = historySteps(now, SAMPLE_DATA_HISTORY_DAYS).flatMap(({ summaryDate }) =>
+    summaryDate !== null && summaryDate >= recentFrom && !summaryDate.endsWith("-01") ? [summaryDate] : [],
+  );
+  for (let attempt = 0; attempt < SAMPLE_DATA_SEED_ATTEMPTS; attempt += 1) {
+    const seed = attempt === 0 ? workspaceId : `${workspaceId}:${attempt}`;
+    const teams = vercelProfile.accounts(demoAccountSeed(seed, "vercel"));
+    if (days.some((day) => teams.some((team) => isLaunchDay(team.externalId, Date.parse(`${day}T12:00:00Z`))))) return seed;
+  }
+  throw new Error(`No sample data seed in ${SAMPLE_DATA_SEED_ATTEMPTS} puts a Vercel launch day in the dashboard's recent days.`);
+}
+
 /** What adding sample data did: connected the simulated providers, or nothing, and why not. */
 export type SampleDataOutcome =
-  | Readonly<{ kind: "added"; connections: DemoConnection[] }>
+  | Readonly<{ kind: "added"; connections: DemoConnection[]; historyQueued: boolean }>
   | Readonly<{ kind: "refused"; refusal: string }>;
 
 /**
- * Sample data for an empty workspace (#257): every simulated provider connected as the demo seed
- * connects them, then the current week and the day before it replayed through the same jobs a
- * tick runs, ending at the present (`headlineWeekDays`), so the timeline, the billing period cards,
- * and the dashboard headline's week to date all have figures in one action. At most nine steps (a
- * summer Sunday night, already Monday in London), against the seed's 90 days, so it fits in a
- * request. Replayed alerts count as already sent, as the seed's do. The caller authorizes the user
- * as an owner or admin of the workspace and checks `sampleDataRefusal` first. A workspace that
- * gained a connection since, such as from another submit that got there first (#287), is refused
- * the same way, with nothing written.
+ * Sample data for an empty workspace (#257), in two parts (#676). This one runs in the request:
+ * every simulated provider connected as the demo seed connects them, with a seed that gives the
+ * history an unusual day to show (`sampleDataSeed`), then their history queued as
+ * one `sample_data` job, so the action returns at once and the timeline opens on "Events are on
+ * their way". The job (src/lib/jobs/sample-data.ts) replays the SAMPLE_DATA_HISTORY_DAYS London
+ * days before `now` on the next tick, and the open timeline and dashboard fill in as it writes.
+ * A build still open for the workspace, from sample data whose connections were deleted before it
+ * ran, takes this request instead when no tick has attempted it yet, so its replay ends at `now`
+ * for these connections. `historyQueued` is false only when that build was already attempted: it
+ * replays these connections up to its own, earlier request.
+ * The caller authorizes the user as an owner or admin of the workspace and checks
+ * `sampleDataRefusal` first. A workspace that gained a connection since, such as from another
+ * submit that got there first (#287), is refused the same way, with nothing written and nothing
+ * queued.
  */
 export async function addSampleData(input: Readonly<{ workspaceId: string; userId: string; now: Date }>): Promise<SampleDataOutcome> {
-  const steps = historySteps(input.now, headlineWeekDays(input.now));
-  const [first] = steps;
+  const [first] = historySteps(input.now, SAMPLE_DATA_HISTORY_DAYS);
   if (first === undefined) throw new Error("The sample data history has no steps.");
   let connections: DemoConnection[];
   try {
+    // Connected as of the history's first day, as the demo seed connects its providers.
     connections = await connectSimulatedProviders({
       workspaceId: input.workspaceId,
       userId: input.userId,
-      seed: input.workspaceId,
+      seed: sampleDataSeed(input.workspaceId, input.now),
       now: first.at,
     });
   } catch (error) {
     if (error instanceof WorkspaceNotEmptyError) return { kind: "refused", refusal: NOT_EMPTY_REFUSAL };
     throw error;
   }
-  await replayHistory({
-    ...replayClock(createJobDeps(), first.at),
-    workspaceId: input.workspaceId,
-    connectionIds: connections.map((connection) => connection.id),
-    steps,
-  });
-  await markDemoAlertsSent(createAdminClient(), { workspaceId: input.workspaceId, at: input.now });
-  return { kind: "added", connections };
+  const historyQueued = await createSupabaseJobStore().enqueueSampleDataBuild(input.workspaceId, input.now);
+  return { kind: "added", connections, historyQueued };
 }
 
 /**
@@ -403,19 +429,4 @@ export async function publishDemoProjectPage(
   if (saved !== "enabled") throw new Error(`Turning on the demo project page answered ${saved}.`);
   // The seed builds a fresh workspace each run, and a fresh workspace has no handle.
   return projectPagePath({ slug: input.workspaceSlug, handle: null }, DEMO_PAGE_SLUG);
-}
-
-/**
- * Marks the alerts the replay triggered as already sent (#152), the way the alert delivery
- * migration treats alerts recorded before delivery existed. They are history: without this the
- * first tick after the seed emails months of them as one "N thresholds were crossed" message.
- * Alerts that trigger once the history continues live are sent as usual.
- */
-export async function markDemoAlertsSent(admin: Admin, input: Readonly<{ workspaceId: string; at: Date }>): Promise<void> {
-  const { error } = await admin
-    .from("triggered_alerts")
-    .update({ dispatched_at: input.at.toISOString() })
-    .eq("workspace_id", input.workspaceId)
-    .is("dispatched_at", null);
-  if (error) throw new Error(`Marking the replayed alerts as sent failed (code ${error.code}).`);
 }

@@ -5,6 +5,7 @@ import { runAlertDispatchJob, runDigestJob } from "@/lib/notifications/dispatch"
 import { backoffDelayMs } from "./backoff";
 import { runDailySummaryJob } from "./daily-summary";
 import { runRetention } from "./retention";
+import { runSampleDataJob } from "./sample-data";
 import { scheduleDueJobs, type ScheduleResult } from "./schedule";
 import type { ClaimedJob, ConnectionKey } from "./store";
 import { runSyncJob, type JobOutcome, type SyncDeps } from "./sync-connection";
@@ -79,6 +80,7 @@ async function runJob(
   if (job.kind === "daily_summary") return runDailySummaryJob(job, deps);
   if (job.kind === "alert_dispatch") return runAlertDispatchJob(job, deps.notifications());
   if (job.kind === "digest") return runDigestJob(job, deps.notifications());
+  if (job.kind === "sample_data") return runSampleDataJob(job, deps);
   if (job.kind === "retention") {
     const result = await runRetention(deps.store, deps.now(), hasTime);
     deps.log.info("retention.finished", { jobId: job.id, ...result });

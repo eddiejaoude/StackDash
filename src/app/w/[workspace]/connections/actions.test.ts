@@ -8,7 +8,6 @@ import { simulatedAdapters } from "@/lib/adapters/simulated";
 import type { ProviderId } from "@/lib/adapters/types";
 import type { SessionUser } from "@/lib/auth/session";
 import type { WorkspaceMembership } from "@/lib/data/workspaces";
-import type * as HistoryModule from "@/lib/demo/history";
 import type { Database } from "@/lib/supabase/database.types";
 import type { WorkspaceRole } from "@/lib/workspaces/permissions";
 
@@ -35,9 +34,9 @@ import {
  * action refuses it with the reason the connection page shows, and queues nothing. The registry is
  * the real one, switched by the flag.
  *
- * Sample data under overlapping submits (#287): the simulated providers, `completeConnection`, and
- * the credential save are the real ones, against an in-memory connections table; the history
- * replay is stubbed, since it runs every sync job.
+ * Sample data under overlapping submits (#287): the simulated providers, `completeConnection`, the
+ * credential save, and the job store's history enqueue (#676) are the real ones, against an
+ * in-memory connections table and enqueue_sample_data_build.
  */
 
 type Row = Readonly<{ id: string; provider: ProviderId; status: "active" | "revoked"; last_sync_requested_at: null }>;
@@ -49,7 +48,6 @@ const mocks = vi.hoisted(() => ({
   createClient: vi.fn(),
   createAdminClient: vi.fn(),
   refresh: vi.fn(),
-  replayHistory: vi.fn(async () => {}),
 }));
 
 vi.mock("next/cache", () => ({ refresh: mocks.refresh }));
@@ -60,7 +58,6 @@ vi.mock("@/lib/data/workspaces", () => ({ getWorkspaceMembership: mocks.getWorks
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: mocks.createAdminClient }));
 vi.mock("@/lib/jobs/queue", () => ({ enqueueSync: mocks.enqueueSync, MANUAL_SYNC_COOLDOWN_SECONDS: 300, createJobDeps: () => ({}) }));
-vi.mock("@/lib/demo/history", async (importOriginal) => ({ ...(await importOriginal<typeof HistoryModule>()), replayHistory: mocks.replayHistory }));
 vi.mock("@/lib/log/logger", () => ({ logError: () => "ref-570", log: { info: () => {}, warn: () => {}, error: () => {} } }));
 
 const USER: SessionUser = { id: "57000000-0000-4000-8000-0000000000aa", email: "e2e-owner@example.com", profile: { name: null, avatarUrl: null } };
@@ -229,15 +226,20 @@ type ConnectionRow = Readonly<{ id: string; workspace_id: string; provider: stri
 
 const FirstConnectionArgsSchema = z.object({ p_workspace_id: z.string(), p_provider: z.string() });
 const ConnectionInsertSchema = z.object({ workspace_id: z.string(), provider: z.string() });
+const SampleDataBuildArgsSchema = z.object({ p_workspace_id: z.string(), p_requested_at: z.iso.datetime() }).strict();
+
+type SampleDataBuild = z.infer<typeof SampleDataBuildArgsSchema>;
 
 /**
  * The admin client over an in-memory connections table: the inserts and reads `completeConnection`
  * and `saveCredential` make, and `insert_first_connection`, which checks and inserts in one step, as
- * the database function does in one transaction under the workspace row's lock. Every other write
- * is accepted and dropped.
+ * the database function does in one transaction under the workspace row's lock. Every
+ * `enqueue_sample_data_build` call is recorded as a queued history build (#676), one per workspace
+ * as its open-build index allows. Every other write is accepted and dropped.
  */
-function sampleDataDatabase(seeded: readonly ConnectionRow[] = []): ConnectionRow[] {
+function sampleDataDatabase(seeded: readonly ConnectionRow[] = []): Readonly<{ connections: ConnectionRow[]; builds: SampleDataBuild[] }> {
   const connections = [...seeded];
+  const builds: SampleDataBuild[] = [];
   const insert = (workspaceId: string, provider: string): string => {
     const id = randomUUID();
     connections.push({ id, workspace_id: workspaceId, provider });
@@ -255,6 +257,12 @@ function sampleDataDatabase(seeded: readonly ConnectionRow[] = []): ConnectionRo
           if (connections.some((row) => row.workspace_id === args.p_workspace_id)) return Response.json(null);
           return Response.json(insert(args.p_workspace_id, args.p_provider));
         }
+        if (url.pathname.endsWith("/rpc/enqueue_sample_data_build")) {
+          const args = SampleDataBuildArgsSchema.parse(body);
+          if (builds.some((build) => build.p_workspace_id === args.p_workspace_id)) return Response.json(false);
+          builds.push(args);
+          return Response.json(true);
+        }
         if (url.pathname.endsWith("/connections") && method === "POST") {
           const row = ConnectionInsertSchema.parse(body);
           return Response.json({ id: insert(row.workspace_id, row.provider) });
@@ -268,7 +276,7 @@ function sampleDataDatabase(seeded: readonly ConnectionRow[] = []): ConnectionRo
     },
   });
   mocks.createAdminClient.mockReturnValue(admin);
-  return connections;
+  return { connections, builds };
 }
 
 /**
@@ -305,33 +313,38 @@ describe("exploreWithSampleData and a workspace that gains a connection meanwhil
     vi.stubEnv("STACKDASH_ENCRYPTION_KEYS_PREVIOUS", "");
   });
 
-  it("connects every simulated provider once into an empty workspace and opens the timeline", async () => {
-    const connections = sampleDataDatabase();
+  it("connects every simulated provider once into an empty workspace, queues its history, and opens the timeline", async () => {
+    const before = Date.now();
+    const { connections, builds } = sampleDataDatabase();
     stubConnectionCount(1, () => connections.length);
     await expect(exploreWithSampleData(null, guardedForm({}))).rejects.toMatchObject(ADDED);
     expect(connections.map((row) => row.provider).toSorted()).toEqual(ONE_SET);
     expect(mocks.enqueueSync).toHaveBeenCalledTimes(ONE_SET.length);
-    expect(mocks.replayHistory).toHaveBeenCalledTimes(1);
+    // The history is queued, not replayed in the request: it ends at the moment of the submit.
+    expect(builds).toHaveLength(1);
+    expect(builds[0]?.p_workspace_id).toBe(WORKSPACE.id);
+    expect(Date.parse(builds[0]?.p_requested_at ?? "")).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(builds[0]?.p_requested_at ?? "")).toBeLessThanOrEqual(Date.now());
   });
 
-  it("connects one set between two submits that both found the workspace empty, and gives the other the reason (boundary: concurrent submits)", async () => {
-    const connections = sampleDataDatabase();
+  it("connects one set and queues one history between two submits that both found the workspace empty, and gives the other the reason (boundary: concurrent submits)", async () => {
+    const { connections, builds } = sampleDataDatabase();
     stubConnectionCount(2, () => connections.length);
     const results = await Promise.allSettled([exploreWithSampleData(null, guardedForm({})), exploreWithSampleData(null, guardedForm({}))]);
     expect(connections.map((row) => row.provider).toSorted()).toEqual(ONE_SET);
     expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining(ADDED) });
     expect(results).toContainEqual({ status: "fulfilled", value: { ok: false, message: ALREADY_CONNECTED } });
-    // The refused submit queued no sync and replayed nothing.
+    // The refused submit queued no sync and no history: it stopped before asking for either.
     expect(mocks.enqueueSync).toHaveBeenCalledTimes(ONE_SET.length);
-    expect(mocks.replayHistory).toHaveBeenCalledTimes(1);
+    expect(builds).toHaveLength(1);
   });
 
   it("refuses with the reason and writes nothing when a connection landed after the count (boundary: one connection)", async () => {
-    const connections = sampleDataDatabase([{ id: GITHUB.id, workspace_id: WORKSPACE.id, provider: GITHUB.provider }]);
+    const { connections, builds } = sampleDataDatabase([{ id: GITHUB.id, workspace_id: WORKSPACE.id, provider: GITHUB.provider }]);
     stubConnectionCount(1, () => 0);
     expect(await exploreWithSampleData(null, guardedForm({}))).toEqual({ ok: false, message: ALREADY_CONNECTED });
     expect(connections).toHaveLength(1);
     expect(mocks.enqueueSync).not.toHaveBeenCalled();
-    expect(mocks.replayHistory).not.toHaveBeenCalled();
+    expect(builds).toHaveLength(0);
   });
 });

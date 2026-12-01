@@ -20,10 +20,10 @@ import {
   DEMO_HISTORY_DAYS,
   demoAccountSeed,
   demoCommandRefusal,
-  headlineWeekDays,
   historySteps,
   replayClock,
   replayHistory,
+  SAMPLE_DATA_HISTORY_DAYS,
 } from "./history";
 
 const WORKSPACE_ID = "16616616-6166-4166-8166-166166166166";
@@ -129,30 +129,21 @@ describe("historySteps", () => {
   });
 });
 
-describe("headlineWeekDays", () => {
+describe("SAMPLE_DATA_HISTORY_DAYS", () => {
   it.each([
-    ["a Monday (only the Sunday before)", "2026-11-09T12:00:00.000Z", 1],
-    ["a Tuesday", "2026-11-10T12:00:00.000Z", 2],
-    ["a Sunday (the most in winter)", "2026-11-15T12:00:00.000Z", 7],
-    ["a summer Sunday 23:30 UTC, already Monday in London (boundary)", "2026-07-05T23:30:00.000Z", 8],
-    ["a summer Monday 23:30 UTC, already Tuesday in London", "2026-07-06T23:30:00.000Z", 2],
-  ])("counts the days back for %s", (_title, at, expected) => {
-    expect(headlineWeekDays(new Date(at))).toBe(expected);
+    ["a Monday", "2026-11-09T00:00:00.000Z"],
+    ["a Thursday", "2026-11-12T08:00:00.000Z"],
+    ["the end of a Sunday, the longest week to date (boundary)", "2026-11-15T23:59:59.000Z"],
+    ["a summer Sunday 23:30 UTC, already Monday in London (boundary)", "2026-07-05T23:30:00.000Z"],
+  ])("replays the day before the headline's previous week and every day since, on %s", (_title, at) => {
+    const now = new Date(at);
+    const { previous } = headlineWindows("week", now);
+    const dates = new Set(historySteps(now, SAMPLE_DATA_HISTORY_DAYS).map((step) => utcDate(step.at)));
+    // The day before a window is what its first day's change is measured from.
+    for (let day = Date.parse(`${previous.start}T00:00:00Z`) - DAY_MS; day <= Date.parse(`${utcDate(now)}T00:00:00Z`); day += DAY_MS) {
+      expect(dates.has(utcDate(new Date(day))), utcDate(new Date(day))).toBe(true);
+    }
   });
-
-  it.each(["2026-11-09T00:00:00.000Z", "2026-11-12T08:00:00.000Z", "2026-11-15T23:59:59.000Z", "2026-07-05T23:30:00.000Z"])(
-    "replays a reading for the day before the headline week and every day of it to date at %s",
-    (at) => {
-      const now = new Date(at);
-      const { current } = headlineWindows("week", now);
-      const dates = historySteps(now, headlineWeekDays(now)).map((step) => utcDate(step.at));
-      const needed: string[] = [];
-      for (let day = Date.parse(`${current.start}T00:00:00Z`) - DAY_MS; utcDate(new Date(day)) <= current.end; day += DAY_MS) {
-        needed.push(utcDate(new Date(day)));
-      }
-      expect(dates).toEqual(expect.arrayContaining(needed));
-    },
-  );
 });
 
 describe("replayClock", () => {

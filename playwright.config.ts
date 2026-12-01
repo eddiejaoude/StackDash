@@ -20,6 +20,7 @@ const INSTANCE_WIDE_SPECS = [
   "demo-event.spec.ts",
   "achievements-earning.spec.ts",
   "webhooks*.spec.ts",
+  "sample-data.spec.ts",
 ];
 
 // The coming soon page (#683) needs an app built with STACKDASH_COMING_SOON=1, so its specs run
@@ -58,7 +59,7 @@ export default defineConfig({
   },
   // POST /api/jobs/tick is instance-wide: it syncs every due connection of every workspace. Seeds
   // are never due (`notDueForAMonth` in e2e/fixtures/db.ts, #408), and a connection a `chromium`
-  // spec creates through the app's connect flow or sample data is made not due once it lands
+  // spec creates through the app's connect flow is made not due once it lands
   // (`makeConnectionsNotDue` in e2e/fixtures/connections.ts, #621): parked a month out, which a
   // local tick watcher with simulation on leaves alone too (#626), with the initial sync job the
   // connect queued deleted and any sync a tick was running waited out. A tick still syncs every

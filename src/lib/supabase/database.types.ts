@@ -653,6 +653,26 @@ isOneToOne: false
       referencedColumns: ["id"]
     }
                   ]
+                },"sample_data_requests": {
+                  Row: {
+                    "created_at": string,"requested_at": string,"workspace_id": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "created_at"?: string,"requested_at": string,"workspace_id": string
+                  }
+                  Update: {
+                    "created_at"?: string,"requested_at"?: string,"workspace_id"?: string
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "sample_data_requests_workspace_id_fkey"
+      columns: ["workspace_id"]
+isOneToOne: true
+      referencedRelation: "workspaces"
+      referencedColumns: ["id"]
+    }
+                  ]
                 },"super_admins": {
                   Row: {
                     "created_at": string,"email": string,"user_id": string
@@ -1189,6 +1209,9 @@ isOneToOne: false
 "enqueue_due_syncs":
 { Args: { "p_limit": number }; Returns: number
                            },
+"enqueue_sample_data_build":
+{ Args: { "p_requested_at": string,"p_workspace_id": string }; Returns: boolean
+                           },
 "enqueue_sync_job":
 { Args: { "p_connection_id": string,"p_workspace_id": string }; Returns: boolean
                            },
@@ -1543,7 +1566,7 @@ isOneToOne: false
                            }
           }
           Enums: {
-            "achievement_date_precision": "instant"|"day","achievement_evidence": "crossed"|"at_least","alert_rule_kind": "allowance_percent"|"spend_amount"|"budget_percent","alert_scope": "workspace"|"provider"|"project"|"connection","api_key_scope": "usage:read"|"events:read"|"alerts:read"|"connections:read","connection_mode": "live"|"test","connection_status": "pending"|"active"|"needs_attention"|"revoked"|"failed","destination_kind": "discord"|"slack"|"webhook","destination_status": "active"|"needs_attention","digest_frequency": "off"|"daily"|"weekly","email_frequency": "immediate"|"daily"|"weekly"|"off","event_severity": "info"|"success"|"warning"|"critical","metric_kind": "verified_spend"|"estimated_spend"|"included_allowance"|"remaining_allowance"|"usage"|"credit_balance"|"revenue"|"recurring_revenue","provider_id": "vercel"|"github"|"resend"|"stripe"|"supabase"|"fake"|"digitalocean"|"posthog"|"polar"|"sentry"|"railway"|"gitlab","public_metric_id": "github-stars"|"github-stars-gained-7d"|"github-stars-gained-30d"|"vercel-deployments-7d"|"vercel-deployments-30d"|"vercel-deployment-streak"|"supabase-signups-7d"|"supabase-signups-30d"|"resend-emails-month"|"resend-quota-percent-month"|"github-actions-minutes-month"|"stripe-customers-30d"|"stripe-payments-30d","published_metric_rounding": "exact"|"tens"|"hundreds"|"thousands","share_surface": "badge"|"card","support_sender": "user"|"operator","support_thread_status": "open"|"replied"|"closed","sync_job_kind": "sync"|"daily_summary"|"retention"|"alert_dispatch"|"digest"|"webhook","sync_job_status": "queued"|"running"|"succeeded"|"failed","webhook_delivery_status": "received"|"processed","webhook_setup_mode": "manual"|"automatic","workspace_role": "owner"|"admin"|"viewer"
+            "achievement_date_precision": "instant"|"day","achievement_evidence": "crossed"|"at_least","alert_rule_kind": "allowance_percent"|"spend_amount"|"budget_percent","alert_scope": "workspace"|"provider"|"project"|"connection","api_key_scope": "usage:read"|"events:read"|"alerts:read"|"connections:read","connection_mode": "live"|"test","connection_status": "pending"|"active"|"needs_attention"|"revoked"|"failed","destination_kind": "discord"|"slack"|"webhook","destination_status": "active"|"needs_attention","digest_frequency": "off"|"daily"|"weekly","email_frequency": "immediate"|"daily"|"weekly"|"off","event_severity": "info"|"success"|"warning"|"critical","metric_kind": "verified_spend"|"estimated_spend"|"included_allowance"|"remaining_allowance"|"usage"|"credit_balance"|"revenue"|"recurring_revenue","provider_id": "vercel"|"github"|"resend"|"stripe"|"supabase"|"fake"|"digitalocean"|"posthog"|"polar"|"sentry"|"railway"|"gitlab","public_metric_id": "github-stars"|"github-stars-gained-7d"|"github-stars-gained-30d"|"vercel-deployments-7d"|"vercel-deployments-30d"|"vercel-deployment-streak"|"supabase-signups-7d"|"supabase-signups-30d"|"resend-emails-month"|"resend-quota-percent-month"|"github-actions-minutes-month"|"stripe-customers-30d"|"stripe-payments-30d","published_metric_rounding": "exact"|"tens"|"hundreds"|"thousands","share_surface": "badge"|"card","support_sender": "user"|"operator","support_thread_status": "open"|"replied"|"closed","sync_job_kind": "sync"|"daily_summary"|"retention"|"alert_dispatch"|"digest"|"webhook"|"sample_data","sync_job_status": "queued"|"running"|"succeeded"|"failed","webhook_delivery_status": "received"|"processed","webhook_setup_mode": "manual"|"automatic","workspace_role": "owner"|"admin"|"viewer"
           }
           CompositeTypes: {
             [_ in never]: never
@@ -1659,7 +1682,7 @@ export type CompositeTypes<
 export const Constants = {
   "public": {
           Enums: {
-            "achievement_date_precision": ["instant", "day"],"achievement_evidence": ["crossed", "at_least"],"alert_rule_kind": ["allowance_percent", "spend_amount", "budget_percent"],"alert_scope": ["workspace", "provider", "project", "connection"],"api_key_scope": ["usage:read", "events:read", "alerts:read", "connections:read"],"connection_mode": ["live", "test"],"connection_status": ["pending", "active", "needs_attention", "revoked", "failed"],"destination_kind": ["discord", "slack", "webhook"],"destination_status": ["active", "needs_attention"],"digest_frequency": ["off", "daily", "weekly"],"email_frequency": ["immediate", "daily", "weekly", "off"],"event_severity": ["info", "success", "warning", "critical"],"metric_kind": ["verified_spend", "estimated_spend", "included_allowance", "remaining_allowance", "usage", "credit_balance", "revenue", "recurring_revenue"],"provider_id": ["vercel", "github", "resend", "stripe", "supabase", "fake", "digitalocean", "posthog", "polar", "sentry", "railway", "gitlab"],"public_metric_id": ["github-stars", "github-stars-gained-7d", "github-stars-gained-30d", "vercel-deployments-7d", "vercel-deployments-30d", "vercel-deployment-streak", "supabase-signups-7d", "supabase-signups-30d", "resend-emails-month", "resend-quota-percent-month", "github-actions-minutes-month", "stripe-customers-30d", "stripe-payments-30d"],"published_metric_rounding": ["exact", "tens", "hundreds", "thousands"],"share_surface": ["badge", "card"],"support_sender": ["user", "operator"],"support_thread_status": ["open", "replied", "closed"],"sync_job_kind": ["sync", "daily_summary", "retention", "alert_dispatch", "digest", "webhook"],"sync_job_status": ["queued", "running", "succeeded", "failed"],"webhook_delivery_status": ["received", "processed"],"webhook_setup_mode": ["manual", "automatic"],"workspace_role": ["owner", "admin", "viewer"]
+            "achievement_date_precision": ["instant", "day"],"achievement_evidence": ["crossed", "at_least"],"alert_rule_kind": ["allowance_percent", "spend_amount", "budget_percent"],"alert_scope": ["workspace", "provider", "project", "connection"],"api_key_scope": ["usage:read", "events:read", "alerts:read", "connections:read"],"connection_mode": ["live", "test"],"connection_status": ["pending", "active", "needs_attention", "revoked", "failed"],"destination_kind": ["discord", "slack", "webhook"],"destination_status": ["active", "needs_attention"],"digest_frequency": ["off", "daily", "weekly"],"email_frequency": ["immediate", "daily", "weekly", "off"],"event_severity": ["info", "success", "warning", "critical"],"metric_kind": ["verified_spend", "estimated_spend", "included_allowance", "remaining_allowance", "usage", "credit_balance", "revenue", "recurring_revenue"],"provider_id": ["vercel", "github", "resend", "stripe", "supabase", "fake", "digitalocean", "posthog", "polar", "sentry", "railway", "gitlab"],"public_metric_id": ["github-stars", "github-stars-gained-7d", "github-stars-gained-30d", "vercel-deployments-7d", "vercel-deployments-30d", "vercel-deployment-streak", "supabase-signups-7d", "supabase-signups-30d", "resend-emails-month", "resend-quota-percent-month", "github-actions-minutes-month", "stripe-customers-30d", "stripe-payments-30d"],"published_metric_rounding": ["exact", "tens", "hundreds", "thousands"],"share_surface": ["badge", "card"],"support_sender": ["user", "operator"],"support_thread_status": ["open", "replied", "closed"],"sync_job_kind": ["sync", "daily_summary", "retention", "alert_dispatch", "digest", "webhook", "sample_data"],"sync_job_status": ["queued", "running", "succeeded", "failed"],"webhook_delivery_status": ["received", "processed"],"webhook_setup_mode": ["manual", "automatic"],"workspace_role": ["owner", "admin", "viewer"]
           }
         }
 } as const
