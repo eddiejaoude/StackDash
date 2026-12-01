@@ -74,8 +74,9 @@ const CODE_VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
 // One page each; the bounds keep a sync's request count fixed (docs/providers/posthog.md, Rate limits).
 const ORGANIZATION_PAGE_LIMIT = 100;
 export const MAX_SIGNUP_PROJECTS = 20;
-// Signup events reach back this many completed UTC days on a first sync, and readings too when the
-// sync runner passes no `backfillFrom`; later syncs report only new days.
+// Signup events, and the signup query when the sync runner passes no `backfillFrom`, reach back
+// this many completed UTC days; only yesterday is stored as a reading then. Later syncs report only
+// new days.
 export const SIGNUP_BACKFILL_DAYS = 7;
 // PostHog's own billing alert levels: emails at 80 and 100 percent (Billing limits and alerts).
 export const NEAR_LIMIT_RATIO = 0.8;

@@ -70,7 +70,7 @@ const PAGE_SIZE = 200;
 export const MAX_PAGES = 5;
 // A first sync emits only the latest invoice; a later one at most this many new ones.
 export const MAX_NEW_INVOICES = 3;
-// Daily SKU metrics per sync, largest first; the rest are logged as skipped.
+// Daily SKU metrics per day, largest first; the rest are logged as skipped.
 export const MAX_SKU_METRICS = 50;
 // Apps whose deployments are read in one sync, most recently deployed first.
 export const MAX_APPS_WITH_DEPLOYMENTS = 25;
