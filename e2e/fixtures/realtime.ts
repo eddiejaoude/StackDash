@@ -20,7 +20,10 @@ export const StreamReadySchema = z.object({ extension: z.literal("system"), stat
 
 // What the database sends on a workspace's live topic for each statement that inserts or updates
 // one of the live tables (supabase/migrations/20261122210934_live_refresh_broadcast.sql), less the
-// id realtime.send adds.
+// id realtime.send adds. The topic also carries the one `sync_jobs` message a sample data build
+// sends when it stops running (supabase/migrations/20261201170000_sample_data_quiet_live_refresh.sql),
+// which this schema rejects: `changes()` throws on it, so never use it on a channel watching a
+// workspace while its sample data build closes.
 export const LiveMessageSchema = z.object({
   table: z.enum(LIVE_TABLES),
   operation: z.enum(["INSERT", "UPDATE"]),

@@ -212,8 +212,11 @@ export type LiveConnectionsRead =
 
 /**
  * The private Broadcast topic of a workspace's live changes. The database sends one message on it
- * for each statement that writes the workspace's synced rows, and only the workspace's members may
- * join it (supabase/migrations/20261122210934_live_refresh_broadcast.sql, #628).
+ * for each statement that writes the workspace's synced rows, except while the workspace's sample
+ * data build runs: those writes send nothing, and the build sends one message when it stops running
+ * (supabase/migrations/20261201170000_sample_data_quiet_live_refresh.sql, #700). Only the
+ * workspace's members may join it (supabase/migrations/20261122210934_live_refresh_broadcast.sql,
+ * #628).
  */
 export function liveTopic(workspaceId: string): string {
   return `workspace-live:${workspaceId}`;
@@ -224,7 +227,14 @@ export const LIVE_CHANGE_EVENT = "change";
 
 /**
  * The tables whose inserts and updates the database broadcasts on a workspace's live topic, one
- * message per statement (supabase/migrations/20261122210934_live_refresh_broadcast.sql).
+ * message per statement (supabase/migrations/20261122210934_live_refresh_broadcast.sql), and none
+ * while the workspace's sample data build runs.
+ *
+ * The one message a sample data build sends when it stops running names `sync_jobs` on purpose
+ * (supabase/migrations/20261201170000_sample_data_quiet_live_refresh.sql): `liveChange` reads it as
+ * an unknown table, so every page refreshes for it. `sync_jobs` must never join this list: a page
+ * whose `liveTablesRead` did not name it would stay as it was after the build, the timeline on
+ * "Events are on their way".
  */
 export const LIVE_TABLES = [
   "activity_events",
@@ -247,7 +257,8 @@ function isLiveTable(value: unknown): value is LiveTable {
  * the rest is data received from a connection: a `connections` row changes on a sync request, a
  * failed retry, or a demo tick; StackDash's own events (a sync failure carries the connection with
  * a null provider) and triggered alerts come from StackDash. `table` is null for a table this build
- * does not know, such as one a later migration broadcasts, and every page refreshes for that.
+ * does not know, such as one a later migration broadcasts, and for `sync_jobs`, which a sample data
+ * build's closing message names so that every page refreshes (see `LIVE_TABLES`).
  */
 export type LiveChange = Readonly<{ changedAt: string; connectionIds: readonly string[]; table: LiveTable | null }>;
 

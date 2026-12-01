@@ -3,14 +3,16 @@
 -- private Broadcast message per workspace it wrote, whatever its row count, carrying the table, the
 -- operation, the connections that brought provider data, and the write's time; statements that
 -- write no row and deletes send nothing; any writer's statement sends, a signed-in admin's
--- included. On realtime.messages, a member of the workspace receives its topic, and nobody else
--- does: not a non-member, not a member of another workspace, not anon, and no topic of another
--- shape. No client can send on it, through Realtime or by writing the table.
+-- included. While a workspace's sample data build runs its writes send nothing, and the build
+-- sends one message when it stops running (20261201170000_sample_data_quiet_live_refresh.sql). On
+-- realtime.messages, a member of the workspace receives its topic, and nobody else does: not a
+-- non-member, not a member of another workspace, not anon, and no topic of another shape. No
+-- client can send on it, through Realtime or by writing the table.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(23);
+select plan(34);
 
 -- ---------------------------------------------------------------------------
 -- Shape
@@ -298,6 +300,201 @@ select results_eq(
        '{"table": "triggered_alerts", "operation": "UPDATE", "connection_ids": []}'::jsonb, true)
   $$,
   'triggered_alerts acknowledged by a signed-in admin: the trigger writes the message although the admin cannot');
+
+-- ---------------------------------------------------------------------------
+-- A sample data build: quiet while its job runs, one message when it stops running.
+-- ---------------------------------------------------------------------------
+select is_empty(
+  $$
+    select v.problem
+    from (
+      values
+        (case when not (select p.prosecdef from pg_catalog.pg_proc p
+                        where p.oid = 'public.broadcast_sample_data_built()'::regprocedure)
+          then 'closing function is security invoker' end),
+        (case when not (select p.proconfig @> array['search_path=""'] from pg_catalog.pg_proc p
+                        where p.oid = 'public.broadcast_sample_data_built()'::regprocedure)
+          then 'closing function does not pin an empty search_path' end),
+        (case when has_function_privilege('anon', 'public.broadcast_sample_data_built()', 'execute')
+          then 'anon can call the closing function' end),
+        (case when has_function_privilege('authenticated', 'public.broadcast_sample_data_built()', 'execute')
+          then 'authenticated can call the closing function' end),
+        (case when has_function_privilege('service_role', 'public.broadcast_sample_data_built()', 'execute')
+          then 'service_role can call the closing function' end)
+    ) as v(problem)
+    where v.problem is not null
+  $$,
+  'sample data closing shape: a security definer trigger function with an empty search_path that no client role can call');
+
+-- tgtype 17 is an after update row trigger.
+select results_eq(
+  $$
+    select c.relname::text collate "default", t.tgname::text collate "default", t.tgtype::int
+    from pg_catalog.pg_trigger t
+    join pg_catalog.pg_class c on c.oid = t.tgrelid
+    where t.tgfoid = 'public.broadcast_sample_data_built()'::regprocedure
+  $$,
+  $$ values ('sync_jobs', 'sync_jobs_sample_data_built', 17) $$,
+  'sample data closing trigger: one after update row trigger on sync_jobs');
+
+-- Connection one is an active simulated connection, three a failed one, and two is not simulated.
+update public.connections set granted_scopes = '{simulated:read}'
+where id in ('c62800c1-0000-4000-8000-000000000000', 'c62800c3-0000-4000-8000-000000000000');
+
+insert into public.sync_jobs (id, workspace_id, kind)
+values ('c6280101-0000-4000-8000-000000000000', 'c62800a0-0000-4000-8000-000000000000', 'sample_data');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+-- Queued, as it is from the Server Action's enqueue until a tick claims it.
+update public.connections
+set display_name = display_name || ' connected'
+where id in ('c62800c1-0000-4000-8000-000000000000', 'c62800d1-0000-4000-8000-000000000000');
+
+select results_eq(
+  $$ select topic, payload from live_messages order by topic $$,
+  $$
+    values
+      ('workspace-live:c62800a0-0000-4000-8000-000000000000',
+       '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb),
+      ('workspace-live:c62800b0-0000-4000-8000-000000000000',
+       '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb)
+  $$,
+  'a queued sample data build leaves its workspace''s writes live');
+
+-- A tick claims the build.
+update public.sync_jobs set status = 'running', attempts = 1, locked_until = now() + interval '2 minutes'
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+-- Every live table of workspace A, two of the statements also writing workspace B.
+insert into public.activity_events (
+  workspace_id, connection_id, external_account_id, provider, type_id, severity, title, occurred_at, dedupe_key
+)
+values
+  ('c62800a0-0000-4000-8000-000000000000', 'c62800c1-0000-4000-8000-000000000000', 'c62800e1-0000-4000-8000-000000000000',
+   'fake', 'fake.signup', 'info', 'Replayed signup', now(), 'quiet-a'),
+  ('c62800b0-0000-4000-8000-000000000000', 'c62800d1-0000-4000-8000-000000000000', 'c62800e4-0000-4000-8000-000000000000',
+   'fake', 'fake.signup', 'info', 'New signup', now(), 'quiet-b');
+
+insert into public.usage_snapshots (
+  workspace_id, connection_id, external_account_id, metric_key, kind, label, snapshot_date, value, unit, point_at,
+  retrieved_at, provenance_source
+)
+values ('c62800a0-0000-4000-8000-000000000000', 'c62800c1-0000-4000-8000-000000000000', 'c62800e1-0000-4000-8000-000000000000',
+  'quiet.metric.count', 'usage', 'Quiet metric', current_date, 1, 'requests', now(), now(), 'provider_api');
+
+update public.connections
+set display_name = display_name || ' replayed'
+where id in ('c62800c1-0000-4000-8000-000000000000', 'c62800d1-0000-4000-8000-000000000000');
+
+insert into public.triggered_alerts (workspace_id, rule_id, cycle_key, threshold_label, is_estimated, message)
+values ('c62800a0-0000-4000-8000-000000000000', 'c62800f1-0000-4000-8000-000000000000', '2026-12-01', '$10.00', false,
+  'Spend crossed $10.00');
+
+select results_eq(
+  $$ select topic, payload from live_messages order by payload ->> 'table' $$,
+  $$
+    values
+      ('workspace-live:c62800b0-0000-4000-8000-000000000000',
+       '{"table": "activity_events", "operation": "INSERT", "connection_ids": ["c62800d1-0000-4000-8000-000000000000"]}'::jsonb),
+      ('workspace-live:c62800b0-0000-4000-8000-000000000000',
+       '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb)
+  $$,
+  'a running sample data build: its workspace''s writes to every live table send nothing, and another workspace the same statement wrote still gets its message');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+-- A tick reclaims the build after its lease expired: running to running, the build goes on.
+update public.sync_jobs set status = 'running', attempts = attempts + 1, locked_until = now() + interval '2 minutes'
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+select is_empty(
+  $$ select 1 from live_messages $$,
+  'a running sample data build reclaimed after its lease expired sends no message');
+
+update public.connections set display_name = display_name || ' reclaimed'
+where id = 'c62800c1-0000-4000-8000-000000000000';
+
+select is_empty(
+  $$ select 1 from live_messages $$,
+  'after a reclaim, the sample data build''s workspace''s writes still send nothing');
+
+-- A retry puts the build back in the queue, ending what that attempt wrote.
+update public.sync_jobs set status = 'queued', locked_until = null
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+select results_eq(
+  $$ select topic, payload from live_messages $$,
+  $$
+    values
+      ('workspace-live:c62800a0-0000-4000-8000-000000000000',
+       '{"table": "sync_jobs", "operation": "UPDATE", "connection_ids": ["c62800c1-0000-4000-8000-000000000000"]}'::jsonb)
+  $$,
+  'a running sample data build sent back to the queue sends one message for what it wrote');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+update public.sync_jobs set status = 'running', attempts = 3, locked_until = now() + interval '2 minutes'
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+update public.usage_snapshots set value = 2
+where workspace_id = 'c62800a0-0000-4000-8000-000000000000' and metric_key = 'quiet.metric.count';
+
+update public.sync_jobs set status = 'succeeded', locked_until = null, finished_at = now()
+where id = 'c6280101-0000-4000-8000-000000000000';
+
+select results_eq(
+  $$ select topic, payload, stamped from live_messages where topic = 'workspace-live:c62800a0-0000-4000-8000-000000000000' $$,
+  $$
+    values
+      ('workspace-live:c62800a0-0000-4000-8000-000000000000',
+       '{"table": "sync_jobs", "operation": "UPDATE", "connection_ids": ["c62800c1-0000-4000-8000-000000000000"]}'::jsonb, true)
+  $$,
+  'a sample data build that succeeds sends one message, naming its workspace''s active simulated connections and a table no page reads');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+update public.connections set display_name = 'Live one' where id = 'c62800c1-0000-4000-8000-000000000000';
+
+select results_eq(
+  $$ select topic, payload from live_messages $$,
+  $$
+    values
+      ('workspace-live:c62800a0-0000-4000-8000-000000000000',
+       '{"table": "connections", "operation": "UPDATE", "connection_ids": []}'::jsonb)
+  $$,
+  'once its sample data build is closed, a workspace''s writes send again');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+-- A build that fails for good keeps its request (finishSampleDataBuild never ran), and still closes.
+insert into public.sync_jobs (id, workspace_id, kind, status, attempts, locked_until)
+values ('c6280102-0000-4000-8000-000000000000', 'c62800b0-0000-4000-8000-000000000000', 'sample_data', 'running', 5, now());
+
+update public.sync_jobs set status = 'failed', locked_until = null, finished_at = now(), error_code = 'lease_expired'
+where id = 'c6280102-0000-4000-8000-000000000000';
+
+select results_eq(
+  $$ select topic, payload from live_messages $$,
+  $$
+    values
+      ('workspace-live:c62800b0-0000-4000-8000-000000000000',
+       '{"table": "sync_jobs", "operation": "UPDATE", "connection_ids": []}'::jsonb)
+  $$,
+  'a sample data build that fails sends one message too, naming no connection where none is simulated');
+
+delete from realtime.messages where topic like 'workspace-live:c62800%';
+
+insert into public.sync_jobs (id, workspace_id, connection_id, kind, status, attempts)
+values ('c6280103-0000-4000-8000-000000000000', 'c62800a0-0000-4000-8000-000000000000',
+  'c62800c1-0000-4000-8000-000000000000', 'sync', 'running', 1);
+
+update public.sync_jobs set status = 'succeeded', finished_at = now()
+where id = 'c6280103-0000-4000-8000-000000000000';
+
+select is_empty($$ select 1 from live_messages $$, 'a job of another kind that closes sends no message');
 
 -- ---------------------------------------------------------------------------
 -- Receiving: realtime.authorize is what Realtime runs when a channel joins or sends a new token.
