@@ -5,6 +5,7 @@ import { ANOMALY_TYPE_ID } from "@/lib/alerts/anomaly";
 import { ACHIEVEMENT_EARNED_TYPE_ID } from "@/lib/achievements/events";
 import { declaredEventTypes } from "@/lib/adapters/registry";
 import { DAILY_SUMMARY_TYPE_ID } from "@/lib/jobs/daily-summary";
+import { FIRST_SYNC_SUMMARY_TYPE_ID } from "@/lib/jobs/first-sync-summary";
 import { ALLOWANCE_RESET_TYPE_ID } from "@/lib/jobs/ingest";
 import { SYNC_FAILED_TYPE_ID } from "@/lib/jobs/sync-connection";
 import { CHANNEL_NEEDS_ATTENTION_TYPE_ID, NOTIFICATION_FAILED_TYPE_ID } from "@/lib/notifications/dispatch";
@@ -21,6 +22,7 @@ const STACKDASH_EMOJI: ReadonlyMap<string, string> = new Map([
   [ALERT_TRIGGERED_TYPE_ID, "🔔"],
   [ANOMALY_TYPE_ID, "📈"],
   [DAILY_SUMMARY_TYPE_ID, "📋"],
+  [FIRST_SYNC_SUMMARY_TYPE_ID, "📥"],
   [ALLOWANCE_RESET_TYPE_ID, "🔄"],
   [SYNC_FAILED_TYPE_ID, "⚠️"],
   [NOTIFICATION_FAILED_TYPE_ID, "📪"],
