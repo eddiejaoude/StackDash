@@ -76,6 +76,37 @@ export const listConnections = cache(
   },
 );
 
+// A workspace holds a handful of connections, so one request of this size almost always answers.
+const CONNECTED_PROVIDERS_PAGE_SIZE = 100;
+
+/**
+ * The providers the workspace has a connection to that is not disconnected, for the catalog's
+ * "Connected" label (#701). Not derived from `listConnections`, which returns one page only.
+ * PostgREST has no DISTINCT, so rows come in provider order and a full page is followed by a read
+ * that starts after the last provider seen. Each read after the first starts past a provider not
+ * seen before, and a page that comes back exactly full is followed by one more read, so at most
+ * one request per distinct provider plus one, and one in all for a workspace with fewer than
+ * CONNECTED_PROVIDERS_PAGE_SIZE connections. The workspace filter goes through an index leading on
+ * workspace_id, and connections_workspace_provider_idx also returns the rows in provider order;
+ * `status` and the `provider >` cursor are residual filters on that workspace's rows (see the
+ * explain analyze output on #720).
+ */
+export const listConnectedProviders = cache(async (workspaceId: string): Promise<ReadonlySet<ConnectionRow["provider"]>> => {
+  const supabase = await createClient();
+  const providers = new Set<ConnectionRow["provider"]>();
+  let after: ConnectionRow["provider"] | null = null;
+  for (;;) {
+    let query = supabase.from("connections").select("provider").eq("workspace_id", workspaceId).neq("status", "revoked");
+    if (after !== null) query = query.gt("provider", after);
+    const { data, error } = await query.order("provider", { ascending: true }).limit(CONNECTED_PROVIDERS_PAGE_SIZE);
+    if (error) throw new Error("Failed to list connected providers", { cause: error });
+    for (const row of data) providers.add(row.provider);
+    const last = data.at(-1);
+    if (data.length < CONNECTED_PROVIDERS_PAGE_SIZE || last === undefined) return providers;
+    after = last.provider;
+  }
+});
+
 /** One connection of the workspace, or null when it does not exist there (same answer for both). */
 export const getConnection = cache(
   async (workspaceId: string, connectionId: string): Promise<ConnectionSummary | null> => {

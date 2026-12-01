@@ -20,7 +20,7 @@ ownerTest.describe("DigitalOcean", () => {
     try {
       await page.goto(`/w/${workspace.slug}/connections`);
       const card = page
-        .getByRole("list", { name: "Providers" })
+        .getByRole("list", { name: "More providers" })
         .getByRole("listitem")
         .filter({ has: page.getByRole("heading", { name: "DigitalOcean", exact: true }) });
       await expect(card.getByText("Simulated", { exact: true })).toBeVisible();

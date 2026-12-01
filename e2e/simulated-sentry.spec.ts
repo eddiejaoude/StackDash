@@ -21,7 +21,7 @@ ownerTest.describe("simulated Sentry", () => {
       await connectSimulated(page, workspace.slug, "Sentry", {
         catalog: async () => {
           const card = page
-            .getByRole("list", { name: "Providers" })
+            .getByRole("list", { name: "More providers" })
             .getByRole("listitem")
             .filter({ has: page.getByRole("heading", { name: "Sentry", exact: true }) });
           await expect(card.getByText("Read access only.")).toBeVisible();

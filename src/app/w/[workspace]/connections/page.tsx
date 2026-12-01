@@ -12,12 +12,12 @@ import { SimulatedBadge } from "@/components/connections/simulated-badge";
 import { ArrowRightIcon, LockIcon, PlugIcon } from "@/components/icons";
 import { buttonClass } from "@/components/ui/button";
 import { ProviderMark } from "@/components/ui/provider-mark";
-import { availableProviders, isProviderConfigured, isProviderSimulated } from "@/lib/adapters/registry";
+import { catalogGroups, isProviderConfigured, isProviderSimulated } from "@/lib/adapters/registry";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { ProviderIdSchema, type ProviderAdapter } from "@/lib/adapters/types";
 import { connectErrorMessage, ConnectFeedbackSchema } from "@/lib/connections/oauth-state";
 import { webhookRemovalSteps } from "@/lib/connections/webhook-setup";
-import { listConnections, type ConnectionSummary } from "@/lib/data/connections";
+import { listConnectedProviders, listConnections, type ConnectionSummary } from "@/lib/data/connections";
 import { decodeCursor } from "@/lib/data/cursor";
 import { formatDateTime, formatRelative } from "@/lib/format";
 import { PROVIDER_NAMES } from "@/lib/providers";
@@ -47,10 +47,24 @@ async function ConnectionsContent({ params, searchParams }: PageProps<"/w/[works
   const canConnect = canPerform(role, "manage_connections");
   const connectionsPath = workspacePath(workspace.slug, "connections");
 
-  const catalog = availableProviders();
+  const { startHere, others } = catalogGroups();
 
   const after = decodeCursor(first(query.after));
-  const page = await listConnections(workspace.id, after);
+  const [page, connectedProviders] = await Promise.all([
+    listConnections(workspace.id, after),
+    listConnectedProviders(workspace.id),
+  ]);
+  const catalogCard = (adapter: ProviderAdapter) => (
+    <CatalogCard
+      key={adapter.id}
+      adapter={adapter}
+      href={`${connectionsPath}/new/${adapter.id}`}
+      canConnect={canConnect}
+      configured={isProviderConfigured(adapter)}
+      simulated={isProviderSimulated(adapter.id)}
+      connected={connectedProviders.has(adapter.id)}
+    />
+  );
   // Read after the request data above, so the clock never runs during prerendering.
   const now = new Date();
 
@@ -151,17 +165,16 @@ async function ConnectionsContent({ params, searchParams }: PageProps<"/w/[works
           Each provider shows exactly what StackDash asks for before you leave for its consent screen. Connect
           the same provider again to add another account; each one stays separate.
         </p>
-        <ul aria-label="Providers" className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {catalog.map((adapter) => (
-            <CatalogCard
-              key={adapter.id}
-              adapter={adapter}
-              href={`${connectionsPath}/new/${adapter.id}`}
-              canConnect={canConnect}
-              configured={isProviderConfigured(adapter)}
-              simulated={isProviderSimulated(adapter.id)}
-            />
-          ))}
+        <h3 className="mt-6 font-semibold">Start here</h3>
+        <p className="mt-1 text-sm text-muted">
+          A common starting set: where your app is deployed, where its code lives, and how it takes payments.
+        </p>
+        <ul aria-label="Start here" className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {startHere.map(catalogCard)}
+        </ul>
+        <h3 className="mt-8 font-semibold">More providers</h3>
+        <ul aria-label="More providers" className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {others.map(catalogCard)}
         </ul>
       </section>
     </>
@@ -226,12 +239,14 @@ function CatalogCard({
   canConnect,
   configured,
   simulated,
+  connected,
 }: {
   adapter: ProviderAdapter;
   href: string;
   canConnect: boolean;
   configured: boolean;
   simulated: boolean;
+  connected: boolean;
 }) {
   const hasFullAccess = adapter.permissions.some((permission) => permission.access === "full");
   const reason = !canConnect
@@ -243,9 +258,14 @@ function CatalogCard({
   const betaReasonId = adapter.beta === undefined ? undefined : `catalog-${adapter.id}-beta-reason`;
   return (
     <li className="flex flex-col rounded-xl border border-line bg-panel p-5">
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <ProviderMark provider={adapter.id} />
-        <h3 className="font-semibold">{adapter.displayName}</h3>
+        <h4 className="font-semibold">{adapter.displayName}</h4>
+        {connected ? (
+          <span className="inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">
+            Connected
+          </span>
+        ) : null}
         {adapter.beta === undefined ? null : <BetaBadge />}
         {simulated ? <SimulatedBadge /> : null}
       </div>
@@ -254,12 +274,17 @@ function CatalogCard({
           {adapter.beta.reason}
         </p>
       )}
-      <p className="mt-3 text-xs font-medium text-muted">Data collected</p>
-      <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-muted">
-        {adapter.dataCollected.map((item) => (
-          <li key={item}>{item}</li>
-        ))}
-      </ul>
+      {/* Closed by default, so a first visit scans names rather than every card's full list. */}
+      <details className="mt-3">
+        <summary className="inline-flex min-h-6 cursor-pointer items-center text-sm font-medium underline underline-offset-4">
+          Data collected ({adapter.dataCollected.length})<span className="sr-only">: {adapter.displayName}</span>
+        </summary>
+        <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-muted">
+          {adapter.dataCollected.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      </details>
       <p className="mt-3 text-sm">
         {hasFullAccess ? "Asks for full access to at least one area." : "Read access only."}
       </p>
@@ -270,7 +295,7 @@ function CatalogCard({
             aria-describedby={betaReasonId}
             className={`gap-2 ${buttonClass("primary")}`}
           >
-            Connect {adapter.displayName}
+            {connected ? `Connect another ${adapter.displayName} account` : `Connect ${adapter.displayName}`}
             <ArrowRightIcon />
           </Link>
         ) : (
