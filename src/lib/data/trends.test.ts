@@ -87,32 +87,17 @@ let requests: readonly PageRequest[] = [];
 
 const MONTHLY_FUNCTION = "usage_snapshot_monthly_latest";
 
-/** A first sync's daily amount (#706): its period is exactly its day, read on a later day. */
-function isDailyAmountRow(row: Row): boolean {
-  const date = String(row.snapshot_date);
-  const start = Date.parse(`${date}T00:00:00.000Z`);
-  return (
-    typeof row.period_start === "string" &&
-    typeof row.period_end === "string" &&
-    typeof row.retrieved_at === "string" &&
-    Date.parse(row.period_start) === start &&
-    Date.parse(row.period_end) === start + 86_400_000 &&
-    row.retrieved_at.slice(0, 10) > date
-  );
-}
-
 /**
  * What `usage_snapshot_monthly_latest` returns for `rows`: those of `workspaceId` dated `since` or
- * later, newest per account, metric, UTC month, currency, and unit, and every daily amount. The
- * database test (supabase/tests/database/24_usage_snapshot_monthly_latest.test.sql) checks the
- * function itself.
+ * later, newest per account, metric, UTC month, currency, and unit. The database test
+ * (supabase/tests/database/24_usage_snapshot_monthly_latest.test.sql) checks the function itself.
  */
 function monthlyLatest(rows: readonly Row[], workspaceId: unknown, since: unknown): Row[] {
   const latest = new Map<string, Row>();
   for (const row of rows) {
     const date = String(row.snapshot_date);
     if (row.workspace_id !== workspaceId || typeof since !== "string" || date < since) continue;
-    const key = [row.external_account_id, row.metric_key, date.slice(0, 7), row.currency, row.unit, isDailyAmountRow(row) ? date : ""].join(" ");
+    const key = [row.external_account_id, row.metric_key, date.slice(0, 7), row.currency, row.unit].join(" ");
     const current = latest.get(key);
     if (current === undefined || date > String(current.snapshot_date)) latest.set(key, row);
   }
@@ -190,19 +175,6 @@ describe("getTrendData", () => {
     // the day before the trend window is not read.
     expect(dates(trends.snapshots)).toEqual(["2026-11-11", WINDOW_START, "2026-01-15", TREND_START]);
     expect(dates(dashboard.snapshots)).toEqual(["2026-11-11", WINDOW_START]);
-  });
-
-  it("monthly: passes a first sync's daily amounts through beside each month's latest row (#706)", async () => {
-    const dailyAmount = (date: string): Row => ({
-      ...snapshot(date),
-      period_start: `${date}T00:00:00.000Z`,
-      period_end: new Date(Date.parse(`${date}T00:00:00.000Z`) + 86_400_000).toISOString(),
-      retrieved_at: "2026-11-11T09:00:00.000Z",
-    });
-    seed([snapshot("2026-11-11"), dailyAmount("2026-10-30"), dailyAmount("2026-10-31")]);
-    const trends = await getTrendData(WORKSPACE, "monthly", NOW, EMPTY_SCOPE);
-    expect(dates(trends.snapshots)).toEqual(["2026-11-11", "2026-10-31", "2026-10-30"]);
-    expect(trends.snapshots[1]).toMatchObject({ period_start: "2026-10-31T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z" });
   });
 
   it.each<TrendGranularity>(["daily", "monthly"])("%s: returns no rows for a workspace with no snapshots", async (granularity) => {

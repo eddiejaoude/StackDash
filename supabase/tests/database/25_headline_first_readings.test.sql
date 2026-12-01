@@ -7,7 +7,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(19);
+select plan(17);
 
 -- Fixtures as postgres: a viewer of workspace W and an outsider who owns W2. W has connection C1
 -- with accounts X1 and X2, C2 with X3, C3 with X4, and C5 with X6; W2 has C4 with X5.
@@ -106,16 +106,6 @@ select is_empty(
 select has_index(
   'public', 'usage_snapshots', 'usage_snapshots_connection_date_idx', array['connection_id', 'snapshot_date'],
   'headline_first_readings: usage_snapshots is indexed on (connection_id, snapshot_date)');
-
-select has_index(
-  'public', 'usage_snapshots', 'usage_snapshots_connection_live_date_idx', array['connection_id', 'snapshot_date'],
-  'headline_first_readings: live readings are indexed on (connection_id, snapshot_date)');
-
-select is(
-  (select pg_get_expr(i.indpred, i.indrelid) from pg_catalog.pg_index i
-   where i.indexrelid = 'public.usage_snapshots_connection_live_date_idx'::regclass),
-  '(snapshot_date = ((retrieved_at AT TIME ZONE ''UTC''::text))::date)',
-  'headline_first_readings: the live index holds only rows stored on the UTC day they were read');
 
 select hasnt_index(
   'public', 'usage_snapshots', 'usage_snapshots_connection_id_idx',

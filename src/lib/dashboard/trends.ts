@@ -12,11 +12,17 @@
  * - A daily amount (`isDailyAmount`: a running total's past day, stated on an account's first
  *   sync, #706) is plotted as the running total it belongs to when its account also has a running
  *   total in the series: on a day, the sum of that account's daily amounts from the first day of
- *   the day's UTC month through it; in a month, through the month's last day. A day in between
- *   with no daily amount makes the account's value unavailable, never a partial sum, and so does a
- *   month that began before the rows read (the daily view reads 45 days). A series with no running
- *   total plots its rows as they are.
- * - An account is expected in a bucket from its first row on. One that has stopped reporting (no
+ *   the day's UTC month through it. A day in between with no daily amount makes the account's
+ *   value unavailable, never a partial sum, and so does a month that began before the rows read
+ *   (the daily view reads 45 days). A series with no running total plots its rows as they are. The
+ *   monthly read returns a month's daily amounts already summed into the month to date they make
+ *   from its first day (`usage_snapshot_monthly_latest`), which is the account's value for the
+ *   month only when it runs through the month's last day.
+ * - An account is expected in a bucket from its first row on. For an account with a running
+ *   total, that is its first row that can make a whole value: a live row, or a daily amount on a
+ *   month's first day. So the part month a first sync's daily amounts start in, before the day
+ *   they reach back to, counts as not connected yet and never makes another account's figure
+ *   unavailable, as before #706. One that has stopped reporting (no
  *   row since `snapshotWindowStart(now)`, the dashboard's window) is expected only up to the
  *   bucket of its last row, in both granularities (#308), so a stopped account never makes a
  *   later day or month unavailable, and the daily and monthly views agree about it. The cost, in
@@ -160,8 +166,12 @@ type SeriesBuilder = {
   metricKey: string;
   measure: TrendMeasure;
   latest: TrendRow;
-  /** First and last date each account reported this metric, within the loaded rows. */
-  spans: Map<string, { first: string; last: string }>;
+  /**
+   * First and last date each account reported this metric, within the loaded rows, and the first
+   * date of a row that can make a whole value: one that is not a daily amount, or a daily amount
+   * on a month's first day.
+   */
+  spans: Map<string, { first: string; last: string; firstWhole: string | null }>;
   /** Bucket, then account, then that account's latest row in the bucket. */
   cells: Map<string, Map<string, TrendRow>>;
   /** Account, then date, then that account's daily amount (`isDailyAmount`) of the day. */
@@ -174,19 +184,31 @@ type SeriesBuilder = {
 /**
  * An account's value in a bucket from its latest row there: the row's own amount, or for a daily
  * amount of an account with a running total, the running total its daily amounts make from the
- * first day of the row's UTC month through the bucket's last day. Null when a day in between has
- * no daily amount, so a missing day never shows a smaller total.
+ * first day of the row's UTC month through the row's day. Null when a day in between has no daily
+ * amount, so a missing day never shows a smaller total. In the monthly view, the month to date a
+ * month's daily amounts make (`usage_snapshot_monthly_latest`) is null unless it runs through the
+ * month's last day.
  */
 function plottedValue(builder: SeriesBuilder, account: string, row: TrendRow, granularity: TrendGranularity): number | null {
   const own = (builder.measure.type === "money" ? row.amount_minor : row.value) ?? 0;
+  const monthStart = Date.parse(`${row.snapshot_date.slice(0, 7)}-01T00:00:00.000Z`);
+  const day = Date.parse(`${row.snapshot_date}T00:00:00.000Z`);
+  if (granularity === "monthly") {
+    // Read on a later day, over the month's first day through its snapshot date: daily amounts summed.
+    const pastMonthToDate =
+      row.period_start !== null &&
+      row.period_end !== null &&
+      Date.parse(row.period_start) === monthStart &&
+      Date.parse(row.period_end) === day + DAY_MS &&
+      isoDate(Date.parse(row.retrieved_at)) > row.snapshot_date;
+    const month = new Date(monthStart);
+    return !pastMonthToDate || day + DAY_MS === Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1) ? own : null;
+  }
   if (!isDailyAmount(row) || !builder.runningTotals.has(account)) return own;
   const days = builder.dailyAmounts.get(account);
-  const monthStart = Date.parse(`${row.snapshot_date.slice(0, 7)}-01T00:00:00.000Z`);
-  const month = new Date(monthStart);
-  const through = granularity === "daily" ? Date.parse(`${row.snapshot_date}T00:00:00.000Z`) : Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 0);
   let total = 0;
-  for (let day = monthStart; day <= through; day += DAY_MS) {
-    const amount = days?.get(isoDate(day));
+  for (let date = monthStart; date <= day; date += DAY_MS) {
+    const amount = days?.get(isoDate(date));
     if (amount === undefined) return null;
     total += amount;
   }
@@ -246,10 +268,16 @@ export function buildTrends(
       builders.set(key, builder);
     }
     if (newer(row, builder.latest)) builder.latest = row;
-    const span = builder.spans.get(row.external_account_id);
-    if (span === undefined) builder.spans.set(row.external_account_id, { first: row.snapshot_date, last: row.snapshot_date });
-    else if (row.snapshot_date < span.first) span.first = row.snapshot_date;
-    else if (row.snapshot_date > span.last) span.last = row.snapshot_date;
+    let span = builder.spans.get(row.external_account_id);
+    if (span === undefined) {
+      span = { first: row.snapshot_date, last: row.snapshot_date, firstWhole: null };
+      builder.spans.set(row.external_account_id, span);
+    }
+    if (row.snapshot_date < span.first) span.first = row.snapshot_date;
+    if (row.snapshot_date > span.last) span.last = row.snapshot_date;
+    if ((!isDailyAmount(row) || row.snapshot_date.endsWith("-01")) && (span.firstWhole === null || row.snapshot_date < span.firstWhole)) {
+      span.firstWhole = row.snapshot_date;
+    }
     if (isDailyAmount(row)) {
       const days = builder.dailyAmounts.get(row.external_account_id) ?? new Map<string, number>();
       days.set(row.snapshot_date, (measure.type === "money" ? row.amount_minor : row.value) ?? 0);
@@ -283,7 +311,10 @@ export function buildTrends(
       // "YYYY-MM-31" sorts after every real date in the month, so it stands for the month's end.
       const bucketEnd = granularity === "daily" ? bucket : `${bucket}-31`;
       const expected = [...builder.spans]
-        .filter(([, { first, last }]) => first <= bucketEnd && (last >= reportingSince || last >= bucketStart))
+        .filter(([account, { first, last, firstWhole }]) => {
+          const from = builder.runningTotals.has(account) ? (firstWhole ?? first) : first;
+          return from <= bucketEnd && (last >= reportingSince || last >= bucketStart);
+        })
         .map(([account]) => account);
       const cell = builder.cells.get(bucket);
       let value = 0;
