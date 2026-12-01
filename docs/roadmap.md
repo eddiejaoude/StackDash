@@ -33,7 +33,7 @@ Want something that is not here? Search the issues first, then open a new one: a
 
 - **Hosted version.** Run the sync scheduler and background jobs for the hosted version, and decide its billing provider, tax approach, and plan limits.
 - **Dashboard and achievements.** Clearer dashboard figures and chart series names, one consistent list of unusual days, and a deployment streak counted across every provider that deploys.
-- **Privacy.** Remove an account's invite and sign-in records when the account is deleted.
+- **Privacy.** Remove an account's sign-in records when the account is deleted.
 - **Found through search and AI assistants.** A page for each integration generated from its adapter, structured data, an llms.txt, and the docs as Markdown, plus the first answer guides to common questions.
 - **Fixes.** The timeline, alerts, connections, webhooks, sign-in, the home page, the content security policy, and the docs, plus the reliability of the end-to-end tests.
 
