@@ -173,7 +173,7 @@ Each time StackDash serves a published metric's badge or card it counts one view
 
 ## Year in review
 
-`/w/<workspace>/year/<year>` shows a workspace's year as four slides, counted from stored data across every included account of the workspace. Dashboard, then "Your 2026 so far", opens the current year. `computeYearReview` in `src/lib/public-metrics/yearly.ts` computes every slide.
+`/w/<workspace>/year/<year>` shows a workspace's year as four slides, counted from stored data across every included account of the workspace. The dashboard links to the current year as "Your 2026 so far" once the workspace stores at least one activity event or usage snapshot dated in that year (from 1 January 00:00 UTC), and shows no link before then; the page stays reachable by its address and from the command palette. `computeYearReview` in `src/lib/public-metrics/yearly.ts` computes every slide.
 
 | Slide | What it shows | Rule |
 |---|---|---|
