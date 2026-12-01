@@ -1,5 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
+import type { Locator } from "@playwright/test";
 
+import { SIMULATED_SCOPE } from "../src/lib/adapters/simulated/marker";
 import type { Database } from "../src/lib/supabase/database.types";
 
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
@@ -13,6 +15,8 @@ import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
 // GitHub rows where a GitHub shape is the subject.
 
 const HOUR_MS = 3_600_000;
+
+const MIXED_CURRENCY_NOTE = "Each currency is shown on its own. StackDash never converts or adds amounts across currencies.";
 
 type SnapshotInsert = Database["public"]["Tables"]["usage_snapshots"]["Insert"];
 
@@ -170,6 +174,8 @@ ownerTest.describe("dashboard as the owner", () => {
 
       const totals = page.getByRole("region", { name: "Spending this billing period" });
       await expect(totals.getByRole("region")).toHaveCount(2);
+      // Two currencies, so the totals say they are never converted or added together (#675).
+      await expect(totals.getByText(MIXED_CURRENCY_NOTE, { exact: true })).toBeVisible();
       // Nothing was unusual (one day of rows is no history), so there is no summary at all (#270).
       await expect(page.getByRole("region", { name: "What changed" })).toHaveCount(0);
 
@@ -193,12 +199,18 @@ ownerTest.describe("dashboard as the owner", () => {
       await expect(eur).not.toContainText("$");
       await expect(eur.getByText(/^Stale: last updated 5 hours ago$/)).toBeVisible();
 
-      const allowance = page.getByRole("article", { name: "Requests included in the plan" });
+      const allowance = byProvider.getByRole("article", { name: "Requests included in the plan" });
       await expect(allowance).toContainText("1,000 requests");
       await expect(allowance).toContainText("250 requests");
       await expect(allowance).toContainText("25%");
       // No remaining figure was reported, so it reads as unavailable rather than 0.
       await expect(allowance.getByText("Unavailable", { exact: true })).toHaveCount(1);
+      // The only allowance with a percent used, so the list above the headline holds just it (#675).
+      const watched = page.getByRole("region", { name: "Allowances closest to their limit" }).getByRole("article");
+      await expect(watched).toHaveCount(1);
+      await expect(watched).toHaveAccessibleName("Requests included in the plan");
+      await expect(watched).toContainText("Example provider. Production");
+      await expect(watched).toContainText("25%");
 
       const byProject = page.getByRole("region", { name: "By project" });
       const checkout = byProject.getByRole("region", { name: "Checkout" });
@@ -534,6 +546,9 @@ ownerTest.describe("dashboard GitHub spend", () => {
       const usd = page.getByRole("region", { name: "Spending this billing period" }).getByRole("region", { name: "Spend in USD" });
       await expect(usd).toContainText("$51.75");
       await expect(usd).not.toContainText("$116.02");
+      // One currency, so no note about keeping currencies apart; no allowances, so no list of them (#675).
+      await expect(page.getByRole("region", { name: "Spending this billing period" }).getByText(MIXED_CURRENCY_NOTE)).toHaveCount(0);
+      await expect(page.getByRole("region", { name: "Allowances closest to their limit" })).toHaveCount(0);
 
       const now = new Date();
       const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString().slice(0, 10);
@@ -749,6 +764,236 @@ ownerTest.describe("dashboard what changed", () => {
       await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
+    }
+  });
+});
+
+/** Where an element sits in the viewport, from its top edge to its bottom edge. */
+async function boxOf(locator: Locator) {
+  const box = await locator.boundingBox();
+  if (box === null) throw new Error("Expected a visible element to measure.");
+  return { top: box.y, bottom: box.y + box.height };
+}
+
+/**
+ * A GitHub organization beside `seedDashboard`'s fake connection, synced half a day ago, in a 30 day
+ * billing period that started five UTC days ago, with five allowances read at noon yesterday:
+ * premium requests at 110 percent, packages storage at 90 with its remaining figure, Codespaces
+ * hours at 40, and LFS storage with only a remaining figure, so no percent used. Actions minutes
+ * have a reading at noon on each of the last five days, rising 400 a day to 2,000 of 3,000 (67
+ * percent), so StackDash projects when they run out. With the fake connection's 25 percent, five
+ * allowances can be ranked and the list keeps three.
+ */
+async function seedAllowancesToWatch(workspace: TestWorkspace): Promise<void> {
+  const admin = adminClient();
+  const todayStart = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const periodStart = todayStart - 5 * DAY_MS;
+  const periodEnd = periodStart + 30 * DAY_MS;
+  const period = { period_start: new Date(periodStart).toISOString(), period_end: new Date(periodEnd).toISOString() };
+  const { data: connection, error: connectionError } = await admin
+    .from("connections")
+    .insert({
+      workspace_id: workspace.id,
+      provider: "github",
+      status: "active",
+      granted_at: new Date().toISOString(),
+      display_name: "GitHub usage organization",
+      poll_interval_seconds: 86_400,
+      last_synced_at: new Date(todayStart - DAY_MS / 2).toISOString(),
+      next_sync_at: notDueForAMonth(),
+    })
+    .select("id")
+    .single();
+  if (connectionError) throw new Error(`Seeding a connection failed (code ${connectionError.code}).`);
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .insert({ workspace_id: workspace.id, connection_id: connection.id, external_id: "org_usage_e2e", display_name: "Acme organization", kind: "organization" })
+    .select("id")
+    .single();
+  if (accountError) throw new Error(`Seeding an account failed (code ${accountError.code}).`);
+
+  const readingOn = (dayStart: number) =>
+    ({
+      workspace_id: workspace.id,
+      connection_id: connection.id,
+      external_account_id: account.id,
+      snapshot_date: new Date(dayStart).toISOString().slice(0, 10),
+      retrieved_at: new Date(dayStart + DAY_MS / 2).toISOString(),
+      provenance_source: "provider_api",
+      resets_at: period.period_end,
+      ...period,
+    }) as const;
+  const yesterday = readingOn(todayStart - DAY_MS);
+  const rows: SnapshotInsert[] = [
+    { ...yesterday, metric_key: "github.premium.included", kind: "included_allowance", label: "Premium requests included", value: 1_000, unit: "requests" },
+    { ...yesterday, metric_key: "github.premium.used", kind: "usage", label: "Premium requests used", value: 1_100, unit: "requests" },
+    { ...yesterday, metric_key: "github.packages.included", kind: "included_allowance", label: "Packages storage included", value: 2, unit: "GB" },
+    { ...yesterday, metric_key: "github.packages.used", kind: "usage", label: "Packages storage used", value: 1.8, unit: "GB" },
+    { ...yesterday, metric_key: "github.packages.remaining", kind: "remaining_allowance", label: "Packages storage remaining", value: 0.2, unit: "GB" },
+    { ...yesterday, metric_key: "github.codespaces.included", kind: "included_allowance", label: "Codespaces hours included", value: 100, unit: "hours" },
+    { ...yesterday, metric_key: "github.codespaces.used", kind: "usage", label: "Codespaces hours used", value: 40, unit: "hours" },
+    { ...yesterday, metric_key: "github.lfs.remaining", kind: "remaining_allowance", label: "LFS storage remaining", value: 50, unit: "GB" },
+  ];
+  for (let day = 1; day <= 5; day += 1) {
+    const reading = readingOn(periodStart + (day - 1) * DAY_MS);
+    rows.push(
+      { ...reading, metric_key: "github.actions.included", kind: "included_allowance", label: "Actions minutes included", value: 3_000, unit: "minutes" },
+      { ...reading, metric_key: "github.actions.used", kind: "usage", label: "Actions minutes used", value: day * 400, unit: "minutes" },
+    );
+  }
+  const { error } = await admin.from("usage_snapshots").insert(rows);
+  if (error) throw new Error(`Seeding snapshots failed (code ${error.code}).`);
+}
+
+/**
+ * A connection the simulator made (its granted scopes are `SIMULATED_SCOPE`), synced ten minutes
+ * ago, with one allowance this month: 95 of 100 build minutes. Beside `seedAllowancesToWatch`'s real
+ * GitHub organization it ranks second, between premium requests at 110 and packages storage at 90.
+ */
+async function seedSimulatedAllowance(workspace: TestWorkspace): Promise<void> {
+  const admin = adminClient();
+  const now = new Date();
+  const fresh = new Date(now.getTime() - HOUR_MS / 6).toISOString();
+  const { data: connection, error: connectionError } = await admin
+    .from("connections")
+    .insert({
+      workspace_id: workspace.id,
+      provider: "fake",
+      status: "active",
+      granted_at: now.toISOString(),
+      granted_scopes: [SIMULATED_SCOPE],
+      display_name: "Simulated billing account",
+      poll_interval_seconds: 3_600,
+      last_synced_at: fresh,
+      next_sync_at: notDueForAMonth(),
+    })
+    .select("id")
+    .single();
+  if (connectionError) throw new Error(`Seeding a connection failed (code ${connectionError.code}).`);
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .insert({ workspace_id: workspace.id, connection_id: connection.id, external_id: "acct_simulated", display_name: "Simulated team", kind: "account" })
+    .select("id")
+    .single();
+  if (accountError) throw new Error(`Seeding an account failed (code ${accountError.code}).`);
+  const reading = {
+    workspace_id: workspace.id,
+    connection_id: connection.id,
+    external_account_id: account.id,
+    snapshot_date: now.toISOString().slice(0, 10),
+    period_start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString(),
+    period_end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString(),
+    retrieved_at: fresh,
+    provenance_source: "provider_api",
+  } as const;
+  const { error } = await admin.from("usage_snapshots").insert([
+    { ...reading, metric_key: "fake.build.included", kind: "included_allowance", label: "Build minutes included", value: 100, unit: "minutes" },
+    { ...reading, metric_key: "fake.build.used", kind: "usage", label: "Build minutes used", value: 95, unit: "minutes" },
+  ]);
+  if (error) throw new Error(`Seeding snapshots failed (code ${error.code}).`);
+}
+
+ownerTest.describe("dashboard allowances closest to their limit", () => {
+  ownerTest("lists the three nearest their limit above the fold at 1366 by 900, ahead of the headline", async ({ page }) => {
+    const workspace = await createTestWorkspace("Dashboard allowances");
+    try {
+      await seedDashboard(workspace);
+      await seedAllowancesToWatch(workspace);
+      await page.setViewportSize({ width: 1366, height: 900 });
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+
+      const watch = page.getByRole("region", { name: "Allowances closest to their limit" });
+      const cards = watch.getByRole("article");
+      // Highest percent used first, over 100 included. Codespaces at 40 and the fake provider's 25
+      // are past the cap of three, and LFS storage has no percent used to rank it by.
+      await expect(watch.getByRole("heading", { level: 3 })).toHaveText([
+        "Premium requests included",
+        "Packages storage included",
+        "Actions minutes included",
+      ]);
+      await expect(cards).toHaveCount(3);
+      const [premium, packages, actions] = [cards.nth(0), cards.nth(1), cards.nth(2)];
+      for (const card of [premium, packages, actions]) await expect(card).toContainText("GitHub. Acme organization");
+      await expect(packages.getByRole("term")).toContainText(["Included", "Used", "Remaining", "Percent used"]);
+      await expect(premium.getByRole("definition")).toContainText(["1,000 requests", "1,100 requests", "Unavailable", "110%"]);
+      await expect(packages.getByRole("definition")).toContainText(["2 GB", "1.8 GB", "0.2 GB", "90%"]);
+      await expect(actions.getByRole("definition")).toContainText(["3,000 minutes", "2,000 minutes", "Unavailable", "66.7%"]);
+      // The same quota projection the provider card shows.
+      await expect(actions).toContainText("Runs out around");
+
+      // Every allowance, ranked or not, is still in its provider card further down.
+      const byProvider = page.getByRole("region", { name: "By provider" });
+      const github = byProvider.getByRole("article", { name: "GitHub usage organization" });
+      await expect(github.getByRole("article")).toHaveCount(5);
+      await expect(github.getByRole("article", { name: "LFS storage remaining" })).toBeVisible();
+      await expect(github.getByRole("article", { name: "Actions minutes included" })).toContainText("Runs out around");
+      await expect(byProvider.getByRole("article", { name: "Requests included in the plan" })).toContainText("25%");
+
+      // Under the filter bar, wholly above the fold, then the headline, then By provider.
+      const filtersBox = await boxOf(page.getByRole("region", { name: "Filters", exact: true }));
+      const watchBox = await boxOf(watch);
+      const headlineBox = await boxOf(page.getByRole("navigation", { name: "Headline window" }));
+      const byProviderBox = await boxOf(byProvider);
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+      expect(watchBox.top).toBeGreaterThanOrEqual(filtersBox.bottom);
+      expect(watchBox.bottom).toBeLessThanOrEqual(900);
+      expect(headlineBox.top).toBeGreaterThanOrEqual(watchBox.bottom);
+      expect(byProviderBox.top).toBeGreaterThan(headlineBox.bottom);
+
+      await waitForTrends(page);
+      await expectNoAxeViolations(page);
+
+      // Keyboard only: from the filter bar's toggle, Tab reaches the projection's info button in
+      // the list, which shows how it was worked out, and then the headline's window links.
+      const method = actions.getByRole("button", { name: "How this projection is worked out" });
+      await page.getByRole("region", { name: "Filters", exact: true }).locator("summary").focus();
+      await page.keyboard.press("Tab");
+      await expect(method).toBeFocused();
+      await expect(actions.getByRole("tooltip")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(actions.getByRole("tooltip")).toBeHidden();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("navigation", { name: "Headline window" }).getByRole("link").first()).toBeFocused();
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("badges a simulated allowance beside real ones, and leaves it to the page notice when all are simulated", async ({ page }) => {
+    const mixed = await createTestWorkspace("Dashboard allowances mixed");
+    const simulated = await createTestWorkspace("Dashboard allowances simulated");
+    try {
+      await seedAllowancesToWatch(mixed);
+      await seedSimulatedAllowance(mixed);
+      await seedSimulatedAllowance(simulated);
+
+      // Real and simulated connections in view: no page notice, so the simulated allowance says it
+      // is simulated on its own card, and the real ones beside it do not (#131, #269).
+      await page.goto(`/w/${mixed.slug}/dashboard`);
+      const watch = page.getByRole("region", { name: "Allowances closest to their limit" });
+      await expect(watch.getByRole("heading", { level: 3 })).toHaveText([
+        "Premium requests included",
+        "Build minutes included",
+        "Packages storage included",
+      ]);
+      await expect(page.getByRole("region", { name: "Simulated data" })).toHaveCount(0);
+      const cards = watch.getByRole("article");
+      await expect(cards.nth(1)).toContainText("Example provider. Simulated team");
+      await expect(cards.nth(1).getByText("Simulated", { exact: true })).toBeVisible();
+      await expect(cards.nth(0).getByText("Simulated", { exact: true })).toHaveCount(0);
+      await expect(cards.nth(2).getByText("Simulated", { exact: true })).toHaveCount(0);
+      await expect(watch.getByText("Simulated", { exact: true })).toHaveCount(1);
+
+      // Every connection in view simulated: the page says so once, and the card adds no badge.
+      await page.goto(`/w/${simulated.slug}/dashboard`);
+      await expect(page.getByRole("region", { name: "Simulated data" })).toContainText("Every connection in view is simulated");
+      const only = page.getByRole("region", { name: "Allowances closest to their limit" }).getByRole("article");
+      await expect(only).toHaveCount(1);
+      await expect(only).toHaveAccessibleName("Build minutes included");
+      await expect(only.getByText("Simulated", { exact: true })).toHaveCount(0);
+    } finally {
+      await deleteTestWorkspace(mixed);
+      await deleteTestWorkspace(simulated);
     }
   });
 });

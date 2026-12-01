@@ -6,6 +6,7 @@ import {
   providerCardFields,
   type Allowance,
   type DeclaredFields,
+  type ProviderId,
   type ProviderSummary,
   type QuantityValue,
 } from "@/lib/dashboard/aggregate";
@@ -58,7 +59,25 @@ function QuantityCell({ label, valueKey, value }: { label: string; valueKey: str
   );
 }
 
-function AllowanceCard({ allowance, quota, now }: { allowance: Allowance; quota: QuotaProjection | undefined; now: Date }) {
+/**
+ * One allowance: its included, used, and remaining quantities, the percent used with its bar, and
+ * the quota projection. Inside a provider card it sits under the card's h4 "Allowances" and shares
+ * that card's "Simulated" badge. Given `standalone`, it stands on its own under a section's h2
+ * (#675), so it shows the provider's mark and name beside its title, its heading is an h3, keeping
+ * the headings in order, and it carries its own "Simulated" badge when `standalone.simulated`.
+ */
+export function AllowanceCard({
+  allowance,
+  quota,
+  now,
+  standalone,
+}: {
+  allowance: Allowance;
+  quota: QuotaProjection | undefined;
+  now: Date;
+  /** `simulated` shows the badge, so the caller has already applied the page's `markSimulated` (#269). */
+  standalone?: Readonly<{ provider: ProviderId; simulated: boolean }>;
+}) {
   const titleId = useId();
   const parts = [allowance.included, allowance.used, allowance.remaining].filter((value) => value !== null);
   // The oldest part decides "Updated", and one stale part marks the card stale.
@@ -70,12 +89,31 @@ function AllowanceCard({ allowance, quota, now }: { allowance: Allowance; quota:
   const percent = allowance.percentUsed;
   return (
     <li>
-      <article aria-labelledby={titleId} className="relative isolate rounded-lg border border-line bg-panel-raised p-4">
+      <article aria-labelledby={titleId} className="relative isolate h-full rounded-lg border border-line bg-panel-raised p-4">
         <ArrivalCard values={allowanceValues(allowance)} label={`${allowance.label} for ${allowance.accountName}`}>
-          <h5 id={titleId} className="text-sm font-semibold">
-            {allowance.label}
-          </h5>
-          <p className="text-xs text-muted">{allowance.accountName}</p>
+          {standalone === undefined ? (
+            <>
+              <h5 id={titleId} className="text-sm font-semibold">
+                {allowance.label}
+              </h5>
+              <p className="text-xs text-muted">{allowance.accountName}</p>
+            </>
+          ) : (
+            <header className="flex items-start gap-3">
+              <ProviderMark provider={standalone.provider} size="sm" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 id={titleId} className="text-sm font-semibold">
+                    {allowance.label}
+                  </h3>
+                  {standalone.simulated ? <SimulatedBadge /> : null}
+                </div>
+                <p className="text-xs text-muted">
+                  {providerName(standalone.provider)}. {allowance.accountName}
+                </p>
+              </div>
+            </header>
+          )}
           {/* Two columns once provider cards sit two to a row, so quantities and their badges fit. */}
           <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-2">
             <QuantityCell label="Included" valueKey={allowanceKey(allowance, "included")} value={allowance.included} />

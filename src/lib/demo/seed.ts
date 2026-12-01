@@ -17,7 +17,6 @@ import {
   createDemoAlerts,
   DEMO_USER_EMAIL,
   ensureDemoUser,
-  markDemoAlertsSent,
   publishDemoProjectPage,
   resetDemoWorkspace,
   resolveMembers,
@@ -99,9 +98,10 @@ export async function seedDemoWorkspace(
   await createDemoAlerts(admin, { workspaceId: workspace.id, userId });
   input.print(`Connected ${connections.length} simulated providers. Replaying ${DEMO_HISTORY_DAYS} days of history...`);
 
+  const live = createJobDeps();
   await replayHistory({
     // The live job wiring, with every clock (the jobs' and the adapters') reading the replay clock.
-    ...replayClock(createJobDeps(), first.at),
+    ...replayClock(live, first.at),
     workspaceId: workspace.id,
     connectionIds: connections.map((connection) => connection.id),
     steps,
@@ -112,7 +112,7 @@ export async function seedDemoWorkspace(
       }
     },
   });
-  await markDemoAlertsSent(admin, { workspaceId: workspace.id, at: new Date() });
+  await live.store.markAlertsDispatched(workspace.id, new Date());
 
   const pagePath = await publishDemoProjectPage(admin, { workspaceId: workspace.id, workspaceSlug: workspace.slug, userId });
   return { workspace: { id: workspace.id, slug: workspace.slug }, connections, members, pagePath };

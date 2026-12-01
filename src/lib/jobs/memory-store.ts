@@ -29,9 +29,11 @@ import {
 
 /*
  * In-memory JobStore for unit tests only. It mirrors the database rules the engine relies on:
- * one open sync per connection, claim semantics of claim_sync_jobs and claim_webhook_jobs, the
- * snapshot and event unique keys, workspace scoping, the retention predicates, and the webhook
- * delivery rules of record_webhook_delivery and list_webhook_targets. Never imported by app code.
+ * one open sync per connection, one open sample data build per workspace, claim semantics of
+ * claim_sync_jobs (with its hold on a workspace whose sample data is being built) and
+ * claim_webhook_jobs, the snapshot and event unique keys, workspace scoping, the retention
+ * predicates, and the webhook delivery rules of record_webhook_delivery and list_webhook_targets.
+ * Never imported by app code.
  */
 
 export type MemoryConnection = Tables<"connections">;
@@ -53,6 +55,10 @@ export type MemoryWebhookDelivery = Omit<Tables<"webhook_deliveries">, "outcome"
 
 function isOpenSync(job: MemoryJob, connectionId: string): boolean {
   return job.kind === "sync" && job.connection_id === connectionId && (job.status === "queued" || job.status === "running");
+}
+
+function isOpenSampleDataBuild(job: MemoryJob, workspaceId: string): boolean {
+  return job.kind === "sample_data" && job.workspace_id === workspaceId && (job.status === "queued" || job.status === "running");
 }
 
 export class MemoryJobStore implements JobStore {
@@ -80,6 +86,8 @@ export class MemoryJobStore implements JobStore {
   supportRateLimitCounters: Array<{ key: string; window_start: string; count: number }> = [];
   supportAttachments: Array<{ id: string; object_name: string; message_id: string | null; created_at: string }> = [];
   supportObjects: Array<{ name: string; created_at: string }> = [];
+  /** workspace id -> sample_data_requests.requested_at (#676). */
+  sampleDataRequests = new Map<string, Date>();
 
   constructor(private readonly now: () => Date) {}
 
@@ -222,7 +230,10 @@ export class MemoryJobStore implements JobStore {
   }
 
   async claimJobs(limit: number, leaseSeconds: number): Promise<ClaimedJob[]> {
-    return this.#claim((job) => job.kind !== "webhook", limit, leaseSeconds);
+    // A workspace's other jobs wait while its sample data build is open (#676).
+    const held = ({ kind, workspace_id: workspaceId }: MemoryJob) =>
+      kind !== "sample_data" && workspaceId !== null && this.jobs.some((other) => isOpenSampleDataBuild(other, workspaceId));
+    return this.#claim((job) => job.kind !== "webhook" && !held(job), limit, leaseSeconds);
   }
 
   async claimWebhookJobs(limit: number, leaseSeconds: number): Promise<ClaimedJob[]> {
@@ -741,6 +752,49 @@ export class MemoryJobStore implements JobStore {
     );
     this.supportObjects = this.supportObjects.filter((object) => !doomed.has(object.name));
     return doomed.size;
+  }
+
+  async enqueueSampleDataBuild(workspaceId: string, requestedAt: Date): Promise<boolean> {
+    const open = this.jobs.find((job) => isOpenSampleDataBuild(job, workspaceId));
+    if (open === undefined) this.jobs.push(this.newJob({ workspace_id: workspaceId, connection_id: null, kind: "sample_data" }));
+    else if (open.attempts > 0) return false;
+    this.sampleDataRequests.set(workspaceId, requestedAt);
+    return true;
+  }
+
+  async loadSampleDataRequest(workspaceId: string): Promise<Date | null> {
+    return this.sampleDataRequests.get(workspaceId) ?? null;
+  }
+
+  async finishSampleDataBuild(workspaceId: string): Promise<void> {
+    this.sampleDataRequests.delete(workspaceId);
+  }
+
+  async listSimulatedConnectionIds(workspaceId: string): Promise<string[]> {
+    return this.connections
+      .filter((row) => row.workspace_id === workspaceId && row.status === "active" && isSimulatedConnection(row))
+      .map((row) => row.id);
+  }
+
+  async hasRunningSync(workspaceId: string, at: Date): Promise<boolean> {
+    return this.jobs.some(
+      (job) =>
+        job.kind === "sync" &&
+        job.workspace_id === workspaceId &&
+        job.status === "running" &&
+        job.locked_until !== null &&
+        Date.parse(job.locked_until) > at.getTime(),
+    );
+  }
+
+  async clearSyncCursors(workspaceId: string, connectionIds: readonly string[]): Promise<void> {
+    for (const account of this.accounts) {
+      if (account.workspace_id === workspaceId && connectionIds.includes(account.connection_id)) account.sync_cursor = null;
+    }
+  }
+
+  async markAlertsDispatched(workspaceId: string): Promise<void> {
+    this.undispatchedAlertWorkspaces = this.undispatchedAlertWorkspaces.filter((id) => id !== workspaceId);
   }
 
   #toSnapshotInput(row: MemorySnapshot): SummarySnapshot {

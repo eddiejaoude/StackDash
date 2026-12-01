@@ -267,9 +267,9 @@ It is for local use only: the app refuses it on a Vercel production deployment.
 2. In your workspace, open **Connections** and connect several providers from the catalog, for
    example Vercel, Stripe, and Resend. Each one approves at once and fills the last 30 minutes.
    Or, in a workspace with nothing connected, select **Explore with sample data** on the empty
-   timeline: it connects every simulated provider to that workspace and replays the current week
-   and the day before it in one step, so the timeline and dashboard have data at once.
-   Only owners and admins see it, and only while the flag is on.
+   timeline: it connects every simulated provider to that workspace and queues three weeks of
+   history, which the next `npm run jobs:tick` builds in a few seconds while the open timeline
+   and dashboard fill in. Only owners and admins see it, and only while the flag is on.
 3. Keep the data coming:
 
    ```bash

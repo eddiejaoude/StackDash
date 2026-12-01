@@ -165,6 +165,10 @@ export type RecordWebhookDeliveryInput = Readonly<{
 // accounts in app code; this rule also lets anyone park a connection by hand the same way.
 export const PARKED_SYNC_AFTER_MS = 24 * 60 * 60_000;
 
+// The simulated connections a sample data build replays (#676): one per simulated provider in the
+// registry, plus any connected by hand since. Far above either.
+const SIMULATED_CONNECTION_LIMIT = 100;
+
 export interface JobStore {
   /** Queues a sync for every due connection (see enqueue_due_syncs). Returns how many were queued. */
   enqueueDueSyncs(limit: number): Promise<number>;
@@ -183,7 +187,11 @@ export interface JobStore {
   /** Queues the instance-wide retention job once per dedupe key. */
   enqueueRetention(dedupeKey: string): Promise<boolean>;
 
-  /** Claims due jobs of every kind but `webhook`, oldest first (claim_sync_jobs), leased for `leaseSeconds`. */
+  /**
+   * Claims due jobs of every kind but `webhook`, oldest first (claim_sync_jobs), leased for
+   * `leaseSeconds`. While a workspace's `sample_data` build is queued or running, every other job
+   * of that workspace is held back (#676).
+   */
   claimJobs(limit: number, leaseSeconds: number): Promise<ClaimedJob[]>;
   /**
    * Claims due `webhook` jobs, oldest first (claim_webhook_jobs): a claim of their own, so neither a
@@ -297,6 +305,31 @@ export interface JobStore {
   purgeStagedSupportAttachments(before: Date, limit: number): Promise<number>;
   /** Deletes up to `limit` support-attachments objects created before `before` that no row names. */
   purgeOrphanedSupportObjects(before: Date, limit: number): Promise<number>;
+
+  /**
+   * Queues the workspace's `sample_data` build and stores `requestedAt`, the instant its replay
+   * ends, in one step (enqueue_sample_data_build, #676). A build already queued and not attempted
+   * yet takes `requestedAt` instead of a second build. False, changing nothing, once the open
+   * build has been attempted.
+   */
+  enqueueSampleDataBuild(workspaceId: string, requestedAt: Date): Promise<boolean>;
+  /** When the workspace's sample data was asked for, or null when no build is waiting for it. */
+  loadSampleDataRequest(workspaceId: string): Promise<Date | null>;
+  /** Deletes the workspace's sample data request once its build is done. */
+  finishSampleDataBuild(workspaceId: string): Promise<void>;
+  /** Ids of the workspace's active connections the simulator made (`granted_scopes` holds SIMULATED_SCOPE). */
+  listSimulatedConnectionIds(workspaceId: string): Promise<string[]>;
+  /** Whether a `sync` job of the workspace is running on a lease that is still held at `at`. */
+  hasRunningSync(workspaceId: string, at: Date): Promise<boolean>;
+  /** Clears the sync cursor of every account of these connections, so each one's next sync starts afresh. */
+  clearSyncCursors(workspaceId: string, connectionIds: readonly string[]): Promise<void>;
+  /**
+   * Marks every alert of the workspace not dispatched yet as dispatched at `at` (#152), the way the
+   * alert delivery migration treats alerts recorded before delivery existed. A replayed history's
+   * alerts are history: without this the next tick emails them all as one "N thresholds were
+   * crossed" message.
+   */
+  markAlertsDispatched(workspaceId: string, at: Date): Promise<void>;
 }
 
 // Errors carry the operation and the Postgres code only, never row data.
@@ -875,5 +908,69 @@ export function createSupabaseJobStore(): JobStore {
     purgeStagedSupportAttachments: purgeStagedAttachments,
 
     purgeOrphanedSupportObjects: purgeOrphanedObjects,
+
+    async enqueueSampleDataBuild(workspaceId, requestedAt) {
+      const { data, error } = await db.rpc("enqueue_sample_data_build", {
+        p_workspace_id: workspaceId,
+        p_requested_at: requestedAt.toISOString(),
+      });
+      if (error) throw failure("enqueue_sample_data_build", error);
+      return data;
+    },
+
+    async loadSampleDataRequest(workspaceId) {
+      const { data, error } = await db.from("sample_data_requests").select("requested_at").eq("workspace_id", workspaceId).maybeSingle();
+      if (error) throw failure("sample data request read", error);
+      return data === null ? null : new Date(data.requested_at);
+    },
+
+    async finishSampleDataBuild(workspaceId) {
+      const { error } = await db.from("sample_data_requests").delete().eq("workspace_id", workspaceId);
+      if (error) throw failure("sample data request delete", error);
+    },
+
+    async listSimulatedConnectionIds(workspaceId) {
+      const { data, error } = await db
+        .from("connections")
+        .select("id")
+        .eq("workspace_id", workspaceId)
+        .eq("status", "active")
+        .contains("granted_scopes", [SIMULATED_SCOPE])
+        .order("created_at")
+        .limit(SIMULATED_CONNECTION_LIMIT);
+      if (error) throw failure("simulated connections read", error);
+      return data.map((row) => row.id);
+    },
+
+    async hasRunningSync(workspaceId, at) {
+      const { count, error } = await db
+        .from("sync_jobs")
+        .select("id", { count: "exact", head: true })
+        .eq("workspace_id", workspaceId)
+        .eq("kind", "sync")
+        .eq("status", "running")
+        .gt("locked_until", at.toISOString());
+      if (error) throw failure("running syncs read", error);
+      return (count ?? 0) > 0;
+    },
+
+    async clearSyncCursors(workspaceId, connectionIds) {
+      if (connectionIds.length === 0) return;
+      const { error } = await db
+        .from("external_accounts")
+        .update({ sync_cursor: null })
+        .eq("workspace_id", workspaceId)
+        .in("connection_id", [...connectionIds]);
+      if (error) throw failure("cursor reset", error);
+    },
+
+    async markAlertsDispatched(workspaceId, at) {
+      const { error } = await db
+        .from("triggered_alerts")
+        .update({ dispatched_at: at.toISOString() })
+        .eq("workspace_id", workspaceId)
+        .is("dispatched_at", null);
+      if (error) throw failure("alerts dispatched update", error);
+    },
   };
 }

@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { SIMULATE_PROVIDERS_ENV } from "@/lib/adapters/simulated";
 import { DAY_MS, SLOT_MS } from "@/lib/adapters/simulated/simulation";
-import { headlineWindows } from "@/lib/dashboard/headline";
 import { isLoopbackUrl } from "@/lib/env";
 import { dailySummaryJobKey, runDailySummaryJob } from "@/lib/jobs/daily-summary";
 import { utcDate } from "@/lib/jobs/ingest";
@@ -20,6 +19,14 @@ import { londonDayStart } from "@/lib/timeline/query";
  */
 
 export const DEMO_HISTORY_DAYS = 90;
+
+/**
+ * The London days "Explore with sample data" (#257, #676) replays before the present, in its
+ * queued `sample_data` job. Three weeks: anomaly detection's 14 day window is full from the 15th
+ * day on, each metric has far more than MIN_PROJECTION_DAYS of readings, and the headline's week to
+ * date has the previous week, and the week before it, to compare with.
+ */
+export const SAMPLE_DATA_HISTORY_DAYS = 21;
 
 /**
  * Why a demo command (`npm run demo`, `npm run demo:seed`, `npm run demo:event`) must not run
@@ -79,19 +86,6 @@ export function historySteps(now: Date, days: number = DEMO_HISTORY_DAYS): Histo
   }
   steps.push({ at: now, summaryDate: null });
   return steps;
-}
-
-/**
- * How many London days `historySteps` must replay so the dashboard headline's week to date (#173,
- * UTC, Monday first) has figures: every day since the week started, plus the day before it, whose
- * reading of each running billing period total is what the window's first day is measured from
- * (without it, that day's change would span the window edge and leave every provider
- * unavailable). 1 on a Monday, 7 on a Sunday. When London is already on the next day (the first
- * hour of a summer day), one more day is counted, so no UTC day is missed.
- */
-export function headlineWeekDays(now: Date): number {
-  const weekStart = Date.parse(`${headlineWindows("week", now).current.start}T00:00:00Z`);
-  return Math.round((Date.parse(`${londonDate(now)}T00:00:00Z`) - weekStart) / DAY_MS) + 1;
 }
 
 /**

@@ -6,6 +6,7 @@ import { ScopeFilter } from "@/components/filters/scope-filter";
 import { buttonClass } from "@/components/ui/button";
 import { LiveRegion } from "@/components/ui/live-region";
 import {
+  allowancesToWatch,
   hasSimulatedSource,
   type CurrencyAmounts,
   type DashboardView as View,
@@ -19,6 +20,7 @@ import type { ScopeFilters, ScopeOptions } from "@/lib/filters/scope";
 import { providerName } from "@/lib/providers";
 import { amountValues } from "@/lib/realtime/arrivals";
 
+import { AllowancesToWatch } from "./allowances-to-watch";
 import { ArrivalCard } from "./arrival-values";
 import { CurrencyAmountsList } from "./currency-amounts";
 import { LinkPendingLabel } from "./link-pending";
@@ -39,6 +41,9 @@ function Section({ title, description, children }: { title: string; description?
     </section>
   );
 }
+
+/** Beside the spend totals when they hold more than one currency (#675). */
+const MIXED_CURRENCY_NOTE = "Each currency is shown on its own. StackDash never converts or adds amounts across currencies.";
 
 type MoneyGroup = "spend" | "revenue";
 
@@ -358,6 +363,7 @@ export function DashboardView({
   const count = view.byProvider.length;
   const shown = count === 0 ? "Showing no connections" : `Showing ${count} ${count === 1 ? "connection" : "connections"}`;
   const hasRevenue = view.revenue.length > 0;
+  const watched = allowancesToWatch(view.byProvider);
   return (
     <>
       <ScopeFilter
@@ -370,11 +376,20 @@ export function DashboardView({
 
       {whatChanged}
 
+      {/* Before the headline, so at 1366 by 900 the allowances nearest their limit are above the
+          fold (#675); each one is also listed, unchanged, in its provider card under By provider.
+          No description, because one more line pushes the cards' last line below that fold. */}
+      {watched.length === 0 ? null : (
+        <Section title="Allowances closest to their limit">
+          <AllowancesToWatch entries={watched} quotaProjections={projections.quotas} now={now} markSimulated={markSimulated} />
+        </Section>
+      )}
+
       {headline}
 
       {/* The billing period totals, with revenue sharing the row on wide screens. */}
       <div className={hasRevenue ? "grid gap-x-6 xl:grid-cols-[2fr_1fr]" : undefined}>
-        <Section title="Spending this billing period">
+        <Section title="Spending this billing period" {...(view.totals.length > 1 ? { description: MIXED_CURRENCY_NOTE } : {})}>
           {view.totals.length === 0 ? (
             <p className="text-sm text-muted">
               No spend has been reported for the current billing period yet. Values appear after the next sync.
