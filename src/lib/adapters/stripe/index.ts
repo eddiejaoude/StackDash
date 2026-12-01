@@ -496,16 +496,19 @@ export function moneyMetrics(
   { backfillFrom, stoppedAtMs }: MoneyCoverage = {},
 ): AdapterMetric[] {
   const complete = (start: Date) => stoppedAtMs === undefined || start.getTime() > stoppedAtMs;
-  const windows = metricWindows(now).filter((window) => complete(window.start));
-  const perWindow = windows.map((window) => ({ window, totals: totalsByCurrency(transactions, window) }));
+  const allWindows = metricWindows(now).map((window) => ({ window, totals: totalsByCurrency(transactions, window) }));
   // A past day is a daily amount of this month's keys, so it needs this month's reading.
-  const days =
-    backfillFrom === undefined || !windows.some((window) => window.key === "month")
+  const allDays =
+    backfillFrom === undefined || !allWindows.some(({ window }) => window.key === "month" && complete(window.start))
       ? []
-      : pastDays(transactions, Date.parse(`${backfillFrom}T00:00:00.000Z`), now).filter((day) => complete(day.start));
+      : pastDays(transactions, Date.parse(`${backfillFrom}T00:00:00.000Z`), now);
   // A currency active in any window or past day gets every window, zero where nothing happened,
-  // so each past day has its key's live reading in the batch.
-  const currencies = [...new Set([...perWindow, ...days].flatMap(({ totals }) => [...totals.keys()]))].sort();
+  // so each past day has its key's live reading in the batch. A window or day the read stopped
+  // partway through still proves its currencies active, so they are taken before it is dropped:
+  // otherwise a currency's keys would come and go with where the page cap fell.
+  const currencies = [...new Set([...allWindows, ...allDays].flatMap(({ totals }) => [...totals.keys()]))].sort();
+  const perWindow = allWindows.filter(({ window }) => complete(window.start));
+  const days = allDays.filter((day) => complete(day.start));
   const provenance = { source: "provider_api", endpoint: BALANCE_TRANSACTIONS_URL } as const;
   const metrics: AdapterMetric[] = [];
 

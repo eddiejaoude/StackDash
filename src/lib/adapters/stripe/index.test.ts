@@ -488,10 +488,14 @@ describe("stripeAdapter.sync", () => {
     };
     const live = (metrics: readonly AdapterMetric[]) => metrics.filter((metric) => metric.forDate === undefined);
     const onDay = (metrics: readonly AdapterMetric[], forDate: string) => amounts(metrics.filter((metric) => metric.forDate === forDate));
-    const firstSync = async (balanceTransactions: Route) => {
+    // `later`: a sync after the first, which has no backfillFrom.
+    const firstSync = async (balanceTransactions: Route, later = false) => {
       const { fetch, calls } = fakeFetch({ "/v1/balance_transactions": balanceTransactions, "/v1/events": emptyList });
       const { ctx, logger } = context(fetch);
-      const result = await stripeAdapter.sync({ credential: credential(), externalAccountId: accountId, backfillFrom: backfill }, ctx);
+      const result = await stripeAdapter.sync(
+        { credential: credential(), externalAccountId: accountId, ...(later ? {} : { backfillFrom: backfill }) },
+        ctx,
+      );
       return { calls, logger, result };
     };
 
@@ -562,34 +566,54 @@ describe("stripeAdapter.sync", () => {
       expect(onDay(result.metrics, "2026-10-01")).toEqual({ "stripe.fees.month.gbp": 90, "stripe.revenue.month.gbp": 2500 });
     });
 
+    const monthOnly = { "stripe.fees.month.usd": 0, "stripe.revenue.month.usd": 900 };
     it.each([
-      { boundary: "the oldest read inside the previous month", oldest: "2026-10-21T12:00:00Z", firstDay: "2026-10-22" },
-      { boundary: "the oldest read one second before the month began", oldest: "2026-10-31T23:59:59Z", firstDay: "2026-11-01" },
-      { boundary: "the oldest read at the month's first second", oldest: "2026-11-01T00:00:00Z", firstDay: null },
-    ])("at the page cap states only the days after the oldest transaction read, and the windows it covers ($boundary)", async ({ oldest, firstDay }) => {
-      let page = 0;
-      // Nine pages of today's charges, then the oldest; every page says there is more.
-      const pages: Route = () => {
-        page += 1;
-        const item = page < 10 ? charge(`txn_today_${page}`, new Date(now.getTime() - page * 60_000).toISOString(), 100) : charge("txn_oldest", oldest, 100);
-        return Response.json({ object: "list", data: [item], has_more: true });
-      };
-      const { calls, logger, result } = await firstSync(pages);
+      { boundary: "the oldest read inside the previous month", oldest: "2026-10-21T12:00:00Z", firstDay: "2026-10-22", liveAmounts: monthOnly },
+      { boundary: "the oldest read one second before the month began", oldest: "2026-10-31T23:59:59Z", firstDay: "2026-11-01", liveAmounts: monthOnly },
+      // This month is not whole, and a past day needs this month's reading: nothing is stated.
+      { boundary: "the oldest read at the month's first second", oldest: "2026-11-01T00:00:00Z", firstDay: null, liveAmounts: {} },
+      {
+        boundary: "the oldest read before the last 30 days began",
+        oldest: "2026-09-20T12:00:00Z",
+        firstDay: "2026-09-21",
+        liveAmounts: { ...monthOnly, "stripe.fees.last_30_days.usd": 0, "stripe.revenue.last_30_days.usd": 900 },
+      },
+      {
+        // The last 30 days and that day are dropped, but the oldest's currency still gets this month's keys at zero.
+        boundary: "a currency read only in a window left out",
+        oldest: "2026-10-21T12:00:00Z",
+        currency: "eur",
+        firstDay: "2026-10-22",
+        liveAmounts: { ...monthOnly, "stripe.fees.month.eur": 0, "stripe.revenue.month.eur": 0 },
+      },
+      // A later sync, without backfillFrom: the same rule, with no past days.
+      { boundary: "a later sync", oldest: "2026-10-21T12:00:00Z", later: true, firstDay: null, liveAmounts: monthOnly },
+    ])(
+      "at the page cap states only the days after the oldest transaction read, and the windows it covers ($boundary)",
+      async ({ oldest, currency = "usd", later = false, firstDay, liveAmounts }) => {
+        const from = later ? undefined : backfill;
+        let page = 0;
+        // Nine pages of today's charges, then the oldest; every page says there is more.
+        const pages: Route = () => {
+          page += 1;
+          const item =
+            page < 10 ? charge(`txn_today_${page}`, new Date(now.getTime() - page * 60_000).toISOString(), 100) : charge("txn_oldest", oldest, 100, currency);
+          return Response.json({ object: "list", data: [item], has_more: true });
+        };
+        const { calls, logger, result } = await firstSync(pages, later);
 
-      expect(calls.filter((call) => call.url.pathname === "/v1/balance_transactions")).toHaveLength(10);
-      expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.objectContaining({ oldestCreatedSeconds: seconds(oldest) }));
-      expect(checkSyncResult(stripeAdapter, accountId, result, { backfillFrom: backfill })).toEqual([]);
-      if (firstDay === null) {
-        // This month is not whole, and a past day needs this month's reading: nothing is stated.
-        expect(result.metrics).toEqual([]);
-        return;
-      }
-      // The last 30 days began before the oldest transaction read, so they are not whole either.
-      expect(amounts(live(result.metrics))).toEqual({ "stripe.fees.month.usd": 0, "stripe.revenue.month.usd": 900 });
-      const past = result.metrics.filter((metric) => metric.forDate !== undefined);
-      expect([...new Set(past.map((metric) => metric.forDate))]).toEqual(utcDates(firstDay, "2026-11-09"));
-      expect(past.every((metric) => "amountMinor" in metric && metric.amountMinor === 0)).toBe(true);
-    });
+        expect(calls.filter((call) => call.url.pathname === "/v1/balance_transactions")).toHaveLength(10);
+        expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.objectContaining({ oldestCreatedSeconds: seconds(oldest) }));
+        expect(checkSyncResult(stripeAdapter, accountId, result, from === undefined ? {} : { backfillFrom: from })).toEqual([]);
+        expect(amounts(live(result.metrics))).toEqual(liveAmounts);
+        const past = result.metrics.filter((metric) => metric.forDate !== undefined);
+        const dates = firstDay === null ? [] : utcDates(firstDay, "2026-11-09");
+        expect([...new Set(past.map((metric) => metric.forDate))]).toEqual(dates);
+        // Each stated day has every currency of this month's reading, at zero: only the oldest was before today.
+        const quietDay = Object.fromEntries(Object.keys(liveAmounts).filter((key) => key.includes(".month.")).map((key) => [key, 0]));
+        for (const date of dates) expect(onDay(past, date)).toEqual(quietDay);
+      },
+    );
 
     it("leaves out, and logs, the fees of a day whose fees net to a credit, keeping its revenue", async () => {
       const credit = { id: "txn_fee_credit", amount: 300, created: seconds("2026-10-15T10:00:00Z"), currency: "usd", fee_details: [], type: "stripe_fee" };
