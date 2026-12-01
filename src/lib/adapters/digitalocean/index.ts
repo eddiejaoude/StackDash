@@ -82,6 +82,9 @@ const OVERLAP_MS = 60 * 60 * 1000;
 // Billing Insights are built from nightly invoice items, so the latest whole day can lag; three
 // days back always holds the latest one published.
 const INSIGHTS_LOOKBACK_DAYS = 3;
+// One Billing Insights request covers at most 31 days, both ends included: `end_date` "must be
+// within 31 days of start_date" (DigitalOcean OpenAPI, billing/parameters.yml, `end_date`).
+const INSIGHTS_MAX_RANGE_DAYS = 31;
 const NAME_MAX = 100;
 const SKU_LABEL_MAX = 90;
 const INVOICE_PRODUCTS_SHOWN = 5;
@@ -621,41 +624,46 @@ export function skuSpendMetrics(
     }));
 }
 
-/** The latest day present in the data points and that day's exact total per SKU. */
-function latestDayTotals(points: readonly InsightsDataPoint[]): { day: Date; totals: Map<string, Decimal> } | undefined {
-  let latest: number | undefined;
+/** Each UTC day present in the data points, keyed by its start, with that day's exact total per SKU. */
+function totalsByDay(points: readonly InsightsDataPoint[]): Map<number, Map<string, Decimal>> {
+  const amounts = new Map<number, Map<string, Decimal[]>>();
   for (const point of points) {
-    const at = Date.parse(`${point.start_date}T00:00:00Z`);
-    if (latest === undefined || at > latest) latest = at;
+    const day = Date.parse(`${point.start_date}T00:00:00Z`);
+    const skus = amounts.get(day) ?? new Map<string, Decimal[]>();
+    amounts.set(day, skus);
+    const list = skus.get(point.sku);
+    if (list === undefined) skus.set(point.sku, [point.total_amount]);
+    else list.push(point.total_amount);
   }
-  if (latest === undefined) return undefined;
-  const day = latest;
-  const amounts = new Map<string, Decimal[]>();
-  for (const point of points) {
-    if (Date.parse(`${point.start_date}T00:00:00Z`) !== day) continue;
-    const list = amounts.get(point.sku) ?? [];
-    list.push(point.total_amount);
-    amounts.set(point.sku, list);
-  }
-  return { day: new Date(day), totals: new Map([...amounts].map(([sku, list]) => [sku, addDecimals(list)] as const)) };
+  return new Map(
+    [...amounts].map(([day, skus]) => [day, new Map([...skus].map(([sku, list]) => [sku, addDecimals(list)] as const))] as const),
+  );
 }
 
-async function syncInsights(
+function isoDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+type InsightsRead = { points: InsightsDataPoint[]; complete: boolean };
+
+/**
+ * The team's Billing Insights from `start` to `end` (UTC day starts, both included), up to
+ * MAX_PAGES pages. `complete` is false when the pages stopped at the cap, so some points of the
+ * range were not read; their order is not documented, so any day of the range may lack some.
+ */
+async function readInsights(
   ctx: OAuthContext,
   credential: OAuthCredential,
-  teamUuid: string,
-  externalAccountId: string,
-  now: Date,
-): Promise<AdapterMetric[]> {
-  const urn = `do:team:${teamUuid}`;
-  const end = startOfUtcDay(now.getTime()) - DAY_MS;
-  const start = end - (INSIGHTS_LOOKBACK_DAYS - 1) * DAY_MS;
+  urn: string,
+  start: number,
+  end: number,
+): Promise<InsightsRead> {
   // The URN's colons stay literal, as in the documentation's example; the team id was checked
   // against TEAM_ID, so nothing else can reach the path.
-  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-  const path = `/v2/billing/${urn}/insights/${day(start)}/${day(end)}`;
+  const path = `/v2/billing/${urn}/insights/${isoDay(start)}/${isoDay(end)}`;
   const points: InsightsDataPoint[] = [];
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
+  let complete = false;
+  for (let page = 1; page <= MAX_PAGES && !complete; page += 1) {
     const body = await apiGet(
       ctx,
       credential,
@@ -663,23 +671,100 @@ async function syncInsights(
       InsightsSchema,
     );
     points.push(...body.data_points);
-    if (body.current_page >= body.total_pages || body.data_points.length === 0) break;
-    if (page === MAX_PAGES) ctx.logger.warn("digitalocean.insights.page_cap_reached", { pages: MAX_PAGES });
+    complete = body.current_page >= body.total_pages || body.data_points.length === 0;
   }
+  if (!complete) ctx.logger.warn("digitalocean.insights.page_cap_reached", { pages: MAX_PAGES });
   const own = points.filter((point) => point.usage_team_urn === urn);
   if (own.length < points.length) {
     ctx.logger.warn("digitalocean.insights.other_team_points_skipped", { count: points.length - own.length });
   }
-  const latest = latestDayTotals(own);
-  if (latest === undefined) return [];
-  const metrics = skuSpendMetrics(latest.totals, latest.day, externalAccountId, now);
-  if (metrics.length < latest.totals.size) {
-    ctx.logger.warn("digitalocean.insights.skus_skipped", {
-      skus: latest.totals.size,
-      kept: metrics.length,
-      maxSkus: MAX_SKU_METRICS,
-    });
+  return { points: own, complete };
+}
+
+/**
+ * An account's first sync: Billing Insights from `from` to `end`, in ranges of at most
+ * INSIGHTS_MAX_RANGE_DAYS, newest first. Only complete ranges count: a range whose pages stopped
+ * at the cap states none of its days, since any of them may be missing SKUs. The newest range
+ * answers for Billing Insights as a whole, so its 404 is the gap the sync records; an older range's
+ * 404 loses only its own days. `newestComplete` says whether the newest range, which holds the
+ * live window, was read whole.
+ */
+async function readPastInsights(
+  ctx: OAuthContext,
+  credential: OAuthCredential,
+  urn: string,
+  from: number,
+  end: number,
+): Promise<{ points: InsightsDataPoint[]; newestComplete: boolean }> {
+  const points: InsightsDataPoint[] = [];
+  let newestComplete = false;
+  for (let rangeEnd = end; rangeEnd >= from; rangeEnd -= INSIGHTS_MAX_RANGE_DAYS * DAY_MS) {
+    const rangeStart = Math.max(from, rangeEnd - (INSIGHTS_MAX_RANGE_DAYS - 1) * DAY_MS);
+    const newest = rangeEnd === end;
+    let range: InsightsRead;
+    try {
+      range = await readInsights(ctx, credential, urn, rangeStart, rangeEnd);
+    } catch (error) {
+      if (newest || !(error instanceof InvalidResponseError && error.status === 404)) throw error;
+      ctx.logger.warn("digitalocean.insights.backfill_range_skipped", { start: isoDay(rangeStart), end: isoDay(rangeEnd), reason: "not_found" });
+      continue;
+    }
+    if (!range.complete) {
+      ctx.logger.warn("digitalocean.insights.backfill_range_skipped", { start: isoDay(rangeStart), end: isoDay(rangeEnd), reason: "page_cap" });
+      continue;
+    }
+    if (newest) newestComplete = true;
+    points.push(...range.points);
   }
+  return { points, newestComplete };
+}
+
+/**
+ * The latest day present in the last INSIGHTS_LOOKBACK_DAYS whole UTC days, as the live reading.
+ * On an account's first sync (`backfillFrom`), every earlier day from `backfillFrom` is also stated
+ * as a finished day (`forDate` the day after it), as the live sync on that day would have stored it
+ * (docs/adapters.md, "Past days on the first sync").
+ */
+async function syncInsights(
+  ctx: OAuthContext,
+  credential: OAuthCredential,
+  teamUuid: string,
+  externalAccountId: string,
+  now: Date,
+  backfillFrom: string | undefined,
+): Promise<AdapterMetric[]> {
+  const urn = `do:team:${teamUuid}`;
+  const end = startOfUtcDay(now.getTime()) - DAY_MS;
+  const liveStart = end - (INSIGHTS_LOOKBACK_DAYS - 1) * DAY_MS;
+  const past = backfillFrom === undefined ? undefined : await readPastInsights(ctx, credential, urn, Date.parse(`${backfillFrom}T00:00:00Z`), end);
+  // The newest range already holds the live window; read it on its own when there is no such
+  // range, or when that range stopped at the page cap.
+  const live =
+    past?.newestComplete === true
+      ? past.points.filter((point) => Date.parse(`${point.start_date}T00:00:00Z`) >= liveStart)
+      : (await readInsights(ctx, credential, urn, liveStart, end)).points;
+  const latest = [...totalsByDay(live)].reduce<readonly [number, Map<string, Decimal>] | undefined>(
+    (found, entry) => (found === undefined || entry[0] > found[0] ? entry : found),
+    undefined,
+  );
+  const metrics: AdapterMetric[] = [];
+  if (latest !== undefined) {
+    const [day, totals] = latest;
+    metrics.push(...skuSpendMetrics(totals, new Date(day), externalAccountId, now));
+    if (metrics.length < totals.size) {
+      ctx.logger.warn("digitalocean.insights.skus_skipped", { skus: totals.size, kept: metrics.length, maxSkus: MAX_SKU_METRICS });
+    }
+  }
+  if (past === undefined) return metrics;
+
+  let cappedDays = 0;
+  for (const [day, totals] of totalsByDay(past.points)) {
+    if (latest !== undefined && day >= latest[0]) continue;
+    const daily = skuSpendMetrics(totals, new Date(day), externalAccountId, now);
+    if (daily.length < totals.size) cappedDays += 1;
+    for (const metric of daily) metrics.push({ ...metric, forDate: isoDay(day + DAY_MS) });
+  }
+  if (cappedDays > 0) ctx.logger.warn("digitalocean.insights.backfill_skus_skipped", { days: cappedDays, maxSkus: MAX_SKU_METRICS });
   return metrics;
 }
 
@@ -1130,7 +1215,7 @@ export const digitaloceanAdapter: ProviderAdapter = {
   },
 
   // Requests run one after another: the limit is 250 requests a minute per token.
-  async sync({ credential, externalAccountId, cursor: rawCursor }: SyncInput, ctx): Promise<SyncResult> {
+  async sync({ credential, externalAccountId, cursor: rawCursor, backfillFrom }: SyncInput, ctx): Promise<SyncResult> {
     const teamUuid = readTeamUuid(credential);
     if (externalAccountId !== teamUuid) {
       throw new Error("DigitalOcean sync was handed an external account the credential does not cover");
@@ -1162,7 +1247,7 @@ export const digitaloceanAdapter: ProviderAdapter = {
 
     try {
       const daily = await readOrGap(
-        () => syncInsights(ctx, credential, teamUuid, externalAccountId, now),
+        () => syncInsights(ctx, credential, teamUuid, externalAccountId, now, backfillFrom),
         gaps,
         "billing:read",
         `${BILLING_REFUSED} (Billing Insights).`,
