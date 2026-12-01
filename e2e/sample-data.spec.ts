@@ -184,6 +184,9 @@ ownerTest.describe("sample data as the owner", () => {
       await connect.focus();
       await page.keyboard.press("Tab");
       await expect(sample).toBeFocused();
+      // The empty workspace's header counts nothing, with its live channel up (#692).
+      const indicator = page.getByRole("button", { name: /^Live updates/ });
+      await expect(indicator).toHaveAccessibleName("Live updates, 0 connected");
       // What the dashboard can project depends on the UTC day the history ends, which is now.
       const askedAt = new Date();
       await page.keyboard.press("Enter");
@@ -201,6 +204,21 @@ ownerTest.describe("sample data as the owner", () => {
       const building = page.getByRole("region", { name: "Events are on their way" });
       const status = building.getByRole("link", { name: "Check connection status" });
       await expect(status).toBeVisible();
+      // The header counts every provider the action connected as the timeline opens, with no reload
+      // (#692). Read once: the new connections also bring a live refresh, which would correct a
+      // stale header a moment later, and a retrying assertion would wait for that.
+      const headerAsOpened = await indicator.ariaSnapshot();
+      if (EVIDENCE) await page.screenshot({ path: "pr-evidence/after/sample-data-header-count-1280.png", animations: "disabled", style: HIDE_DEV_INDICATOR });
+      const { data: connected, error: connectedError } = await adminClient()
+        .from("connections")
+        .select("status")
+        .eq("workspace_id", workspace.id)
+        .limit(50);
+      if (connectedError) throw new Error(`Reading connections failed (code ${connectedError.code}).`);
+      expect(connected.length).toBeGreaterThan(1);
+      expect(connected.filter((connection) => connection.status !== "active")).toEqual([]);
+      expect(headerAsOpened).toBe(`- button "Live updates, ${connected.length} connected"`);
+      await expect(indicator.getByText(`${connected.length} connected`, { exact: true })).toBeVisible();
       const banner = page.getByRole("status", { name: "Sample data added" });
       await expect(banner).toHaveCount(0);
       await expectNoAxeViolations(page);
