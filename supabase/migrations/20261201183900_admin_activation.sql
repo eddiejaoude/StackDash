@@ -4,7 +4,7 @@
 --
 -- Security definer with an empty search_path, executable by the service role only. The app calls it
 -- from src/lib/data/admin.ts after requireSuperAdmin() has checked the signed-in user. It returns
--- aggregates only: counts and percentile durations, never an email, a name, or a user id.
+-- counts and percentile durations: no email, name, or user id.
 --
 -- Every milestone is already a timestamped row, so nothing new is recorded:
 --
@@ -23,7 +23,10 @@
 --
 -- Known gaps: a deleted connection or rule leaves no row, so it is not counted. A super admin who has
 -- not opened an admin page since super_admins was added has no row there yet and is counted. Someone
--- who signed up recently may still get there, so a short period reads low.
+-- who signed up recently may still get there, so a short period reads low. With one person reached,
+-- each percentile is that person's own time, and the same page's Workspaces panel lists personal
+-- workspaces newest first, so a super admin can tell whose time it is; with two, the 75th and 90th
+-- percentiles lie between their two times. Nothing is held back below a minimum number of people.
 
 create function public.admin_activation(p_days integer)
   returns table (
