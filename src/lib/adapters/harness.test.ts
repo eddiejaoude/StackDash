@@ -180,6 +180,12 @@ describe("checkAdapterDeclaration", () => {
       { eventTypes: [eventTypes[0], eventTypes[0]] },
       "event type example.signup is declared twice",
     ],
+    [
+      "a spend currency without the spending capability",
+      { spendCurrency: "USD", projectedSpend: [], capabilities: { ...exampleAdapter.capabilities, spending: false } },
+      "spendCurrency is declared but capabilities.spending is false",
+    ],
+    ["a lowercase spend currency", { spendCurrency: "usd" }, "spendCurrency usd must be an ISO 4217 code of three uppercase letters"],
     ["events without event types", { eventTypes: [] }, "capabilities.events is true but no event types are declared"],
     [
       "event types without the events capability",
@@ -579,6 +585,42 @@ describe("checkSyncResult", () => {
     ],
   ])("reports %s (boundary)", (_case, adapter, result, problems) => {
     expect(checkSyncResult(adapter, ACCOUNT, result)).toEqual(problems);
+  });
+});
+
+describe("checkSyncResult: a declared spend currency", () => {
+  const reading = (currency: string) => ({
+    metricKey: metricKeys.spendMonthToDate,
+    label: "Spend this month",
+    amountMinor: 4_500,
+    currency,
+    timeframe: { type: "period", start: new Date("2026-11-01T00:00:00.000Z"), end: NOW } as const,
+    externalAccountId: ACCOUNT,
+    retrievedAt: NOW,
+  });
+  const verified = (currency: string): AdapterMetric => ({
+    ...reading(currency),
+    kind: "verified_spend",
+    provenance: { source: "provider_api" },
+  });
+  const estimated = (currency: string): AdapterMetric => ({
+    ...reading(currency),
+    kind: "estimated_spend",
+    provenance: { source: "derived", pricingSource: "https://example.com/pricing" },
+  });
+
+  it("passes spend in the declared currency, and any currency when none is declared", () => {
+    expect(checkSyncResult(adapterWith({ spendCurrency: "USD" }), ACCOUNT, { metrics: [verified("USD")], events: [] })).toEqual([]);
+    expect(checkSyncResult(exampleAdapter, ACCOUNT, { metrics: [verified("EUR")], events: [] })).toEqual([]);
+  });
+
+  it.each([
+    ["verified_spend", verified],
+    ["estimated_spend", estimated],
+  ] as const)("reports %s in another currency (boundary)", (kind, metric) => {
+    expect(checkSyncResult(adapterWith({ spendCurrency: "USD" }), ACCOUNT, { metrics: [metric("EUR")], events: [] })).toEqual([
+      `metrics[0] is ${kind} in EUR but spendCurrency is USD`,
+    ]);
   });
 });
 

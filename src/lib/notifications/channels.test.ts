@@ -232,7 +232,7 @@ describe("generic webhook", () => {
   it("signs id, timestamp, and body as Standard Webhooks describe", () => {
     const secret = newSigningSecret();
     expect(secret).toMatch(/^whsec_[A-Za-z0-9+/]+=*$/);
-    const notice = testNotice("Acme", "Ops hook", links);
+    const notice = testNotice("Acme", { kind: "channel", name: "Ops hook" }, links);
     const request = channelRequest("webhook", { url: "https://hooks.example.com/a", signingSecret: secret }, notice, {
       now: () => new Date("2026-11-05T09:00:00.000Z"),
       newId: () => "fixed",
@@ -247,7 +247,7 @@ describe("generic webhook", () => {
   });
 
   it("does not sign Discord and Slack requests", () => {
-    const request = channelRequest("slack", { url: SLACK_URL }, testNotice("Acme", "Ops", links), {
+    const request = channelRequest("slack", { url: SLACK_URL }, testNotice("Acme", { kind: "channel", name: "Ops" }, links), {
       now: () => new Date(),
       newId: () => "x",
     });

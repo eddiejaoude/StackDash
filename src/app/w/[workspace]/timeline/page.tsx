@@ -124,6 +124,7 @@ async function TimelineContent({ params, searchParams }: PageProps<"/w/[workspac
       role={role}
       steps={checklistState.steps}
       afterDismissFocusId={HEADING_ID}
+      alertsOfferConnectionId={checklistState.alertsOfferConnectionId}
     />
   );
 

@@ -6,7 +6,7 @@ import { ProjectionNote } from "@/components/dashboard/value-meta";
 import { declaredProjectedSpend } from "@/lib/adapters/registry";
 import { liveProviderIds } from "@/lib/adapters/types";
 import { inScope, scopedItem } from "@/lib/alerts/evaluate";
-import { DEFAULT_CURRENCIES, minorUnitsToDecimalString, type AlertScope, type ProviderId } from "@/lib/alerts/rule-schema";
+import { DEFAULT_CURRENCIES, FALLBACK_CURRENCY, minorUnitsToDecimalString } from "@/lib/alerts/rule-schema";
 import { budgetProjectionText, projectSpend } from "@/lib/dashboard/projection";
 import {
   listAlertRuleChoices,
@@ -34,7 +34,17 @@ import { AddSuggestedAlerts } from "./add-suggested-alerts";
 import { AlertDelivery } from "./alert-delivery";
 import { DeniedReason } from "./form-controls";
 import { FragmentHeading } from "./fragment-heading";
-import { defaultBudgetValues, defaultRuleValues, formatMinorAmount, ruleToFormValues, type AlertFormOptions } from "./labels";
+import {
+  defaultBudgetValues,
+  defaultRuleValues,
+  formatMinorAmount,
+  ruleChoiceLabel,
+  ruleSummary,
+  ruleToFormValues,
+  scopeLabel,
+  type AlertFormOptions,
+  type RuleLookups,
+} from "./labels";
 import { BudgetListItem, NewBudget, NewRule, RuleListItem } from "./list-items";
 
 /**
@@ -44,14 +54,6 @@ import { BudgetListItem, NewBudget, NewRule, RuleListItem } from "./list-items";
 
 const RULES_HEADING_ID = ALERT_SETTINGS_IDS.rules;
 const BUDGETS_HEADING_ID = ALERT_SETTINGS_IDS.budgets;
-const FALLBACK_CURRENCY = "USD";
-
-type Scoped = {
-  scope: AlertScope;
-  provider: ProviderId | null;
-  project_id: string | null;
-  connection_id: string | null;
-};
 
 export async function AlertSettings({
   workspace,
@@ -101,48 +103,16 @@ export async function AlertSettings({
     );
   }
 
-  const projectNames = new Map(targets.projects.map((project) => [project.id, project.name]));
   const connectionsById = new Map(targets.connections.map((connection) => [connection.id, connection]));
   const budgetsById = new Map(budgetOptions.map((budget) => [budget.id, budget]));
-  const metricLabels = new Map(metrics.map((metric) => [metric.metricKey, metric.label]));
   const connectionLabel = (connection: ConnectionOption) =>
     `${connection.display_name} (${PROVIDER_NAMES[connection.provider]})`;
-
-  function scopeLabel(item: Scoped): string {
-    switch (item.scope) {
-      case "workspace":
-        return "the whole workspace";
-      case "provider":
-        return item.provider === null ? "one provider" : PROVIDER_NAMES[item.provider];
-      case "project": {
-        const name = item.project_id === null ? undefined : projectNames.get(item.project_id);
-        return name === undefined ? "one project" : `the project ${name}`;
-      }
-      case "connection": {
-        const connection = item.connection_id === null ? undefined : connectionsById.get(item.connection_id);
-        return connection === undefined ? "one connection" : `the connection ${connectionLabel(connection)}`;
-      }
-    }
-  }
-
-  function ruleSummary(rule: AlertRule): string {
-    const percent = `${rule.threshold_percent ?? 0}%`;
-    switch (rule.kind) {
-      case "allowance_percent": {
-        const metric =
-          rule.metric_key === null ? "every allowance" : (metricLabels.get(rule.metric_key) ?? "one allowance");
-        return `Alert at ${percent} of ${metric}`;
-      }
-      case "spend_amount":
-        return rule.threshold_amount_minor === null || rule.currency === null
-          ? "Alert when spend reaches an amount"
-          : `Alert when spend reaches ${formatMinorAmount(rule.threshold_amount_minor, rule.currency)}`;
-      case "budget_percent": {
-        const budget = rule.budget_id === null ? undefined : budgetsById.get(rule.budget_id);
-        return budget === undefined ? `Alert at ${percent} of a budget` : `Alert at ${percent} of the ${budget.name} budget`;
-      }
-    }
-  }
+  const lookups: RuleLookups = {
+    projectNames: new Map(targets.projects.map((project) => [project.id, project.name])),
+    connectionLabels: new Map(targets.connections.map((connection) => [connection.id, connectionLabel(connection)])),
+    metricLabels: new Map(metrics.map((metric) => [metric.metricKey, metric.label])),
+    budgetNames: new Map(budgetOptions.map((budget) => [budget.id, budget.name])),
+  };
 
   function ruleDetail(rule: AlertRule): string | null {
     if (rule.kind === "spend_amount" && rule.currency !== null) {
@@ -262,8 +232,8 @@ export async function AlertSettings({
               <RuleListItem
                 key={rule.id}
                 ruleId={rule.id}
-                summary={ruleSummary(rule)}
-                scopeLabel={scopeLabel(rule)}
+                summary={ruleSummary(rule, lookups)}
+                scopeLabel={scopeLabel(rule, lookups)}
                 detail={ruleDetail(rule)}
                 paused={rule.paused}
                 manage={canManage ? { options, values: ruleToFormValues(rule, defaultCurrency) } : null}
@@ -342,7 +312,7 @@ export async function AlertSettings({
                 budgetId={budget.id}
                 name={budget.name}
                 amountLabel={formatMinorAmount(budget.amount_minor, budget.currency)}
-                scopeLabel={scopeLabel(budget)}
+                scopeLabel={scopeLabel(budget, lookups)}
                 projection={budgetProjection(budget)}
                 manage={
                   canManage
@@ -418,7 +388,7 @@ export async function AlertSettings({
         workspace={workspace}
         role={role}
         userId={userId}
-        ruleOptions={ruleChoices.map((rule) => ({ value: rule.id, label: `${ruleSummary(rule)}, for ${scopeLabel(rule)}` }))}
+        ruleOptions={ruleChoices.map((rule) => ({ value: rule.id, label: ruleChoiceLabel(rule, lookups) }))}
       />
     </>
   );

@@ -212,7 +212,7 @@ describe("isProviderSimulationEnabled", () => {
 });
 
 describe("simulated adapter declarations", () => {
-  it.each(liveProviderIds)("%s mirrors the real adapter's id, event types, achievements, daily signup totals, projections, beta, and capabilities", (id) => {
+  it.each(liveProviderIds)("%s mirrors the real adapter's id, event types, achievements, daily signup totals, projections, spend currency, beta, and capabilities", (id) => {
     const simulated = simulatedAdapters[id];
     expect(simulated.id).toBe(REAL[id].id);
     expect(simulated.displayName).toBe(REAL[id].displayName);
@@ -221,6 +221,7 @@ describe("simulated adapter declarations", () => {
     expect(simulated.achievements).toBe(REAL[id].achievements);
     expect(simulated.signupDailyTotals).toBe(REAL[id].signupDailyTotals);
     expect(simulated.projectedSpend).toBe(REAL[id].projectedSpend);
+    expect(simulated.spendCurrency).toBe(REAL[id].spendCurrency);
     expect(simulated.beta).toBe(REAL[id].beta);
     expect(simulated.capabilities).toBe(REAL[id].capabilities);
     expect(simulated.pollIntervalSeconds).toBe(60);

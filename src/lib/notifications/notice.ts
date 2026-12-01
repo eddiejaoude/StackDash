@@ -239,13 +239,19 @@ export function digestNotice(content: DigestContent, links: WorkspaceLinks): Not
   };
 }
 
-/** The "Send test message" body: proves the channel works without claiming anything crossed. */
-export function testNotice(workspaceName: string, destinationName: string, links: WorkspaceLinks): Notice {
+/** What a test message checks: one channel, by its name, or the member's own alert emails. */
+export type TestTarget = Readonly<{ kind: "channel"; name: string }> | Readonly<{ kind: "email" }>;
+
+/** The test message body: proves the channel or the email works without claiming anything crossed. */
+export function testNotice(workspaceName: string, target: TestTarget, links: WorkspaceLinks): Notice {
   return {
     type: "test",
     workspaceName,
     subject: `Test message from StackDash for ${workspaceName}`,
-    intro: `This is a test message for the channel ${destinationName}. Alerts and digests for ${workspaceName} will arrive here. Nothing needs doing.`,
+    intro:
+      target.kind === "channel"
+        ? `This is a test message for the channel ${target.name}. Alerts and digests for ${workspaceName} will arrive here. Nothing needs doing.`
+        : `This is a test message for your alert emails. Alert emails for ${workspaceName} will arrive at this address. Nothing needs doing.`,
     sections: [],
     links: [{ label: "Open the alerts page", url: links.alerts }],
     alerts: [],

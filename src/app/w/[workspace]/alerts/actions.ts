@@ -4,9 +4,12 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { refresh } from "next/cache";
+import { headers } from "next/headers";
 import { unstable_rethrow } from "next/navigation";
 import { z } from "zod";
 
+import { declaredCapabilities, declaredSpendCurrency } from "@/lib/adapters/registry";
+import { connectAlertOffer } from "@/lib/alerts/connect-offer";
 import {
   alertRuleInputSchema,
   budgetInputSchema,
@@ -21,6 +24,8 @@ import {
   findForeignTargets,
   insertAlertRule,
   insertSuggestedAllowanceRules,
+  insertSuggestedSpendRule,
+  listAlertRuleChoices,
   setAlertRulePaused,
   updateAlertRule,
 } from "@/lib/data/alert-rules";
@@ -30,7 +35,8 @@ import {
   setAnomalyDetectionEnabled,
   unmuteAnomalyMetric,
 } from "@/lib/data/anomalies";
-import { deleteBudget as deleteBudgetRow, insertBudget, updateBudget } from "@/lib/data/budgets";
+import { deleteBudget as deleteBudgetRow, insertBudget, listBudgetOptions, updateBudget } from "@/lib/data/budgets";
+import { getConnection } from "@/lib/data/connections";
 import {
   createDestination,
   deleteDestination,
@@ -39,12 +45,13 @@ import {
   updateDestination,
   updateDestinationHealth,
 } from "@/lib/data/notification-destinations";
-import { saveEmailFrequency } from "@/lib/data/notification-preferences";
+import { DEFAULT_EMAIL_FREQUENCY, getSavedEmailFrequency, saveEmailFrequency } from "@/lib/data/notification-preferences";
 import {
   acknowledgeAllTriggeredAlerts,
   acknowledgeTriggeredAlert,
   countUnacknowledgedAlerts,
 } from "@/lib/data/triggered-alerts";
+import { EmailSendError, emailTransportFromEnv } from "@/lib/email/send";
 import { logError } from "@/lib/log/logger";
 import {
   channelRequest,
@@ -55,9 +62,12 @@ import {
   postToChannel,
   urlPolicyFromEnv,
 } from "@/lib/notifications/channels";
-import { messageOrigin, workspaceLinks } from "@/lib/notifications/links";
+import { renderNoticeEmail } from "@/lib/notifications/email";
+import { emailPreferenceUrl, messageOrigin, unsubscribeUrls, workspaceLinks } from "@/lib/notifications/links";
 import { DESTINATION_KINDS, DIGEST_FREQUENCIES, EMAIL_FREQUENCIES } from "@/lib/notifications/model";
 import { testNotice } from "@/lib/notifications/notice";
+import { unsubscribeToken } from "@/lib/notifications/unsubscribe";
+import { countAttempt, retryWait, type AttemptLimit } from "@/lib/rate-limit/attempts";
 import { Constants } from "@/lib/supabase/database.types";
 import { requireWorkspaceAction } from "@/lib/workspaces/access";
 import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions";
@@ -71,10 +81,17 @@ import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions
 
 export type AlertActionResult =
   // signingSecret: a new generic webhook's secret, shown once and never stored in the clear.
-  | { ok: true; signingSecret?: string }
+  // destinationId: the channel just added, so its test button can follow the form.
+  | { ok: true; signingSecret?: string; destinationId?: string }
   | AlertActionFailure;
 
 export type AlertActionFailure = { ok: false; fieldErrors?: Record<string, string>; message: string; referenceId?: string };
+
+/** How many rules the alerts offer at connect added: 0 when it was unticked, or they already existed. */
+export type ConnectAlertsResult = { ok: true; added: number } | AlertActionFailure;
+
+/** `turnedOn`: the test turned the member's alert emails from off to "As each alert happens". */
+export type EmailTestResult = { ok: true; turnedOn: boolean } | AlertActionFailure;
 
 /** How many alerts "Acknowledge all" acknowledged, and how many are still unacknowledged after it. */
 export type AcknowledgeAllResult = { ok: true; acknowledged: number; remaining: number } | AlertActionFailure;
@@ -101,7 +118,7 @@ const suggestionSchema = z
   .object({ workspace: workspaceField, provider: z.enum(Constants.public.Enums.provider_id) })
   .strict();
 
-function fieldFailure(subject: string, fieldErrors: Record<string, string>): AlertActionResult {
+function fieldFailure(subject: string, fieldErrors: Record<string, string>): AlertActionFailure {
   const count = Object.keys(fieldErrors).length;
   return {
     ok: false,
@@ -110,7 +127,7 @@ function fieldFailure(subject: string, fieldErrors: Record<string, string>): Ale
   };
 }
 
-function validationFailure(subject: string, error: z.ZodError, fields: readonly string[]): AlertActionResult {
+function validationFailure(subject: string, error: z.ZodError, fields: readonly string[]): AlertActionFailure {
   const { fieldErrors, formError } = fieldErrorsFrom(error, fields);
   if (formError || Object.keys(fieldErrors).length === 0) return { ok: false, message: OUT_OF_DATE };
   return fieldFailure(subject, fieldErrors);
@@ -214,6 +231,71 @@ export async function addSuggestedAlerts(
     const { workspace } = await requireWorkspaceAction(slug, "manage_budgets");
     await insertSuggestedAllowanceRules(workspace.id, provider);
     return { ok: true };
+  });
+}
+
+// ── Alerts offered at connect (#702) ────────────────────────────────────────────────────────────
+
+const connectAlertsSchema = z
+  .object({
+    workspace: workspaceField,
+    connectionId: z.guid(),
+    // The offer's one checkbox, named for the rule it adds; unticked posts nothing.
+    allowance: z.literal("on").optional(),
+    spend: z.literal("on").optional(),
+  })
+  .strict();
+const CONNECT_SPEND_FIELDS = ["amountPreset", "amountCustom", "currency"] as const;
+const CONNECTION_GONE = "This connection no longer exists. Reload the page to see the current connections.";
+
+/**
+ * Adds the alert offered on a connection page once a provider connects, after a click: the
+ * suggested allowance rules, or one provider-wide spend amount rule. Which one comes from the
+ * connection's provider as re-read here, never from the form, and nothing is added when an
+ * existing rule already covers the provider, or the box was unticked.
+ */
+export async function addConnectAlerts(_previous: ConnectAlertsResult | null, formData: FormData): Promise<ConnectAlertsResult> {
+  const parsed = connectAlertsSchema.safeParse(pickFormFields(formData, ["workspace", "connectionId", "allowance", "spend"]));
+  if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
+  const { workspace: slug, connectionId, allowance, spend } = parsed.data;
+
+  return guarded("alerts.connect_offer_failed", "The alerts could not be added. Try again in a moment.", async () => {
+    const { workspace } = await requireWorkspaceAction(slug, "manage_budgets");
+    const [connection, rules, budgets] = await Promise.all([
+      getConnection(workspace.id, connectionId),
+      listAlertRuleChoices(workspace.id),
+      listBudgetOptions(workspace.id),
+    ]);
+    if (connection === null) return { ok: false, message: CONNECTION_GONE };
+    const { provider } = connection;
+    const offer = connectAlertOffer({
+      provider,
+      connectionId,
+      capabilities: declaredCapabilities(provider),
+      spendCurrency: declaredSpendCurrency(provider),
+      rules,
+      budgets,
+    });
+    // A box for a rule this provider is not offered: the form is from before the page changed.
+    if (offer.rule === "none" || (offer.rule === "allowance" ? spend : allowance) !== undefined) {
+      return { ok: false, message: OUT_OF_DATE };
+    }
+    if ((offer.rule === "allowance" ? allowance : spend) === undefined || offer.coveredBy !== null) return { ok: true, added: 0 };
+    if (offer.rule === "allowance") return { ok: true, added: await insertSuggestedAllowanceRules(workspace.id, provider) };
+
+    const posted = pickFormFields(formData, CONNECT_SPEND_FIELDS);
+    const values = alertRuleInputSchema.safeParse({
+      kind: "spend_amount",
+      scope: "provider",
+      provider,
+      ...posted,
+      // A provider with a fixed spend currency is offered only that one, whatever was posted.
+      ...(offer.currency === null ? {} : { currency: offer.currency }),
+    });
+    if (!values.success) return validationFailure("The spend alert", values.error, CONNECT_SPEND_FIELDS);
+    const { threshold_amount_minor: amountMinor, currency } = values.data;
+    if (amountMinor === null || currency === null) throw new Error("A valid spend amount rule has an amount and a currency");
+    return { ok: true, added: await insertSuggestedSpendRule(workspace.id, provider, amountMinor, currency) };
   });
 }
 
@@ -406,6 +488,67 @@ export async function saveAlertEmails(_previous: AlertActionResult | null, formD
   });
 }
 
+const emailTestSchema = z.object({ workspace: workspaceField }).strict();
+const EMAIL_OFF = "Email is not set up on this instance, so no test email was sent. Post alerts to a channel instead.";
+// A few test emails an hour per member and per client IP, across every workspace: each one is a
+// real send out of the instance's shared email quota (src/lib/rate-limit/attempts.ts).
+const EMAIL_TEST_LIMIT: AttemptLimit = { perUser: 5, perIp: 20, windowSeconds: 3600 };
+
+/**
+ * Sends one test alert email to the signed-in owner or admin's own address, never anyone else's,
+ * with the footer every alert email has. A test records their alert emails as "As each alert
+ * happens" (`DEFAULT_EMAIL_FREQUENCY`) when they never chose a setting, which changes nothing they
+ * would notice, or turned alert emails off, which the offer says before the click and `turnedOn`
+ * lets it say after; a digest they chose is left alone.
+ */
+export async function sendAlertEmailTest(_previous: EmailTestResult | null, formData: FormData): Promise<EmailTestResult> {
+  const parsed = emailTestSchema.safeParse(pickFormFields(formData, ["workspace"]));
+  if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
+
+  return guarded<{ ok: true; turnedOn: boolean }>("alerts.email_test_failed", "The test email could not be sent. Try again in a moment.", async () => {
+    const { workspace, user } = await requireWorkspaceAction(parsed.data.workspace, "receive_alert_email");
+    const transport = emailTransportFromEnv();
+    if (transport === null) return { ok: false, message: EMAIL_OFF };
+    if (user.email === null) {
+      return { ok: false, message: "Your account has no email address, so no test email was sent. Post alerts to a channel instead." };
+    }
+    const limit = await countAttempt("alert-email-test", EMAIL_TEST_LIMIT, user.id, await headers());
+    if (!limit.allowed) {
+      return {
+        ok: false,
+        message: `You have sent several test emails in a short time, so this one was not sent. You can send another in ${retryWait(limit.retryAt, new Date())}.`,
+      };
+    }
+    const origin = messageOrigin();
+    const urls = unsubscribeUrls(origin, unsubscribeToken(workspace.id, user.id));
+    const rendered = renderNoticeEmail(testNotice(workspace.name, { kind: "email" }, workspaceLinks(origin, workspace.slug)), {
+      reason: `You get this because you asked StackDash for a test of your alert emails for ${workspace.name}.`,
+      preferencesUrl: emailPreferenceUrl(origin, workspace.slug),
+      unsubscribePageUrl: urls.page,
+      oneClickUrl: urls.oneClick,
+    });
+    try {
+      // Per attempt: it makes a retry of this send a no-op and never folds a second test into the first.
+      await transport.send({ ...rendered, to: user.email, idempotencyKey: `alert-email-test:${randomUUID()}` });
+    } catch (error) {
+      if (!(error instanceof EmailSendError)) throw error;
+      const referenceId = logError("alerts.email_test_rejected", error, { workspaceId: workspace.id, retryable: error.retryable });
+      return {
+        ok: false,
+        message: "The test email was not sent. Try again in a moment, or post alerts to a channel instead.",
+        referenceId,
+      };
+    }
+    const saved = await getSavedEmailFrequency(workspace.id, user.id);
+    if (saved === null || saved === "off") {
+      if (!(await saveEmailFrequency(workspace.id, user.id, DEFAULT_EMAIL_FREQUENCY))) {
+        throw new ForbiddenError("admin", actionDeniedReason("receive_alert_email"));
+      }
+    }
+    return { ok: true, turnedOn: saved === "off" };
+  });
+}
+
 const CHANNEL_NAME_MAX = 80;
 const CHANNEL_FORM_FIELDS = ["name", "url", "kind", "rules", "digest"] as const;
 
@@ -465,7 +608,7 @@ export async function addAlertChannel(_previous: AlertActionResult | null, formD
       return fieldFailure("The channel", { rules: "Those alert rules no longer exist. Choose others." });
     }
     const signingSecret = values.kind === "webhook" ? newSigningSecret() : undefined;
-    await createDestination({
+    const destinationId = await createDestination({
       workspaceId: workspace.id,
       userId: user.id,
       kind: values.kind,
@@ -477,7 +620,7 @@ export async function addAlertChannel(_previous: AlertActionResult | null, formD
       digest: values.digest,
       ...(signingSecret === undefined ? {} : { signingSecret }),
     });
-    return signingSecret === undefined ? { ok: true } : { ok: true, signingSecret };
+    return signingSecret === undefined ? { ok: true, destinationId } : { ok: true, destinationId, signingSecret };
   });
 }
 
@@ -541,7 +684,7 @@ export async function sendAlertChannelTest(_previous: AlertActionResult | null, 
     if (secret === null) {
       return { ok: false, message: `The URL of ${destination.name} can no longer be read. Remove the channel and add it again with its URL.` };
     }
-    const notice = testNotice(workspace.name, destination.name, workspaceLinks(messageOrigin(), workspace.slug));
+    const notice = testNotice(workspace.name, { kind: "channel", name: destination.name }, workspaceLinks(messageOrigin(), workspace.slug));
     const policy = urlPolicyFromEnv();
     const outcome = await postToChannel(
       channelRequest(destination.kind, secret, notice, { now: () => new Date(), newId: randomUUID }),

@@ -1104,6 +1104,7 @@ async function removeWebhook({ credential, webhookId }: RemoveWebhookInput, ctx:
 export const polarAdapter: ProviderAdapter = {
   id: "polar",
   displayName: PROVIDER_NAMES.polar,
+  spendCurrency: METRICS_CURRENCY,
   capabilities: {
     oauth: true,
     polling: true,

@@ -20,7 +20,7 @@ export type Budget = Pick<
   "id" | "name" | "scope" | "provider" | "project_id" | "connection_id" | "amount_minor" | "currency" | "period" | "created_at"
 >;
 
-export type BudgetOption = Pick<Budget, "id" | "name" | "amount_minor" | "currency">;
+export type BudgetOption = Pick<Budget, "id" | "name" | "scope" | "provider" | "connection_id" | "amount_minor" | "currency">;
 
 const BUDGET_COLUMNS =
   "id, name, scope, provider, project_id, connection_id, amount_minor, currency, period, created_at" as const;
@@ -55,7 +55,7 @@ export const listBudgetOptions = cache(async (workspaceId: string): Promise<Budg
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("budgets")
-    .select("id, name, amount_minor, currency")
+    .select("id, name, scope, provider, connection_id, amount_minor, currency")
     .eq("workspace_id", workspaceId)
     .order("name", { ascending: true })
     .order("id", { ascending: true })

@@ -26,7 +26,14 @@ export type OnboardingStepStatus = "done" | "todo" | "unknown";
 
 export type OnboardingSteps = Readonly<Record<OnboardingStepId, OnboardingStepStatus>>;
 
-export type OnboardingChecklistState = Readonly<{ dismissed: true }> | Readonly<{ dismissed: false; steps: OnboardingSteps }>;
+export type OnboardingChecklistState =
+  | Readonly<{ dismissed: true }>
+  | Readonly<{
+      dismissed: false;
+      steps: OnboardingSteps;
+      /** Where "Choose where alerts go" offers alerts at connect (#702): the newest active connection, if any. */
+      alertsOfferConnectionId: string | null;
+    }>;
 
 /** What decides each step, as read for one member. */
 export type OnboardingReads = Readonly<{
@@ -56,6 +63,14 @@ export function onboardingSteps(reads: OnboardingReads): OnboardingSteps {
     assistant: reads.hasAssistantKey === null ? "unknown" : status(reads.hasAssistantKey),
     badge: status(reads.hasPublishedMetric),
   };
+}
+
+/**
+ * The newest active connection, whose page offers alerts once a provider connects (#702), or null.
+ * `connections` is oldest first, as `getWorkspaceScope` reads it (by `created_at`).
+ */
+export function newestActiveConnectionId(connections: readonly Pick<ConnectionInput, "id" | "status">[]): string | null {
+  return connections.findLast((connection) => connection.status === "active")?.id ?? null;
 }
 
 /** The checklist as the signed-in member sees it in this workspace. */
@@ -118,6 +133,7 @@ export async function getOnboardingChecklistState(
       hasAssistantKey: assistantKey === null ? null : assistantKey.data.length > 0,
       hasPublishedMetric: publishedMetric.data.length > 0,
     }),
+    alertsOfferConnectionId: newestActiveConnectionId(scope.connections),
   };
 }
 

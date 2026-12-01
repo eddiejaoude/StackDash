@@ -20,6 +20,11 @@ function failure(operation: string, error: { code: string }): Error {
 
 /** The signed-in member's setting in this workspace. */
 export async function getEmailFrequency(workspaceId: string, userId: string): Promise<EmailFrequency> {
+  return (await getSavedEmailFrequency(workspaceId, userId)) ?? DEFAULT_EMAIL_FREQUENCY;
+}
+
+/** The setting the signed-in member saved in this workspace, or null when they never chose one. */
+export async function getSavedEmailFrequency(workspaceId: string, userId: string): Promise<EmailFrequency | null> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("notification_preferences")
@@ -28,7 +33,7 @@ export async function getEmailFrequency(workspaceId: string, userId: string): Pr
     .eq("user_id", userId)
     .maybeSingle();
   if (error) throw failure("read", error);
-  return data?.email_frequency ?? DEFAULT_EMAIL_FREQUENCY;
+  return data?.email_frequency ?? null;
 }
 
 /** Saves the signed-in member's setting. False when row level security refused it (not an admin any more). */

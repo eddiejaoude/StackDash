@@ -1,10 +1,9 @@
 import { listDestinations } from "@/lib/data/notification-destinations";
 import { getEmailFrequency } from "@/lib/data/notification-preferences";
 import type { WorkspaceRef } from "@/lib/data/workspaces";
-import { emailEnv } from "@/lib/env";
 import { formatDateTime } from "@/lib/format";
-import { logError } from "@/lib/log/logger";
 import { describeFailure, repairStep } from "@/lib/notifications/channels";
+import { emailStatus } from "@/lib/notifications/email-status";
 import { ALERT_SETTINGS_IDS } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform, type WorkspaceRole } from "@/lib/workspaces/permissions";
 
@@ -21,15 +20,6 @@ import { defaultChannelValues, type Option } from "./labels";
 
 const EMAILS_HEADING_ID = ALERT_SETTINGS_IDS.emails;
 const CHANNELS_HEADING_ID = ALERT_SETTINGS_IDS.channels;
-
-/** Whether this instance can send email. A broken configuration is logged once per render with a reference. */
-function emailStatus(): { kind: "ready" } | { kind: "off" } | { kind: "broken"; referenceId: string } {
-  try {
-    return emailEnv() === null ? { kind: "off" } : { kind: "ready" };
-  } catch (error) {
-    return { kind: "broken", referenceId: logError("alerts.email_config_invalid", error) };
-  }
-}
 
 export async function AlertDelivery({
   workspace,

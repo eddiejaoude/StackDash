@@ -13,10 +13,10 @@ import { adminClient } from "./fixtures/db";
 import { fakeEmails } from "./fixtures/fake-resend";
 import { collectHydrationErrors, expectHydrated } from "./fixtures/hydration";
 import { tabTo } from "./fixtures/keyboard";
+import { clientAddress } from "./fixtures/rate-limit";
 import { LIVE_TIMEOUT_MS } from "./fixtures/realtime";
 import {
   clearOperatorSendCount,
-  clientAddress,
   createSupportMember,
   drawnPng,
   expectImageLoaded,
