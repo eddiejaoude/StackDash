@@ -24,7 +24,7 @@ import {
   mintInstallationToken,
   requireExtra,
 } from "./api";
-import { collectBilling } from "./billing";
+import { collectBilling, CURRENCY } from "./billing";
 import { collectRepositories, CursorSchema, eventTypes, POLL_INTERVAL_SECONDS, starMetricNames, type Cursor } from "./repositories";
 import {
   TokenResponseSchema,
@@ -294,7 +294,7 @@ const achievements: readonly Achievement[] = [
 export const githubAdapter: ProviderAdapter = {
   id: "github",
   displayName: PROVIDER_NAMES.github,
-  spendCurrency: "USD", // The currency billing.ts states for every amount (its CURRENCY); GitHub's billing API names none.
+  spendCurrency: CURRENCY,
   capabilities: {
     oauth: true,
     polling: true,

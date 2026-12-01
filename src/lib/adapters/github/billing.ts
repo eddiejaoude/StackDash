@@ -21,7 +21,7 @@ import {
  */
 
 // No currency field is returned; USD is the page's inference from GitHub's billing docs.
-const CURRENCY = "USD";
+export const CURRENCY = "USD";
 // Late usage for the previous month is still picked up during the first days of a new month.
 const PREVIOUS_MONTH_GRACE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
