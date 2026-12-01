@@ -444,12 +444,25 @@ ownerTest.describe("README badge as the owner", () => {
       expect((await refused()).projects).toHaveLength(2);
       await expect(project).toContainText(`${workspace.name.toUpperCase()}. An existing project, reused for this badge.`);
 
+      // An account assigned to the reused project since: the preview did not count it.
+      const late = await seedAccount(workspace, github, "late-org", named);
+      await seedSnapshot(workspace, github, late, "github.stars.total", 5, "stars");
+      expect((await refused()).accounts.find((account) => account.display_name === "example-org")?.project_id).toBeNull();
+      await expect(project.getByRole("listitem").filter({ hasText: "late-org" })).toContainText("Already in this project.");
+
+      // The reused project's page was turned on since: the preview said it stays off.
+      await seedPage(workspace, named);
+      await refused();
+      await expect(section(page, "Becomes public when you publish")).toContainText("This project's public page, which is on");
+
       await publish.click();
       await expect(page.getByRole("heading", { name: "Your badge is public" })).toBeFocused();
       const published = await written(workspace);
       expect(published.projects).toHaveLength(2);
       expect(published.live).toEqual([{ project_id: named, metric_id: "github-stars", rounding: "exact", delay_days: 0 }]);
       expect(published.accounts.find((account) => account.display_name === "new-org")?.project_id).toBe(other);
+      expect(published.accounts.find((account) => account.display_name === "example-org")?.project_id).toBe(named);
+      expect(published.accounts.find((account) => account.display_name === "late-org")?.project_id).toBe(named);
     } finally {
       await deleteTestWorkspace(workspace);
     }

@@ -21,9 +21,9 @@ import { BadgeMarkdownField, useCopy, type CopyTarget } from "./share-dialog";
 /*
  * The README badge page's controls (#705). Before publishing: the preselected metric, its rounding
  * and timing, and the badge exactly as it will be served, redrawn in place as either changes, with
- * the project and accounts publishing would use; "Publish badge" sends what the preview showed, and
- * the server refuses it if that changed. After publishing: the badge's Markdown and addresses, each
- * with a copy button.
+ * the project and accounts publishing would use; "Publish badge" sends everything the preview
+ * showed, and the server refuses it if any of that changed. After publishing: the badge's Markdown
+ * and addresses, each with a copy button.
  */
 
 const SELECT_CLASS = `${inputClass} mt-1 border-line-strong`;
@@ -73,10 +73,16 @@ export function ReadmeBadgeForm({
 
   return (
     <form action={formAction} className="mt-6 space-y-6">
+      {/* Everything the preview shows, which the server compares with a fresh read before publishing. */}
       <input type="hidden" name="workspace" value={workspaceSlug} />
       <input type="hidden" name="projectId" value={target.projectId ?? ""} />
-      {option.assignIds.map((accountId) => (
-        <input key={accountId} type="hidden" name="accountId" value={accountId} />
+      <input type="hidden" name="projectName" value={target.name} />
+      <input type="hidden" name="pageEnabled" value={`${target.pageEnabled}`} />
+      {option.accounts.map((account) => (
+        <input key={account.id} type="hidden" name={account.inProject ? "projectAccountId" : "assignId"} value={account.id} />
+      ))}
+      {option.alsoChanges.map((changed) => (
+        <input key={changed.metricId} type="hidden" name="alsoChanges" value={changed.metricId} />
       ))}
 
       <section aria-labelledby={headingId} className="rounded-xl border border-line bg-panel px-6 py-5 text-sm">

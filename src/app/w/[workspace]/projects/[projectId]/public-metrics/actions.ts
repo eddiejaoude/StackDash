@@ -58,7 +58,11 @@ const readmeBadgeSchema = z
     delayDays: z.enum(["0", "7"]),
     // Empty when the preview said the project is created on publish.
     projectId: z.union([z.literal(""), id]),
-    accountIds: z.array(id).max(ACCOUNTS_LIMIT),
+    projectName: z.string(),
+    pageEnabled: z.enum(["true", "false"]),
+    assignIds: z.array(id).max(ACCOUNTS_LIMIT),
+    projectAccountIds: z.array(id).max(ACCOUNTS_LIMIT),
+    alsoChanges: z.array(z.enum(PUBLIC_METRIC_IDS)).max(PUBLIC_METRIC_IDS.length),
   })
   .strict();
 const unpublishSchema = z.object({ workspace, publicationId: id }).strict();
@@ -86,6 +90,12 @@ function unexpected(error: unknown, event: string, message: string): Failure {
 function rpcFailure(error: { code: string }, what: string): never {
   if (error.code === INSUFFICIENT_PRIVILEGE) throw new ForbiddenError("admin", actionDeniedReason("publish_metrics"));
   throw new Error(`${what} failed`, { cause: error });
+}
+
+/** Whether `shown` holds exactly the values of `current`, whose values are distinct. */
+function sameSet(current: readonly string[], shown: readonly string[]): boolean {
+  const values = new Set(shown);
+  return current.length === values.size && current.every((value) => values.has(value));
 }
 
 async function projectName(workspaceId: string, projectId: string): Promise<string | null> {
@@ -146,9 +156,12 @@ export async function publishMetric(
 /**
  * Publishes one metric as a README badge in one step: creates or reuses the project, assigns the
  * accounts the value counts, and publishes, in one transaction (publish_readme_badge). The form
- * says which project and accounts its preview showed; the preview is read again here, and anything
- * that no longer matches (the project, the accounts to assign, or a value for the chosen timing)
- * publishes nothing, so nothing becomes public that the owner was not shown.
+ * sends everything its preview showed: the project (its id or the name to create, and whether its
+ * page is on), the accounts already in it and the ones to assign, the values the assignment also
+ * changes, and the metric, rounding, and timing. The preview is read again here, and anything that
+ * no longer matches, or a timing with no value, publishes nothing. The function checks the project,
+ * its page, and its accounts again inside its transaction, so nothing becomes public that the owner
+ * was not shown.
  */
 export async function publishReadmeBadge(
   _previous: PublicMetricActionResult | null,
@@ -160,10 +173,14 @@ export async function publishReadmeBadge(
     rounding: formData.get("rounding"),
     delayDays: formData.get("delayDays"),
     projectId: formData.get("projectId"),
-    accountIds: formData.getAll("accountId"),
+    projectName: formData.get("projectName"),
+    pageEnabled: formData.get("pageEnabled"),
+    assignIds: formData.getAll("assignId"),
+    projectAccountIds: formData.getAll("projectAccountId"),
+    alsoChanges: formData.getAll("alsoChanges"),
   });
   if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
-  const { metricId, rounding, projectId, accountIds } = parsed.data;
+  const { metricId, rounding, projectId, assignIds, projectAccountIds, alsoChanges } = parsed.data;
   const delayDays = parsed.data.delayDays === "7" ? 7 : 0;
   const definition = publicMetricDefinition(metricId);
   if (!allowedRoundings(definition.unit).includes(rounding)) return { ok: false, message: OUT_OF_DATE };
@@ -172,14 +189,20 @@ export async function publishReadmeBadge(
     const { workspace: ws, user } = await requireWorkspaceAction(parsed.data.workspace, "publish_metrics");
     const preview = await loadReadmeBadge(ws, new Date());
     const option = preview.state === "preview" ? preview.options.find((candidate) => candidate.metricId === metricId) : undefined;
-    const shown = new Set(accountIds);
+    const inProject = option?.accounts.filter((account) => account.inProject).map((account) => account.id) ?? [];
     if (
       preview.state !== "preview" ||
       (preview.target.projectId ?? "") !== projectId ||
+      preview.target.name !== parsed.data.projectName ||
+      `${preview.target.pageEnabled}` !== parsed.data.pageEnabled ||
       option === undefined ||
       option.values[delayDays].status !== "available" ||
-      option.assignIds.length !== shown.size ||
-      option.assignIds.some((accountId) => !shown.has(accountId))
+      !sameSet(option.assignIds, assignIds) ||
+      !sameSet(inProject, projectAccountIds) ||
+      !sameSet(
+        option.alsoChanges.map((changed) => changed.metricId),
+        alsoChanges,
+      )
     ) {
       refresh();
       return { ok: false, message: STALE_PREVIEW };
@@ -190,6 +213,11 @@ export async function publishReadmeBadge(
       p_workspace_id: ws.id,
       p_actor_id: user.id,
       p_account_ids: [...option.assignIds],
+      // Checked again under the project's lock: the accounts the value counts already, by the
+      // metric's providers, and the page the preview described.
+      p_project_account_ids: inProject,
+      p_providers: [...definition.providers],
+      p_page_enabled: target.pageEnabled,
       p_metric_id: metricId,
       p_rounding: rounding,
       p_delay_days: delayDays,
