@@ -34,6 +34,7 @@ import installationToken from "./fixtures/installation-token.json";
 import issues from "./fixtures/issues.json";
 import premiumRequestUsage from "./fixtures/premium-request-usage.json";
 import pulls from "./fixtures/pulls.json";
+import starHistory from "./fixtures/stargazers-history.json";
 // Shaped like "GitHub event types" (common properties, `ReleaseEvent` with the release object),
 // with synthetic ids and people.
 import repositoryEvents from "./fixtures/repository-events.json";
@@ -94,6 +95,9 @@ function orgRoutes(): Routes {
     [`GET ${api(`${repoPath}/pulls`)}`]: json([]),
     [`GET ${api(`${repoPath}/issues`)}`]: json([]),
     [`GET ${api(`${repoPath}/events`)}`]: json([]),
+    // The documented sample, from 2025: a first sync finds it does not reach this week and states no
+    // past star days. "sync: a first sync's star history" answers with current weeks.
+    [`GET ${api(`${repoPath}/stargazers/history`)}`]: json(starHistory),
     [`GET ${api(`${orgBilling}/usage/summary`)}`]: json(billingSummary),
     [`GET ${api(`${orgBilling}/usage`)}`]: json(billingUsage),
     [`GET ${api(`${orgBilling}/ai_credit/usage`)}`]: json(aiCreditUsage),
@@ -2189,6 +2193,278 @@ describe("sync: fork read budget", () => {
     const third = await timedSync(routesFor(repos), second.cursor, new Date("2026-10-31T02:10:00Z"), () => 0);
     expect(third.callsTo("GET", api("/repos/example-org/api/forks"))).toHaveLength(1);
     expect(keys(third.result)).toEqual([]);
+  });
+});
+
+describe("sync: a first sync's star history", () => {
+  // NOW, Saturday 2026-10-31T12:00Z, falls in the week that starts on Sunday 2026-10-25. The first
+  // sync states counts for 2026-08-30 to 2026-10-30, new stars from 2026-08-29, events from 2026-10-24.
+  const BACKFILL_FROM = backfillFrom(NOW);
+  const DAY_MS = 86_400_000;
+  const GAINED = starMetricNames.gainedDaily.metricKey;
+  const HISTORY_ENDPOINT = "/repos/{owner}/{repo}/stargazers/history";
+  // A job starts at most TICK_BUDGET_MS into a tick and holds its claim for TICK_LEASE_SECONDS.
+  const CLAIM_MS = TICK_LEASE_SECONDS * 1000 - TICK_BUDGET_MS;
+
+  type StarsOn = (date: string) => number;
+  type HistoryRepo = Readonly<{ id: number; name: string; count: number; history?: Handler }>;
+
+  /** Every UTC date from `from` up to, not including, `to`. */
+  const datesUntil = (from: string, to: string) => {
+    const dates: string[] = [];
+    for (let date = from; date < to; date = addUtcDays(date, 1)) dates.push(date);
+    return dates;
+  };
+  const pastValues = (metrics: readonly AdapterMetric[], metricKey: string) =>
+    Object.fromEntries(metrics.flatMap((item) => (item.metricKey === metricKey && item.forDate !== undefined && "value" in item ? [[item.forDate, item.value]] : [])));
+
+  /**
+   * A star history in the documented shape (stargazers-history.json): `weeks` weeks, newest first,
+   * from the one starting on Sunday `newest`, each day's stars from `starsOn`, Sunday first. `shiftMs`
+   * moves every week's start, as a history kept in another time zone would.
+   */
+  function historyOf(starsOn: StarsOn, options: Readonly<{ newest?: string; weeks?: number; shiftMs?: number }> = {}) {
+    const newestMs = Date.parse(`${options.newest ?? "2026-10-25"}T00:00:00Z`);
+    return Array.from({ length: options.weeks ?? 10 }, (_, index) => {
+      const weekMs = newestMs - index * 7 * DAY_MS;
+      const days = Array.from({ length: 7 }, (_, day) => starsOn(new Date(weekMs + day * DAY_MS).toISOString().slice(0, 10)));
+      return { ...starHistory[0], week: (weekMs + (options.shiftMs ?? 0)) / 1000, total: days.reduce((sum, stars) => sum + stars, 0), days };
+    });
+  }
+
+  // Two stars every day on api; three on web on 2026-10-27 and one on 2026-09-15; none ever on empty.
+  const apiStars: StarsOn = () => 2;
+  const webStars: StarsOn = (date) => (date === "2026-10-27" ? 3 : date === "2026-09-15" ? 1 : 0);
+  const apiRepo: HistoryRepo = { id: 5000001, name: "api", count: 200, history: json(historyOf(apiStars)) };
+  const webRepo: HistoryRepo = { id: 5000002, name: "web", count: 30, history: json(historyOf(webStars)) };
+  // No history route: reading it would answer 418 and fail the sync.
+  const emptyRepo: HistoryRepo = { id: 5000003, name: "empty", count: 0 };
+
+  function routesFor(repos: readonly HistoryRepo[]): Routes {
+    const repositories = repos.map((repo) => ({
+      ...installationRepositories.repositories[0],
+      id: repo.id,
+      name: repo.name,
+      full_name: `example-org/${repo.name}`,
+      html_url: `https://github.com/example-org/${repo.name}`,
+      stargazers_count: repo.count,
+    }));
+    const routes: Routes = { [`GET ${api("/installation/repositories")}`]: json({ total_count: repos.length, repositories }) };
+    for (const repo of repos) {
+      for (const list of ["forks", "pulls", "issues", "events"]) routes[`GET ${api(`/repos/example-org/${repo.name}/${list}`)}`] = json([]);
+      if (repo.history !== undefined) routes[`GET ${api(`/repos/example-org/${repo.name}/stargazers/history`)}`] = repo.history;
+    }
+    return routes;
+  }
+
+  /**
+   * An account's first sync of `repos` from `start`, whose clock moves on by what each request made
+   * so far cost, checked by the sync runner's gates.
+   */
+  async function firstSync(repos: readonly HistoryRepo[], options: Readonly<{ start?: Date; costMs?: (path: string) => number; routes?: Routes }> = {}) {
+    const start = options.start ?? NOW;
+    const { ctx, calls, callsTo } = harness({ ...routesFor(repos), ...options.routes }, { now: start });
+    const logged: { event: string; fields: unknown }[] = [];
+    const elapsedMs = () => calls.reduce((sum, call) => sum + (options.costMs?.(call.url.pathname) ?? 0), 0);
+    const from = backfillFrom(start);
+    const result = await githubAdapter.sync(
+      { ...syncInput(), backfillFrom: from },
+      { ...ctx, now: () => new Date(start.getTime() + elapsedMs()), logger: { ...ctx.logger, warn: (event, fields) => logged.push({ event, fields }) } },
+    );
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
+    return { result, callsTo, logged, elapsedMs: elapsedMs() };
+  }
+
+  it("states each repository's count on each of the 62 days before today, their total, each day's new stars, and the last 7 days' star events", async () => {
+    const { result, callsTo } = await firstSync([apiRepo, webRepo, emptyRepo]);
+
+    // One page of 30 weeks for each repository with stars, read in place of its forks.
+    expect(callsTo("GET", api("/repos/example-org/api/stargazers/history")).map((call) => call.url.searchParams.get("per_page"))).toEqual(["30"]);
+    expect(callsTo("GET", api("/repos/example-org/web/stargazers/history"))).toHaveLength(1);
+    expect(callsTo("GET", api("/repos/example-org/empty/stargazers/history"))).toHaveLength(0);
+    expect(callsTo("GET", api("/repos/example-org/api/forks"))).toHaveLength(0);
+
+    const days = datesUntil(BACKFILL_FROM, "2026-10-31");
+    expect(days).toHaveLength(62);
+    // Today's count less the stars created after the day.
+    const apiOn = (date: string) => 200 - (2 * (Date.parse("2026-10-31") - Date.parse(date))) / DAY_MS;
+    const webOn = (date: string) => 30 - (date < "2026-10-27" ? 3 : 0) - (date < "2026-09-15" ? 1 : 0);
+    expect(pastValues(result.metrics, "github.stars.repo_5000001")).toEqual(Object.fromEntries(days.map((date) => [date, apiOn(date)])));
+    expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual(Object.fromEntries(days.map((date) => [date, webOn(date)])));
+    expect(pastValues(result.metrics, "github.stars.repo_5000003")).toEqual(Object.fromEntries(days.map((date) => [date, 0])));
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual(Object.fromEntries(days.map((date) => [date, apiOn(date) + webOn(date)])));
+    expect(result.metrics.find((item) => item.metricKey === "github.stars.total" && item.forDate === BACKFILL_FROM)).toEqual({
+      kind: "usage",
+      metricKey: "github.stars.total",
+      label: "Stars across connected repositories",
+      value: 76 + 26,
+      unit: "stars",
+      timeframe: { type: "point", at: new Date("2026-08-30T23:59:59.999Z") },
+      forDate: "2026-08-30",
+      externalAccountId: ACCOUNT_ID,
+      retrievedAt: NOW,
+      provenance: { source: "provider_api", endpoint: HISTORY_ENDPOINT },
+    });
+    // Today's live readings stay the current values.
+    expect(result.metrics.filter((item) => item.metricKey === "github.stars.total" && item.forDate === undefined)).toMatchObject([{ value: 230, retrievedAt: NOW }]);
+
+    // Each day's new stars from the day before BACKFILL_FROM, stored on the day after it; yesterday's
+    // is today's live reading, as a day close would have stored it.
+    const gained = result.metrics
+      .filter((item) => item.metricKey === GAINED)
+      .map((item) => [item.timeframe.type === "period" ? item.timeframe.start.toISOString().slice(0, 10) : "", item.forDate, "value" in item ? item.value : null] as const)
+      .toSorted(([a], [b]) => a.localeCompare(b));
+    expect(gained).toEqual(datesUntil("2026-08-29", "2026-10-31").map((date) => [date, date === "2026-10-30" ? undefined : addUtcDays(date, 1), 2 + webStars(date)]));
+
+    // One event per repository and day with new stars, over the last 7 days only.
+    expect(result.events.map((event) => event.dedupeKey).toSorted()).toEqual(
+      [...datesUntil("2026-10-24", "2026-10-31").map((date) => `github.stars.daily:5000001:${date}`), "github.stars.daily:5000002:2026-10-27"].toSorted(),
+    );
+    expect(result.events.find((event) => event.dedupeKey === "github.stars.daily:5000002:2026-10-27")).toEqual({
+      typeId: "github.stars.daily",
+      occurredAt: new Date("2026-10-28T00:00:00Z"),
+      severity: "info",
+      title: "example-org/web gained 3 stars on 2026-10-27",
+      externalAccountId: ACCOUNT_ID,
+      dedupeKey: "github.stars.daily:5000002:2026-10-27",
+      url: "https://github.com/example-org/web",
+    });
+  });
+
+  it("gives a day's event the dedupe key, date, and title a day close gives it, so the day is stored once", async () => {
+    const { result } = await firstSync([apiRepo]);
+    // The first sync of 2026-10-31 closing 2026-10-30 from a baseline of 196: two new stars, as the history says.
+    const baseline: Cursor = { v: 1, repos: { "5000001": { day: "2026-10-30", dayCount: 196, milestone: 100, forksSeenAt: null, forkIdsAtSeenAt: [] } } };
+    const closed = await githubAdapter.sync(syncInput(JSON.stringify(baseline)), harness(routesFor([{ ...apiRepo, count: 198 }]), { now: new Date("2026-10-31T00:10:00Z") }).ctx);
+    expect(closed.events).toEqual(result.events.filter((event) => event.dedupeKey === "github.stars.daily:5000001:2026-10-30"));
+  });
+
+  it("states no past day for a repository whose weeks are not UTC weeks, and so no total or new stars per day (boundary: another time zone)", async () => {
+    // Weeks that start at 07:00 UTC: midnight in San Francisco in summer.
+    const pacific = { ...webRepo, history: json(historyOf(webStars, { shiftMs: 7 * 3_600_000 })) };
+    const { result, logged } = await firstSync([apiRepo, pacific]);
+
+    expect(logged).toContainEqual({ event: "github.sync.star_history_unusable", fields: { problem: "week_not_utc", endpoint: HISTORY_ENDPOINT } });
+    expect(Object.keys(pastValues(result.metrics, "github.stars.repo_5000001"))).toHaveLength(62);
+    expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual({});
+    // A sum without web would understate every day.
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
+    expect(result.metrics.filter((item) => item.metricKey === GAINED)).toEqual([]);
+    expect(result.events.map((event) => event.dedupeKey).filter((key) => key.includes(":5000002:"))).toEqual([]);
+  });
+
+  it.each<{ problem: string; history: unknown }>([
+    // The documented sample is from 2025.
+    { problem: "not_current", history: starHistory },
+    { problem: "not_current", history: [] },
+    { problem: "weeks_not_consecutive", history: historyOf(webStars).filter((_, index) => index !== 3) },
+    { problem: "days_not_total", history: historyOf(webStars).map((week, index) => (index === 0 ? { ...week, total: week.total + 1 } : week)) },
+    // A full page from a week 25 weeks ahead does not reach back to 2026-08-29.
+    { problem: "too_short", history: historyOf(webStars, { newest: "2027-04-18", weeks: 30 }) },
+    // 62 stars since BACKFILL_FROM on a repository with 30.
+    { problem: "more_stars_than_count", history: historyOf(() => 1) },
+  ])("states no past day for a repository whose history is $problem", async ({ problem, history }) => {
+    const { result, logged } = await firstSync([apiRepo, { ...webRepo, history: json(history) }]);
+
+    expect(logged).toContainEqual({ event: "github.sync.star_history_unusable", fields: { problem, endpoint: HISTORY_ENDPOINT } });
+    expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual({});
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
+    expect(Object.keys(pastValues(result.metrics, "github.stars.repo_5000001"))).toHaveLength(62);
+  });
+
+  it.each([403, 404, 410, 422])("states no past day for a repository whose history GitHub answers %i to, and still syncs", async (status) => {
+    const { result, logged } = await firstSync([apiRepo, { ...webRepo, history: json({ message: "Validation Failed" }, { status }) }]);
+
+    expect(logged).toContainEqual({ event: "github.sync.star_history_unavailable", fields: { status, endpoint: HISTORY_ENDPOINT } });
+    expect(pastValues(result.metrics, "github.stars.repo_5000002")).toEqual({});
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
+  });
+
+  it("fails the sync when GitHub fails a history read, as the other reads do (boundary: 500)", async () => {
+    const { ctx } = harness(routesFor([{ ...webRepo, history: json({ message: "Server Error" }, { status: 500 }) }]));
+    await expect(githubAdapter.sync({ ...syncInput(), backfillFrom: BACKFILL_FROM }, ctx)).rejects.toBeInstanceOf(ProviderUnavailableError);
+  });
+
+  it("reads no history on a later sync, which reads forks as before", async () => {
+    const { ctx, callsTo } = harness(routesFor([apiRepo]));
+    const result = await githubAdapter.sync(syncInput(), ctx);
+
+    expect(callsTo("GET", api("/repos/example-org/api/stargazers/history"))).toHaveLength(0);
+    expect(callsTo("GET", api("/repos/example-org/api/forks"))).toHaveLength(1);
+    expect(result.metrics.filter((item) => item.forDate !== undefined && item.metricKey.startsWith("github.stars."))).toEqual([]);
+  });
+
+  it("reads the most starred repositories' histories within 20 seconds, states no total for the rest, and finishes inside its claim (boundary: 100 busy repositories)", async () => {
+    const repos = Array.from({ length: 100 }, (_, index) => ({ id: 5200001 + index, name: `busy-${index}`, count: 1000 + index, history: json(historyOf(() => 1)) }));
+    // A history read is not measured. It is given the slowest fork read measured on #62 (5.83 s),
+    // and the activity reads their measured times, as in "sync: fork read budget".
+    const measured = (path: string) => {
+      if (path.endsWith("/stargazers/history")) return 5_830;
+      if (path.endsWith("/pulls")) return 1_300;
+      if (path.endsWith("/issues")) return 800;
+      if (path.endsWith("/events")) return 6_600;
+      return 1_000;
+    };
+    const { result, callsTo, logged, elapsedMs } = await firstSync(repos, { costMs: measured });
+
+    expect(elapsedMs).toBeLessThanOrEqual(CLAIM_MS);
+    // A read starts at 0, 5.83, 11.66, and 17.49 seconds; the fifth would start past 20.
+    expect(logged).toContainEqual({ event: "github.sync.star_history_deferred", fields: { deferred: 96, read: 4 } });
+    const read = repos.filter((repo) => callsTo("GET", api(`/repos/example-org/${repo.name}/stargazers/history`)).length > 0).map((repo) => repo.name);
+    expect(read).toEqual(["busy-96", "busy-97", "busy-98", "busy-99"]);
+    expect(result.metrics.filter((item) => item.forDate !== undefined && item.metricKey.startsWith("github.stars.repo_"))).toHaveLength(4 * 62);
+    expect(pastValues(result.metrics, "github.stars.total")).toEqual({});
+    expect(result.metrics.filter((item) => item.metricKey === GAINED)).toEqual([]);
+    expect(repos.filter((repo) => callsTo("GET", api(`/repos/example-org/${repo.name}/forks`)).length > 0)).toEqual([]);
+  });
+
+  it("states past days against the day the counts were listed on when the sync crosses 00:00 UTC (boundary: midnight)", async () => {
+    // Listed at 23:59:59 on Saturday 2026-10-31 (three requests in), the history is read after
+    // midnight and already holds Sunday's week, with five stars on it.
+    const history = historyOf((date) => (date === "2026-11-01" ? 5 : webStars(date)), { newest: "2026-11-01", weeks: 11 });
+    // Billing is read after midnight too, so in a month's first days it reads October as well:
+    // `/usage` answers each month with that month's items, as GitHub's reference describes.
+    const usageByMonth: Handler = (call) => json(call.url.searchParams.get("month") === "10" ? billingUsage : { usageItems: [] })(call);
+    const { result } = await firstSync([{ ...webRepo, history: json(history) }], {
+      start: new Date("2026-10-31T23:59:56Z"),
+      costMs: () => 1_000,
+      routes: { [`GET ${api(`${orgBilling}/usage`)}`]: usageByMonth },
+    });
+
+    const days = pastValues(result.metrics, "github.stars.repo_5000002");
+    expect(Object.keys(days).toSorted().at(-1)).toBe("2026-10-30");
+    // Sunday's stars came after the count was listed, so none is taken off an earlier day.
+    expect(days["2026-10-30"]).toBe(30);
+  });
+
+  it("earns star achievements on the days the history proves, a threshold dated to its day, never to a time (boundary: achievements on the connect day)", async () => {
+    // api has 1,000 stars, two a day; web gets ten on 2026-10-27.
+    const trendingWeb = { ...webRepo, history: json(historyOf((date) => (date === "2026-10-27" ? 10 : date === "2026-09-15" ? 1 : 0))) };
+    const { result } = await firstSync([{ ...apiRepo, count: 1000 }, trendingWeb]);
+    const earned = evaluateAchievements({
+      achievements: githubAdapter.achievements ?? [],
+      earnedIds: new Set(),
+      events: result.events.map((event) => ({ typeId: event.typeId, occurredAt: event.occurredAt })).toSorted((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime()),
+      readings: storedReadings(result.metrics),
+    });
+
+    const day = (date: string) => new Date(`${date}T00:00:00.000Z`);
+    expect(earned.map(({ achievementId, earnedAt, earnedPrecision, evidence, threshold }) => ({ achievementId, earnedAt, earnedPrecision, evidence, threshold }))).toEqual([
+      // 895 stars at the end of the first past day, so StackDash did not see these crossings.
+      { achievementId: "github.stars.10", earnedAt: day(BACKFILL_FROM), earnedPrecision: "day", evidence: "at_least", threshold: 10 },
+      { achievementId: "github.stars.100", earnedAt: day(BACKFILL_FROM), earnedPrecision: "day", evidence: "at_least", threshold: 100 },
+      // 998 at the end of 2026-10-20 and 1,000 at the end of 2026-10-21.
+      { achievementId: "github.stars.1000", earnedAt: day("2026-10-21"), earnedPrecision: "day", evidence: "crossed", threshold: null },
+      { achievementId: "github.stars.777", earnedAt: day(BACKFILL_FROM), earnedPrecision: "day", evidence: "at_least", threshold: 777 },
+      // 1,022 at the end of 2026-10-27 and 1,024 at the end of 2026-10-28.
+      { achievementId: "github.stars.1024", earnedAt: day("2026-10-28"), earnedPrecision: "day", evidence: "crossed", threshold: null },
+      // Twelve new stars on 2026-10-27.
+      { achievementId: "github.stars.hot_day", earnedAt: day("2026-10-27"), earnedPrecision: "day", evidence: "crossed", threshold: null },
+      // Seven days of events, 2026-10-24 to 2026-10-30, each dated to the end of its day.
+      { achievementId: "github.stars.steady_glow", earnedAt: day("2026-10-31"), earnedPrecision: "instant", evidence: "crossed", threshold: null },
+      // Saturday's and Sunday's stars, dated Sunday 2026-10-25 and Monday 2026-10-26.
+      { achievementId: "github.stars.weekend", earnedAt: day("2026-10-26"), earnedPrecision: "instant", evidence: "crossed", threshold: null },
+    ]);
   });
 });
 

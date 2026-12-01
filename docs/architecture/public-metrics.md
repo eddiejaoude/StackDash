@@ -235,12 +235,12 @@ A project earns permanent achievements from its providers' data, such as "10 Ver
 - Achievements count per provider: a project that deploys through Vercel and Railway earns "10 Vercel deployments recorded" and "10 Railway deployments recorded" separately. Cross-provider metrics such as "Deployments shipped" are unchanged.
 - A project earns each achievement once, at the first moment its stored evidence supports. `(project_id, achievement_id)` is unique and recording never overwrites, so repeated syncs, backfills, and two evaluations at once can neither duplicate an achievement nor move its date.
 - Earned is permanent. The 10th recorded deployment stays earned after it leaves a 30 day window, after the events and snapshots behind it are purged, and after the achievement is removed from its adapter, with the titles stored when it was earned.
-- "In one day", "in one hour", "between midnight and 5 am", and "on 7 days in a row" are Europe/London calendar days and clock hours, the zone of the activity heatmap, never rolling windows. Metric rules are the exception: `usage_snapshots` keeps one reading per account, metric, and UTC day, so a metric rule's day is that stored UTC day. "Trending: 10 new stars in one day" (`daily_total_threshold` on `github.stars.gained.daily`) reads the new stars of repositories StackDash already followed over one UTC day: the London day in winter, 01:00 to 01:00 London time in summer. A repository added to the installation never counts its existing stars as new, and a day counts only when the first sync after it runs by 02:00 UTC, so a reading never covers more than 26 hours and a late or missed sync leaves the day uncounted rather than counting two days as one (see [Adapters, Achievements](../adapters.md#achievements) and [GitHub, New stars per day](../providers/github.md#new-stars-per-day-githubstarsgaineddaily)).
+- "In one day", "in one hour", "between midnight and 5 am", and "on 7 days in a row" are Europe/London calendar days and clock hours, the zone of the activity heatmap, never rolling windows. Metric rules are the exception: `usage_snapshots` keeps one reading per account, metric, and UTC day, so a metric rule's day is that stored UTC day. "Trending: 10 new stars in one day" (`daily_total_threshold` on `github.stars.gained.daily`) reads the new stars of the connected repositories over one UTC day: the London day in winter, 01:00 to 01:00 London time in summer. A repository added to the installation never counts its existing stars as new, and a day close counts a day only when the first sync after it runs by 02:00 UTC, so a reading never covers more than 26 hours and a late or missed sync leaves the day uncounted rather than counting two days as one. An account's first sync also states the days before it from GitHub's star history, only when its days are UTC days (see [Adapters, Achievements](../adapters.md#achievements) and [GitHub, New stars per day](../providers/github.md#new-stars-per-day-githubstarsgaineddaily)).
 
 ### Evidence limits
 
 - An event achievement says "recorded": providers backfill a limited history and some adapters set a baseline on the first sync, so the oldest event StackDash stores may not be the very first. It is dated to the event that reached the count.
-- A snapshot threshold such as "1,000 GitHub stars" is dated to the first stored reading at or above it. When no earlier reading below it is stored, StackDash did not see the crossing, so every surface says "Recorded at least 1,000 on" that reading's date instead of "Earned".
+- A snapshot threshold such as "1,000 GitHub stars" is dated to the first stored reading at or above it. When no earlier reading below it is stored, StackDash did not see the crossing, so every surface says "Recorded at least 1,000 on" that reading's date instead of "Earned". A reading an account's first sync stored for a day before it (GitHub's star counts from its star history) is dated to that UTC day and shown as a date, so an achievement can be dated before the account connected.
 - A daily total, such as PostHog's signups per day, is dated to its UTC day and shown as a date, never a time.
 - Nothing is inferred from before StackDash's evidence, and revenue, spend, quota, email volume, failures, and logins have no achievements. Payment achievements count payments, never amounts.
 
@@ -292,11 +292,15 @@ GitHub stars gained in 7 days. Verified, in stars. Snapshots: `github.stars.tota
 
 The newest star count minus the star count at the end of the day 7 days ago, per GitHub account, added up. Unstars count against it, and it never goes below zero.
 
+An account's first sync stores the star count at the end of each of the 62 days before it, as read then. A baseline counts only when it was read before the newest count, so the metric is available from the account's second sync, an hour after it connects, and says "Not enough history yet" until then.
+
 ### `github-stars-gained-30d`
 
 GitHub stars gained in 30 days. Verified, in stars. Snapshots: `github.stars.total`. Minimum history: 30 days.
 
 The newest star count minus the star count at the end of the day 30 days ago, per GitHub account, added up. Unstars count against it, and it never goes below zero.
+
+An account's first sync stores the star count at the end of each of the 62 days before it, as read then. A baseline counts only when it was read before the newest count, so the metric is available from the account's second sync, an hour after it connects, and says "Not enough history yet" until then.
 
 ### `vercel-deployments-7d`
 

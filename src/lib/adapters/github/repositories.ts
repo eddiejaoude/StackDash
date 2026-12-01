@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PermissionMissingError } from "../errors";
+import { InvalidResponseError, PermissionMissingError } from "../errors";
 import type { ActivityEvent, EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
 import type { OAuthContext, Secret } from "../types";
@@ -12,25 +12,30 @@ import {
   type ActivityList,
   type ActivityRepository,
 } from "./activity";
-import { getJson, getRepositoryJson, grantsRead } from "./api";
+import { getJson, getRepositoryJson, grantsRead, repositoryEndpoint } from "./api";
 import {
   ForksSchema,
   InstallationRepositoriesSchema,
+  StarHistorySchema,
   type Fork,
   type Installation,
   type Repository,
+  type StarHistory,
 } from "./schemas";
+import { STAR_HISTORY_PAGE_WEEKS, starDays, utcDate } from "./star-history";
 
 /**
  * Stars, forks, and activity of the installation's repositories, per docs/providers/github.md
- * ("Which repositories", "Star count", "Forks", "Timeline events").
+ * ("Which repositories", "Star count", "Star history", "Forks", "Timeline events").
  *
  * Bounded: one page of 100 repositories per sync, which carries each repository's star count, one
- * page of forks per repository within FORKS_BUDGET_MS, and one page each of pull requests and issues
- * and up to three of the events feed (./activity.ts) within ACTIVITY_BUDGET_MS (`readWithinBudget`).
- * State between polls (daily star baseline, highest milestone fired, newest fork seen and when the
- * forks were last read, when each activity list was last read, when activity was last attempted)
- * lives in the cursor, so a re-poll with the same cursor and responses yields the same dedupe keys.
+ * page of forks per repository within FORKS_BUDGET_MS (on an account's first sync, one page of star
+ * history per repository within STAR_HISTORY_BUDGET_MS instead), and one page each of pull requests
+ * and issues and up to three of the events feed (./activity.ts) within ACTIVITY_BUDGET_MS
+ * (`readWithinBudget`). State between polls (daily star baseline, highest milestone fired, newest
+ * fork seen and when the forks were last read, when each activity list was last read, when activity
+ * was last attempted) lives in the cursor, so a re-poll with the same cursor and responses yields
+ * the same dedupe keys.
  */
 
 export const MAX_REPOSITORIES = 100;
@@ -52,6 +57,17 @@ const ACTIVITY_BACKFILL_MS = 7 * DAY_MS;
 // sync, from their own last read, so a busy installation catches up over several syncs.
 const FORKS_BUDGET_MS = 20_000;
 const ACTIVITY_BUDGET_MS = 20_000;
+// An account's first sync reads each repository's star history in place of its forks, within the
+// fork budget's 20 seconds, so the sync keeps two budgets and its 70 seconds. It loses nothing: a
+// repository's first fork read only sets its fork baseline and reports no fork (`forkEvents`), and a
+// repository whose forks are not read takes the sync's time as that baseline instead. A history
+// read's time is not measured (docs/providers/github.md, Unverified); the budget bounds when the last
+// one starts, and the repositories it does not reach get no past days, logged.
+const STAR_HISTORY_BUDGET_MS = 20_000;
+const STAR_HISTORY_SUFFIX = "/stargazers/history";
+// Star events from the history reach back 7 UTC days before today, the window the first sync reads
+// GitHub's other lists over (ACTIVITY_BACKFILL_MS). Counts and new stars per day reach back 62.
+const STAR_EVENT_BACKFILL_DAYS = 7;
 /** How often GitHub is polled: the adapter's `pollIntervalSeconds`. */
 export const POLL_INTERVAL_SECONDS = 3600;
 // A repository's baseline is its count at the first sync of a day, and the first sync of the next
@@ -211,6 +227,45 @@ type RepoContext = Readonly<{
   now: Date;
 }>;
 
+/**
+ * A repository's new stars over one UTC day, dated to the day's end and keyed by the day, from a
+ * day close or from the star history of an account's first sync: the same day is one event.
+ */
+function starsDailyEvent(repo: Repository, day: string, stars: number, externalAccountId: string): ActivityEvent {
+  return {
+    typeId: eventTypeIds.starsDaily,
+    occurredAt: new Date(Date.parse(`${day}T00:00:00Z`) + DAY_MS),
+    severity: "info",
+    title: `${repo.full_name} gained ${stars} ${stars === 1 ? "star" : "stars"} on ${day}`,
+    externalAccountId,
+    dedupeKey: `${eventTypeIds.starsDaily}:${repo.id}:${day}`,
+    url: repo.html_url,
+  };
+}
+
+/**
+ * New stars over the UTC day starting at `dayStartMs` (`dailyTotals`): a period of that whole day,
+ * stored on the day after it, so a `daily_total_threshold` rule dates it to its own day. A first
+ * sync states earlier days with `forDate`, the day after each.
+ */
+function starsGainedMetric(
+  dayStartMs: number,
+  value: number,
+  read: Readonly<{ now: Date; externalAccountId: string; endpoint: string; forDate?: string }>,
+): AdapterMetric {
+  return {
+    kind: "usage",
+    ...starMetricNames.gainedDaily,
+    value,
+    unit: "stars",
+    timeframe: { type: "period", start: new Date(dayStartMs), end: new Date(dayStartMs + DAY_MS) },
+    ...(read.forDate === undefined ? {} : { forDate: read.forDate }),
+    externalAccountId: read.externalAccountId,
+    retrievedAt: read.now,
+    provenance: { source: "provider_api", endpoint: read.endpoint },
+  };
+}
+
 function starEvents({ repo, previous, externalAccountId, now }: RepoContext, count: number): {
   events: ActivityEvent[];
   state: Pick<RepoState, "day" | "dayCount" | "milestone">;
@@ -238,17 +293,7 @@ function starEvents({ repo, previous, externalAccountId, now }: RepoContext, cou
     const net = count - previous.dayCount;
     const dayEnd = new Date(Date.parse(`${previous.day}T00:00:00Z`) + DAY_MS);
     if (now.getTime() - dayEnd.getTime() <= DAY_CLOSE_MAX_DELAY_MS) {
-      if (net > 0) {
-        events.push({
-          typeId: eventTypeIds.starsDaily,
-          occurredAt: dayEnd,
-          severity: "info",
-          title: `${repo.full_name} gained ${net} ${net === 1 ? "star" : "stars"} on ${previous.day}`,
-          externalAccountId,
-          dedupeKey: `${eventTypeIds.starsDaily}:${repo.id}:${previous.day}`,
-          url: repo.html_url,
-        });
-      }
+      if (net > 0) events.push(starsDailyEvent(repo, previous.day, net, externalAccountId));
       yesterdayGain = Math.max(net, 0);
     }
     state = { ...state, day: today, dayCount: count };
@@ -319,11 +364,10 @@ function forkEvents({ repo, previous, externalAccountId }: RepoContext, forks: r
 }
 
 /**
- * Runs `read` on each item, the one read longest ago first (never read first), until `budgetMs` has
- * passed on the sync's clock. No read starts once the budget is spent, so the reads take at most
- * `budgetMs` plus the item in progress. An item not reached keeps its state from the previous sync,
- * so the next sync reads it first and from where it left off. The items not reached are logged as
- * `event`, with how many were deferred and how many read.
+ * Runs `read` on each item, in the order given, until `budgetMs` has passed on the sync's clock. No
+ * read starts once the budget is spent, so the reads take at most `budgetMs` plus the item in
+ * progress. An item not reached keeps its state from the previous sync. The items not reached are
+ * logged as `event`, with how many were deferred and how many read.
  */
 async function readWithinBudget<T>(
   ctx: OAuthContext,
@@ -331,21 +375,112 @@ async function readWithinBudget<T>(
     event: string;
     budgetMs: number;
     items: readonly T[];
-    lastReadAt: (item: T) => string | undefined;
     read: (item: T) => Promise<void>;
   }>,
 ): Promise<void> {
-  const order = (item: T) => {
-    const at = budget.lastReadAt(item);
-    return at === undefined ? 0 : Date.parse(at);
-  };
   const startedAt = ctx.now().getTime();
   let deferred = 0;
-  for (const item of [...budget.items].sort((a, b) => order(a) - order(b))) {
+  for (const item of budget.items) {
     if (ctx.now().getTime() - startedAt >= budget.budgetMs) deferred += 1;
     else await budget.read(item);
   }
   if (deferred > 0) ctx.logger.warn(budget.event, { deferred, read: budget.items.length - deferred });
+}
+
+/**
+ * `items`, the one read longest ago first and never read before them, so a budget's next sync reads
+ * what this one did not reach first, from where it left off.
+ */
+function longestAgoFirst<T>(items: readonly T[], lastReadAt: (item: T) => string | undefined): T[] {
+  const order = (item: T) => {
+    const at = lastReadAt(item);
+    return at === undefined ? 0 : Date.parse(at);
+  };
+  return items.toSorted((a, b) => order(a) - order(b));
+}
+
+/**
+ * One page of a repository's star history: 30 weeks, newest first, more than the 63 days a first
+ * sync states. Undefined when GitHub has none to give: the repository went away (`404`, `410`), the
+ * read was refused (`403`), or the reference's `422` ("Validation failed, or the endpoint has been
+ * spammed"). That is logged by path template and the repository gets no past days. Anything else
+ * fails the sync, as the other reads do.
+ */
+async function readStarHistory(ctx: OAuthContext, repo: Repository, installationToken: Secret): Promise<StarHistory | undefined> {
+  try {
+    return await getRepositoryJson(ctx, repo, STAR_HISTORY_SUFFIX, installationToken, StarHistorySchema, {
+      per_page: String(STAR_HISTORY_PAGE_WEEKS),
+    });
+  } catch (error) {
+    const status = error instanceof PermissionMissingError || error instanceof InvalidResponseError ? error.status : undefined;
+    if (status === 403 || status === 404 || status === 410 || status === 422) {
+      ctx.logger.warn("github.sync.star_history_unavailable", { status, endpoint: repositoryEndpoint(STAR_HISTORY_SUFFIX) });
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * What an account's first sync states from the star histories it read (docs/providers/github.md,
+ * "Past days on the first sync"), for the UTC days before `now`'s, the day its live star readings
+ * are stored on:
+ * - each repository read: its count at the end of each day from `backfillFrom` to yesterday, a
+ *   point at the day's last millisecond. That is its count now less the stars created after the
+ *   day, so a star since removed is missing from the days it counted on: a day's count can be
+ *   lower than it was, never higher;
+ * - each repository read: a `github.stars.daily` event for each of the last 7 days with new stars,
+ *   with a day close's dedupe key and date, so a day is stored once;
+ * - only when every repository was read, since a sum of some would understate the rest: the total
+ *   count of each day, and the new stars of each day from the one before `backfillFrom` to
+ *   yesterday, each stored on the day after it as a day close stores it. Yesterday's is stored
+ *   today, as the live reading a day close would have made.
+ */
+function pastStars(
+  entries: readonly Readonly<{ repo: Repository }>[],
+  histories: ReadonlyMap<number, (date: string) => number>,
+  backfillFrom: string,
+  read: Readonly<{ now: Date; externalAccountId: string }>,
+): { metrics: AdapterMetric[]; events: ActivityEvent[] } {
+  const { now, externalAccountId } = read;
+  const endpoint = repositoryEndpoint(STAR_HISTORY_SUFFIX);
+  const todayMs = Date.parse(`${utcDate(now.getTime())}T00:00:00.000Z`);
+  const fromMs = Date.parse(`${backfillFrom}T00:00:00.000Z`);
+  const pastPoint = (dayMs: number) => ({
+    timeframe: { type: "point" as const, at: new Date(dayMs + DAY_MS - 1) },
+    forDate: utcDate(dayMs),
+    externalAccountId,
+    retrievedAt: now,
+    provenance: { source: "provider_api" as const, endpoint },
+  });
+  const metrics: AdapterMetric[] = [];
+  const events: ActivityEvent[] = [];
+  // Keyed by the start of the UTC day.
+  const totals = new Map<number, number>();
+  const gained = new Map<number, number>();
+  for (const { repo } of entries) {
+    const starsOn = histories.get(repo.id);
+    if (starsOn === undefined) continue;
+    // Walking back from today, `count` is the repository's count at the end of `dayMs`'s day.
+    let count = repo.stargazers_count;
+    for (let dayMs = todayMs - DAY_MS; dayMs >= fromMs - DAY_MS; dayMs -= DAY_MS) {
+      const day = utcDate(dayMs);
+      const stars = starsOn(day);
+      count -= starsOn(utcDate(dayMs + DAY_MS));
+      gained.set(dayMs, (gained.get(dayMs) ?? 0) + stars);
+      if (stars > 0 && dayMs >= todayMs - STAR_EVENT_BACKFILL_DAYS * DAY_MS) events.push(starsDailyEvent(repo, day, stars, externalAccountId));
+      if (dayMs < fromMs) continue;
+      totals.set(dayMs, (totals.get(dayMs) ?? 0) + count);
+      metrics.push({ kind: "usage", ...starMetricNames.repo(repo), value: count, unit: "stars", ...pastPoint(dayMs) });
+    }
+  }
+  if (histories.size < entries.length) return { metrics, events };
+  for (const [dayMs, value] of totals) metrics.push({ kind: "usage", ...starMetricNames.total, value, unit: "stars", ...pastPoint(dayMs) });
+  for (const [dayMs, value] of gained) {
+    const storedOn = dayMs + DAY_MS;
+    metrics.push(starsGainedMetric(dayMs, value, { now, externalAccountId, endpoint, ...(storedOn === todayMs ? {} : { forDate: utcDate(storedOn) }) }));
+  }
+  return { metrics, events };
 }
 
 export async function collectRepositories(
@@ -354,6 +489,8 @@ export async function collectRepositories(
   installation: Installation,
   externalAccountId: string,
   previous: Cursor | undefined,
+  // Set on an account's first sync only (`SyncInput.backfillFrom`): read star history for past days.
+  backfillFrom: string | undefined,
 ): Promise<RepositoriesResult> {
   const page = await getJson(ctx, "/installation/repositories", installationToken, InstallationRepositoriesSchema, {
     per_page: String(MAX_REPOSITORIES),
@@ -410,31 +547,54 @@ export async function collectRepositories(
     });
   }
 
-  // Forks, the repositories read longest ago first, until the budget is spent. A repository not
-  // reached keeps its fork baseline, so the sync that reads it reports each new fork once.
-  await readWithinBudget(ctx, {
-    event: "github.sync.forks_deferred",
-    budgetMs: FORKS_BUDGET_MS,
-    items: entries,
-    lastReadAt: (entry) => entry.previous?.forksReadAt,
-    read: async (entry) => {
-      const forks = await getRepositoryJson(ctx, entry.repo, "/forks", installationToken, ForksSchema, {
-        sort: "newest",
-        per_page: String(FORKS_PAGE_SIZE),
-      });
-      const forked = forkEvents({ repo: entry.repo, previous: entry.previous, externalAccountId, now }, forks);
-      events.push(...forked.events);
-      entry.state = { ...entry.state, ...forked.state, forksReadAt: now.toISOString() };
-    },
-  });
+  // An account's first sync reads star history in place of forks (STAR_HISTORY_BUDGET_MS): each
+  // repository's stars per UTC day, for its past days. Any other sync reads forks, the repositories
+  // read longest ago first, until the budget is spent. A repository not reached keeps its fork
+  // baseline, so the sync that reads it reports each new fork once.
+  const histories = new Map<number, (date: string) => number>();
+  if (backfillFrom === undefined) {
+    await readWithinBudget(ctx, {
+      event: "github.sync.forks_deferred",
+      budgetMs: FORKS_BUDGET_MS,
+      items: longestAgoFirst(entries, (entry) => entry.previous?.forksReadAt),
+      read: async (entry) => {
+        const forks = await getRepositoryJson(ctx, entry.repo, "/forks", installationToken, ForksSchema, {
+          sort: "newest",
+          per_page: String(FORKS_PAGE_SIZE),
+        });
+        const forked = forkEvents({ repo: entry.repo, previous: entry.previous, externalAccountId, now }, forks);
+        events.push(...forked.events);
+        entry.state = { ...entry.state, ...forked.state, forksReadAt: now.toISOString() };
+      },
+    });
+  } else {
+    const range = { backfillFrom, today: utcDate(now.getTime()) };
+    // A repository StackDash already follows (a cursor from an earlier sync) keeps its own star days.
+    const unfollowed = entries.filter((entry) => entry.previous === undefined);
+    // A repository with no stars needs no read: a history with any star created since `backfillFrom`
+    // would fail the count check (`starDays`), so each of its past days is 0.
+    for (const entry of unfollowed) if (entry.repo.stargazers_count === 0) histories.set(entry.repo.id, () => 0);
+    await readWithinBudget(ctx, {
+      event: "github.sync.star_history_deferred",
+      budgetMs: STAR_HISTORY_BUDGET_MS,
+      // The most starred first: their days move the total most.
+      items: unfollowed.filter((entry) => entry.repo.stargazers_count > 0).toSorted((a, b) => b.repo.stargazers_count - a.repo.stargazers_count),
+      read: async (entry) => {
+        const history = await readStarHistory(ctx, entry.repo, installationToken);
+        if (history === undefined) return;
+        const days = starDays(history, range, entry.repo.stargazers_count);
+        if (days.ok) histories.set(entry.repo.id, days.starsOn);
+        else ctx.logger.warn("github.sync.star_history_unusable", { problem: days.problem, endpoint: repositoryEndpoint(STAR_HISTORY_SUFFIX) });
+      },
+    });
+  }
 
   // Activity, the repositories attempted longest ago first, until the budget is spent. A repository
   // not reached keeps its read times.
   await readWithinBudget(ctx, {
     event: "github.sync.activity_deferred",
     budgetMs: ACTIVITY_BUDGET_MS,
-    items: entries,
-    lastReadAt: (entry) => entry.previous?.activityAttemptedAt,
+    items: longestAgoFirst(entries, (entry) => entry.previous?.activityAttemptedAt),
     read: async (entry) => {
       const times: ActivityReadTimes = entry.previous?.activity ?? {};
       const since: Record<ActivityList, Date> = {
@@ -468,17 +628,13 @@ export async function collectRepositories(
     // Shaped like PostHog's daily signups: a period of one whole UTC day, stored in today's row,
     // so a `daily_total_threshold` rule dates it to yesterday. A repository added to the
     // installation starts from a baseline, so its existing stars never count as new.
-    const dayStart = Date.parse(`${now.toISOString().slice(0, 10)}T00:00:00.000Z`) - DAY_MS;
-    metrics.push({
-      kind: "usage",
-      ...starMetricNames.gainedDaily,
-      value: starsGainedYesterday,
-      unit: "stars",
-      timeframe: { type: "period", start: new Date(dayStart), end: new Date(dayStart + DAY_MS) },
-      externalAccountId,
-      retrievedAt: now,
-      provenance: { source: "provider_api", endpoint: "/installation/repositories" },
-    });
+    const dayStart = Date.parse(`${utcDate(now.getTime())}T00:00:00.000Z`) - DAY_MS;
+    metrics.push(starsGainedMetric(dayStart, starsGainedYesterday, { now, externalAccountId, endpoint: "/installation/repositories" }));
+  }
+  if (backfillFrom !== undefined) {
+    const past = pastStars(entries, histories, backfillFrom, { now, externalAccountId });
+    metrics.push(...past.metrics);
+    events.push(...past.events);
   }
 
   return {
