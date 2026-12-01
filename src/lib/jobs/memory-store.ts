@@ -753,8 +753,9 @@ export class MemoryJobStore implements JobStore {
   }
 
   async enqueueSampleDataBuild(workspaceId: string, requestedAt: Date): Promise<boolean> {
-    if (this.jobs.some((job) => isOpenSampleDataBuild(job, workspaceId))) return false;
-    this.jobs.push(this.newJob({ workspace_id: workspaceId, connection_id: null, kind: "sample_data" }));
+    const open = this.jobs.find((job) => isOpenSampleDataBuild(job, workspaceId));
+    if (open === undefined) this.jobs.push(this.newJob({ workspace_id: workspaceId, connection_id: null, kind: "sample_data" }));
+    else if (open.attempts > 0) return false;
     this.sampleDataRequests.set(workspaceId, requestedAt);
     return true;
   }

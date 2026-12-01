@@ -1,7 +1,8 @@
 -- Sample data built by a queued job (#676): sample_data_requests is service only;
 -- enqueue_sample_data_build queues one build per workspace while one is open, with its request,
--- and again once the last one finished; claim_sync_jobs holds a workspace's other jobs while its
--- build is open and lets them go once it is not; a build always names its workspace; only the
+-- moves the request of an open build no tick has attempted, refuses one already attempted, and
+-- queues again once the last one finished; claim_sync_jobs holds a workspace's other jobs while
+-- its build is open and lets them go once it is not; a build always names its workspace; only the
 -- service role reaches the function. Rows are seeded as postgres (the migration owner, which
 -- bypasses RLS). claim_sync_jobs claims due jobs across the database, so every check filters to
 -- these ids, and the rollback returns anything else it claimed.
@@ -9,7 +10,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(17);
+select plan(20);
 
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
@@ -61,14 +62,20 @@ select is(
 
 select is(
   public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', timestamptz '2026-11-26 14:30:00+00'),
-  false,
-  'a second build is refused while one is open (boundary: two submits)'
+  true,
+  'a second request while the build is queued and unattempted is taken (boundary: two submits)'
+);
+
+select is(
+  (select count(*)::int from public.sync_jobs where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
+  1,
+  'by the open build, with no second build'
 );
 
 select is(
   (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
-  timestamptz '2026-11-26 14:23:17+00',
-  'and the open build''s request is left as it was'
+  timestamptz '2026-11-26 14:30:00+00',
+  'whose replay now ends at the later request'
 );
 
 select throws_ok(
@@ -125,6 +132,18 @@ select results_eq(
 select is_empty(
   $$ select id from public.claim_sync_jobs(100, 60) where id::text like 'c4500004-%' $$,
   'while the build is running, W''s jobs still wait'
+);
+
+select is(
+  public.enqueue_sample_data_build('c4500002-0000-4000-8000-000000000001', timestamptz '2026-11-26 14:40:00+00'),
+  false,
+  'once the build has been attempted, a new request is refused'
+);
+
+select is(
+  (select requested_at from public.sample_data_requests where workspace_id = 'c4500002-0000-4000-8000-000000000001'),
+  timestamptz '2026-11-26 14:30:00+00',
+  'and the request its replay is under way to is left as it was'
 );
 
 update public.sync_jobs

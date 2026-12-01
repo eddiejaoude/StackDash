@@ -49,9 +49,13 @@ create unique index sync_jobs_one_open_sample_data_per_workspace
   where kind = 'sample_data' and status in ('queued', 'running');
 
 -- ── enqueue_sample_data_build ───────────────────────────────────────────────────
--- Queues the workspace's build and records when it was asked for. Returns false, changing
--- nothing, while a build is already open for the workspace. A request left by a build that failed
--- for good is replaced. Service role only; the caller authorizes the user for the workspace.
+-- Queues the workspace's build and records when it was asked for. While a build is open and has
+-- not been attempted yet, it takes the new request instead of a second build: its replay then ends
+-- where the newest connections were made for (a workspace that deleted its sample connections
+-- before any tick and added them again). Returns false, changing nothing, once the open build has
+-- been attempted, because its replay is already under way to its own request. A request left by a
+-- build that failed for good is replaced. Service role only; the caller authorizes the user for
+-- the workspace.
 
 create function public.enqueue_sample_data_build(p_workspace_id uuid, p_requested_at timestamptz)
   returns boolean
@@ -62,17 +66,32 @@ create function public.enqueue_sample_data_build(p_workspace_id uuid, p_requeste
 as $$
 declare
   v_job_id uuid;
+  v_attempts int;
 begin
   if p_workspace_id is null or p_requested_at is null then
     raise exception 'p_workspace_id and p_requested_at are required' using errcode = 'invalid_parameter_value';
   end if;
 
-  insert into public.sync_jobs (workspace_id, kind)
-  values (p_workspace_id, 'sample_data')
-  on conflict (workspace_id) where kind = 'sample_data' and status in ('queued', 'running') do nothing
-  returning id into v_job_id;
+  -- Locked, so claim_sync_jobs (for update skip locked) cannot start the build while its request
+  -- changes; a claim that got there first has made it running, which this then reads.
+  select j.id, j.attempts
+  into v_job_id, v_attempts
+  from public.sync_jobs j
+  where j.workspace_id = p_workspace_id
+    and j.kind = 'sample_data'
+    and j.status in ('queued', 'running')
+  for update;
 
   if v_job_id is null then
+    insert into public.sync_jobs (workspace_id, kind)
+    values (p_workspace_id, 'sample_data')
+    on conflict (workspace_id) where kind = 'sample_data' and status in ('queued', 'running') do nothing
+    returning id into v_job_id;
+    -- Another call queued it in the meantime, and its request stands.
+    if v_job_id is null then
+      return false;
+    end if;
+  elsif v_attempts > 0 then
     return false;
   end if;
 

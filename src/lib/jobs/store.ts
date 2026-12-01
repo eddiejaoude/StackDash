@@ -301,8 +301,9 @@ export interface JobStore {
 
   /**
    * Queues the workspace's `sample_data` build and stores `requestedAt`, the instant its replay
-   * ends, in one step (enqueue_sample_data_build, #676). False, changing nothing, while a build is
-   * already queued or running for the workspace.
+   * ends, in one step (enqueue_sample_data_build, #676). A build already queued and not attempted
+   * yet takes `requestedAt` instead of a second build. False, changing nothing, once the open
+   * build has been attempted.
    */
   enqueueSampleDataBuild(workspaceId: string, requestedAt: Date): Promise<boolean>;
   /** When the workspace's sample data was asked for, or null when no build is waiting for it. */

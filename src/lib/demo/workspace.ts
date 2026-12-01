@@ -257,8 +257,10 @@ export type SampleDataOutcome =
  * one `sample_data` job, so the action returns at once and the timeline opens on "Events are on
  * their way". The job (src/lib/jobs/sample-data.ts) replays the SAMPLE_DATA_HISTORY_DAYS London
  * days before `now` on the next tick, and the open timeline and dashboard fill in as it writes.
- * `historyQueued` is false only when a build was still open for the workspace, from sample data
- * whose connections were deleted before it ran; that build replays these connections instead.
+ * A build still open for the workspace, from sample data whose connections were deleted before it
+ * ran, takes this request instead when no tick has attempted it yet, so its replay ends at `now`
+ * for these connections. `historyQueued` is false only when that build was already attempted: it
+ * replays these connections up to its own, earlier request.
  * The caller authorizes the user as an owner or admin of the workspace and checks
  * `sampleDataRefusal` first. A workspace that gained a connection since, such as from another
  * submit that got there first (#287), is refused the same way, with nothing written and nothing

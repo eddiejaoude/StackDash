@@ -201,8 +201,10 @@ describe("a tick with a sample data build queued", () => {
     // As connecting leaves them: each connection's initial sync queued before the build.
     for (const connectionId of connectionIds) expect(await store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId })).toBe(true);
     expect(await store.enqueueSampleDataBuild(WORKSPACE_ID, REQUESTED_AT)).toBe(true);
-    // A second request while the build is open queues nothing (#287's guarantee, one layer down).
-    expect(await store.enqueueSampleDataBuild(WORKSPACE_ID, TICK_AT)).toBe(false);
+    // A second request before any tick queues no second build: the open one ends at the later instant.
+    expect(await store.enqueueSampleDataBuild(WORKSPACE_ID, TICK_AT)).toBe(true);
+    expect(store.jobs.filter((job) => job.kind === "sample_data")).toHaveLength(1);
+    expect(await store.loadSampleDataRequest(WORKSPACE_ID)).toEqual(TICK_AT);
 
     // The scheduler's own instance-wide jobs (retention) may share the tick; they are never held. The
     // claim takes every connection's sync at once, so none is left behind by the claim limit.
