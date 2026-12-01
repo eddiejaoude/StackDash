@@ -76,7 +76,7 @@ Any client that speaks Streamable HTTP works: give it the URL `$STACKDASH_URL/ap
 | Tool | Scope | What it returns | Arguments |
 |---|---|---|---|
 | `list_projects` | any working key | The key's workspace and its projects, oldest first | `limit`, `cursor` |
-| `get_usage` | `usage:read` | Daily usage, spend, allowance, credit balance, and revenue snapshots, newest day first. The latest day of a metric is its current value | `provider`, `project_id`, `from` and `to` (UTC days, inclusive), `metric_key`, `kind`, `limit`, `cursor` |
+| `get_usage` | `usage:read` | Daily usage, spend, allowance, credit balance, and revenue snapshots, newest day first. The latest day of a metric is its current value. A connection's first sync can store days before it connected, read later than their day: a running total's such day holds what it gained that day, not the total | `provider`, `project_id`, `from` and `to` (UTC days, inclusive), `metric_key`, `kind`, `limit`, `cursor` |
 | `list_events` | `events:read` | The timeline, newest first: deployments, payments, sync failures, alerts, daily summaries | `from` (inclusive) and `to` (exclusive) as RFC 3339 times, `type`, `severity`, `provider`, `limit`, `cursor` |
 | `list_alerts` | `alerts:read` | Alerts that fired, newest first, with the severity the alerts page shows | `acknowledged` (`true` or `false`), `limit`, `cursor` |
 | `get_connection_status` | `connections:read` | Each connection's status and last sync, oldest first. Never credentials | `limit`, `cursor` |
