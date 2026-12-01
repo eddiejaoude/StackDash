@@ -68,16 +68,18 @@ describe("listConnectedProviders", () => {
   });
 
   it("reads past a full page from after the last provider seen, so a provider beyond the first page still counts", async () => {
-    // Rows come in the provider enum's order: github, then stripe, then gitlab, then fake.
+    // Rows come in the provider_id enum's order, which is declaration order: vercel, github, resend,
+    // stripe, supabase, fake, then the providers appended later, gitlab last. So here github, then
+    // stripe, then fake, then gitlab.
     answers.push({ data: Array.from({ length: PAGE_SIZE }, () => ({ provider: "github" })), error: null });
-    answers.push({ data: [...Array.from({ length: PAGE_SIZE - 1 }, () => ({ provider: "stripe" })), { provider: "gitlab" }], error: null });
-    answers.push({ data: [{ provider: "fake" }], error: null });
+    answers.push({ data: [...Array.from({ length: PAGE_SIZE - 1 }, () => ({ provider: "stripe" })), { provider: "fake" }], error: null });
+    answers.push({ data: [{ provider: "gitlab" }], error: null });
     const providers = await listConnectedProviders("workspace-many");
     expect([...providers].sort()).toEqual(["fake", "github", "gitlab", "stripe"]);
     expect(requests).toHaveLength(3);
     expect(argsOf(requests[0], "gt")).toEqual([]);
     expect(argsOf(requests[1], "gt")).toEqual([["provider", "github"]]);
-    expect(argsOf(requests[2], "gt")).toEqual([["provider", "gitlab"]]);
+    expect(argsOf(requests[2], "gt")).toEqual([["provider", "fake"]]);
   });
 
   it("throws with the database error as its cause", async () => {
