@@ -250,14 +250,24 @@ All list endpoints share cursor pagination: `limit` (1 to 100, default 10), `sta
 
 - `fee` is the total fee on a balance transaction in the smallest currency unit, positive when assessed. `fee_details` breaks it down: each entry has `amount`, `currency`, `type`, `application`, and `description`. Documented `type` values: `application_fee`, `payment_method_passthrough_fee`, `stripe_fee`, `tax`, `withheld_tax`.
 - StackDash's "Stripe fees" is the sum of `fee_details[].amount` where `type` is `stripe_fee`, `payment_method_passthrough_fee`, or `tax`, grouped by `currency`. `application_fee` is not counted: that goes to a Connect platform, not Stripe.
-- Some fees arrive as their own balance transactions with `type` `stripe_fee`, `stripe_fx_fee`, or `tax_fee` and a negative `amount`. StackDash counts those too, as `-amount`, so fees billed outside a charge are not missed. Fee credits net into the total, and a currency whose fees net to a credit gets no fee figure for that window.
+- Some fees arrive as their own balance transactions with `type` `stripe_fee`, `stripe_fx_fee`, or `tax_fee` and a negative `amount`. StackDash counts those too, as `-amount`, so fees billed outside a charge are not missed. Fee credits net into the total, and a currency whose fees net to a credit gets no fee figure for that window or day, which is logged.
 - Balance transactions are in the account's settlement currency. If a charge is in EUR and the account settles in USD, the balance transaction is in USD with an `exchange_rate`. StackDash does not read `exchange_rate` (a float) and never converts currencies.
 
 ### Revenue
 
 - Revenue is the sum of balance transactions with `type` `charge` or `payment` (gross `amount`) and `refund` or `payment_refund` (negative `amount`), per settlement `currency`, for this month and the last 30 days. They line up with fees in the same currency.
 - StackDash does not read charges or invoices for revenue: an invoice payment also creates a charge, so adding the sources would count it twice. Totals are never summed across currencies.
-- Each sync reads every balance transaction since the earlier of the start of the month and 30 days ago, up to 10 pages of 100. An account with more than 1,000 in that span gets no fee or revenue figures from that sync, rather than partial ones.
+- Each sync reads every balance transaction since the earlier of the start of the month and 30 days ago, newest first, up to 10 pages of 100. A read that stops at that cap holds every transaction newer than the oldest one it read, so a window is reported only when it began after that transaction: an account with more than 1,000 in that span gets the windows its pages reach back past, and no partial figures for the others.
+
+### Past days on the first sync
+
+An account's first sync stores the 62 days before it too (see [Past days on the first sync](../adapters.md#past-days-on-the-first-sync)), so the dashboard compares revenue and fees on the day Stripe connects:
+
+- It reads balance transactions from 00:00 UTC 62 days back, within the same 10 pages of 100.
+- Each UTC day from then to yesterday is stored as that day's reading of this month's keys, `stripe.revenue.month.<currency>` and `stripe.fees.month.<currency>`: the revenue and fees of that day's transactions by the rules above, per currency, zero on a day without any, and revenue below zero on a day of refunds. A currency seen on any of those days gets this month's and the last 30 days' figures too, zero when nothing happened in them.
+- A day whose fees net to a credit has no fee reading, and is logged. When this month's fees net to a credit, no day has a fee reading, because a past day is stored only beside its current reading.
+- A read that stops at the page cap stores only the days after the oldest transaction's day. An account with more than 1,000 balance transactions in those 62 days gets the newest days its pages reach: when they stop inside the previous month, the dashboard compares the week but not the month.
+- The last 30 days have no past days: they are a rolling window, not a running total. Later syncs read from the earlier of the month's start and 30 days ago, as above.
 
 ### Timeline events by polling
 
@@ -287,7 +297,7 @@ Polling algorithm:
 - Amounts: integers in the smallest currency unit. Zero-decimal currencies (for example JPY) have no minor unit, so `100` means 100 yen. StackDash stores `amountMinor` plus currency and formats it with the currency's exponent.
 - Currency: Stripe returns lowercase three-letter ISO codes. StackDash normalizes them to uppercase ISO 4217 at the parse boundary.
 - Timestamps: Unix seconds, UTC.
-- Granularity: per object. StackDash totals fees and revenue per currency over two windows: this calendar month (UTC) and the last 30 days.
+- Granularity: per object. StackDash totals fees and revenue per currency over two windows: this calendar month (UTC) and the last 30 days, and on an account's first sync per UTC day for the 62 days before it.
 - Freshness: the API reflects objects as soon as they exist. A balance transaction has `status` `pending` until its `available_on`, but its `fee` is already set, and StackDash counts pending transactions too. StackDash syncs hourly, so fees and revenue are up to an hour old. Timeline events arrive within a minute where the instance receives webhooks for the connection's mode.
 
 ## Achievements
@@ -314,7 +324,7 @@ Counts only, never amounts. The payment and subscription ladder is the same on P
 - Global: 100 requests per second per account in live mode, 25 in sandboxes. Most endpoints also have a limit of 25 requests per second each.
 - Concurrency: about 50 in-flight requests in live mode. List requests are the expensive kind.
 - Exceeded limits return `429` with a `Stripe-Rate-Limited-Reason` header: `global-rate`, `endpoint-rate`, `global-concurrency`, `endpoint-concurrency`, or `resource-specific`. A `429` without that header is a lock timeout (`code: lock_timeout`). StackDash retries the sync later for both, after `Retry-After` when Stripe sends one, otherwise with exponential backoff and full jitter.
-- **Read request allocation:** an account's read requests must average no more than 500 per transaction over a rolling 30 days, with a minimum of 10,000 read requests per month. A quiet account with few payments has about 10,000 reads a month. StackDash syncs hourly, and each sync lists balance transactions and events, one request each while each fits in a page of 100: about 1,440 reads a month for a quiet account. A busy account needs more pages, and its transactions raise its allocation. Which account this allocation is charged to for Stripe Apps OAuth calls is not documented (see [Unverified](#unverified)).
+- **Read request allocation:** an account's read requests must average no more than 500 per transaction over a rolling 30 days, with a minimum of 10,000 read requests per month. A quiet account with few payments has about 10,000 reads a month. StackDash syncs hourly, and each sync lists balance transactions and events, one request each while each fits in a page of 100: about 1,440 reads a month for a quiet account. A busy account needs more pages, and its transactions raise its allocation. An account's first sync lists 62 days of balance transactions instead of about 31, within the same cap of 10 pages. Which account this allocation is charged to for Stripe Apps OAuth calls is not documented (see [Unverified](#unverified)).
 - Every outbound call times out after 15 seconds.
 
 ## Privacy

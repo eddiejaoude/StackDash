@@ -73,6 +73,15 @@ export const MetricsResponseSchema = z.object({ periods: z.array(MetricPeriodSch
 export type MetricsResponse = z.infer<typeof MetricsResponseSchema>;
 
 /**
+ * `GET /v1/metrics/limits` (Get metrics limits, 2026-10): the first date `GET /v1/metrics/` answers
+ * for, and the longest range in days it takes per request with a daily interval. Only those two.
+ */
+export const MetricsLimitsSchema = z.object({
+  min_date: z.iso.date(),
+  intervals: z.object({ day: z.object({ max_days: z.int().positive() }) }),
+});
+
+/**
  * `GET /v1/orders/`. No customer or billing fields. `total_amount` (the order's value after
  * discounts and tax; a customer's applied balance can make the amount charged differ) and its
  * `currency` are shown on the order's timeline title, one order at a time and never summed:

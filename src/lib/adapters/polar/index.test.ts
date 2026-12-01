@@ -8,8 +8,9 @@ import {
   ProviderUnavailableError,
   RateLimitedError,
 } from "@/lib/adapters/errors";
+import { backfillFrom } from "@/lib/adapters/backfill";
 import { validateAdapterEvents } from "@/lib/adapters/events";
-import { checkAdapterDeclaration, checkWebhookOutcome, dashboardSpendAfterSync } from "@/lib/adapters/harness";
+import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "@/lib/adapters/harness";
 import { validateAdapterMetrics, type AdapterMetric } from "@/lib/adapters/metrics";
 import {
   Secret,
@@ -30,6 +31,10 @@ import { orderEvent, polarAdapter, polarWebhookSignature, refundEvent } from "./
 import customersFixture from "./fixtures/customers.json";
 // https://polar.sh/docs/api-reference/2026-10/metrics/get-metrics
 import metricsFixture from "./fixtures/metrics.json";
+// https://polar.sh/docs/api-reference/2026-10/metrics/get-metrics-limits. The reference gives the
+// shape but no example values; these are Polar's own (`MIN_DATE` and `MAX_INTERVAL_DAYS` in
+// server/polar/kit/time_queries.py, github.com/polarsource/polar, read 2026-12-01).
+import metricsLimitsFixture from "./fixtures/metrics-limits.json";
 // https://polar.sh/docs/api-reference/2026-10/orders/list-orders
 import ordersFixture from "./fixtures/orders.json";
 // https://polar.sh/docs/api-reference/2026-10/organizations/list-organizations
@@ -131,10 +136,15 @@ function values(metrics: readonly AdapterMetric[]) {
   return Object.fromEntries(metrics.map((metric) => [metric.metricKey, "amountMinor" in metric ? metric.amountMinor : metric.value]));
 }
 
-function sync(routes: Record<string, Route>, cursor?: string, at: Date = now) {
+function sync(routes: Record<string, Route>, cursor?: string, at: Date = now, backfill?: string) {
   const { fetch, calls } = fakeFetch(routes);
   const { ctx, logger } = context(fetch, at);
-  const input = cursor === undefined ? { credential: credential(), externalAccountId: orgId } : { credential: credential(), externalAccountId: orgId, cursor };
+  const input = {
+    credential: credential(),
+    externalAccountId: orgId,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(backfill === undefined ? {} : { backfillFrom: backfill }),
+  };
   return { calls, logger, result: polarAdapter.sync(input, ctx) };
 }
 
@@ -589,6 +599,164 @@ describe("polarAdapter.sync", () => {
     expect(metrics.map((metric) => metric.metricKey).sort()).toEqual(["polar.arr.usd", "polar.mrr.usd", "polar.subscriptions.active"]);
     const params = calls.find((call) => call.url.pathname === "/v1/metrics/")?.url.searchParams;
     expect([params?.get("start_date"), params?.get("end_date")]).toEqual(["2026-12-01", "2026-12-01"]);
+  });
+
+  describe("on an account's first sync (backfillFrom)", () => {
+    const backfill = backfillFrom(now);
+    // A fixture period whose values Polar may also send as null.
+    type Period = { timestamp: string } & { [Field in Exclude<keyof (typeof metricsFixture.periods)[number], "timestamp">]?: number | null };
+    // A quiet day before November, with the run rates and active count November starts from.
+    const quietDay = (date: string): Period => ({ ...metricsFixture.periods[1], timestamp: `${date}T00:00:00.000000Z` });
+    const earlier: Period[] = [];
+    for (let at = Date.parse("2026-09-01T00:00:00Z"); at < monthStart.getTime(); at += 86_400_000) {
+      earlier.push(quietDay(new Date(at).toISOString().slice(0, 10)));
+    }
+    // Polar answers one period per day from `start_date`, as the reference documents.
+    const metricsFrom =
+      (periods: readonly Period[]): Route =>
+      (url) =>
+        Response.json({ ...metricsFixture, periods: periods.filter((period) => period.timestamp.slice(0, 10) >= (url.searchParams.get("start_date") ?? "")) });
+    const withDays = (changes: Readonly<Record<string, Partial<Period>>>) =>
+      [...earlier, ...metricsFixture.periods].map((period) => ({ ...period, ...changes[period.timestamp.slice(0, 10)] }));
+    const backfillRoutes = (periods: readonly Period[] = withDays({}), limits: unknown = metricsLimitsFixture): Record<string, Route> => ({
+      ...syncRoutes,
+      "/v1/metrics/": metricsFrom(periods),
+      "/v1/metrics/limits": ok(limits),
+    });
+    const live = (metrics: readonly AdapterMetric[]) => metrics.filter((metric) => metric.forDate === undefined);
+    const onDay = (metrics: readonly AdapterMetric[], forDate: string) => values(metrics.filter((metric) => metric.forDate === forDate));
+    const pastDates = (metrics: readonly AdapterMetric[]) => [...new Set(metrics.flatMap((metric) => (metric.forDate === undefined ? [] : [metric.forDate])))];
+
+    it("reads the limits, then the metrics from 62 days back, and states each day's flows and end of day run rates", async () => {
+      const periods = withDays({ "2026-10-20": { revenue: 2000, net_revenue: 1900, orders: 1, new_subscriptions: 1, active_subscriptions: 80 } });
+      const { calls, result: pending } = sync(backfillRoutes(periods), undefined, now, backfill);
+      const result = await pending;
+
+      expect(backfill).toBe("2026-09-09");
+      expect(checkSyncResult(polarAdapter, orgId, result, { backfillFrom: backfill })).toEqual([]);
+      const paths = calls.map((call) => call.url.pathname).filter((path) => path.startsWith("/v1/metrics/"));
+      expect(paths).toEqual(["/v1/metrics/limits", "/v1/metrics/"]);
+      const params = calls.find((call) => call.url.pathname === "/v1/metrics/")?.url.searchParams;
+      expect([params?.get("start_date"), params?.get("end_date"), params?.get("interval")]).toEqual(["2026-09-09", "2026-11-10", "day"]);
+      expect(values(live(result.metrics))).toEqual({
+        "polar.revenue.month.usd": 54800,
+        "polar.fees.month.usd": 3140,
+        "polar.orders.month": 14,
+        "polar.subscriptions.new.month": 5,
+        "polar.subscriptions.canceled.month": 2,
+        "polar.mrr.usd": 158333,
+        "polar.arr.usd": 1900000,
+        "polar.subscriptions.active": 83,
+        "polar.customers.new.month": 3,
+      });
+
+      // Every day from backfillFrom to yesterday, eight readings each; today is only live.
+      expect(pastDates(result.metrics)).toHaveLength(62);
+      expect(pastDates(result.metrics).at(0)).toBe("2026-09-09");
+      expect(pastDates(result.metrics).at(-1)).toBe("2026-11-09");
+      expect(result.metrics.filter((metric) => metric.forDate !== undefined)).toHaveLength(62 * 8);
+      expect(onDay(result.metrics, "2026-11-03")).toEqual({
+        "polar.revenue.month.usd": 4900,
+        "polar.fees.month.usd": 295,
+        "polar.orders.month": 1,
+        "polar.subscriptions.new.month": 0,
+        "polar.subscriptions.canceled.month": 1,
+        "polar.mrr.usd": 148100,
+        "polar.arr.usd": 1777200,
+        "polar.subscriptions.active": 78,
+      });
+      expect(onDay(result.metrics, "2026-10-20")).toMatchObject({
+        "polar.revenue.month.usd": 2000,
+        "polar.fees.month.usd": 100,
+        "polar.orders.month": 1,
+        "polar.subscriptions.new.month": 1,
+        "polar.subscriptions.active": 80,
+      });
+      const byKey = new Map(result.metrics.filter((metric) => metric.forDate === "2026-11-03").map((metric) => [metric.metricKey, metric]));
+      const day = { type: "period", start: new Date("2026-11-03T00:00:00Z"), end: new Date("2026-11-04T00:00:00Z") };
+      expect(byKey.get("polar.revenue.month.usd")).toMatchObject({ kind: "revenue", label: "Revenue before fees, 2026-11-03 (USD)", timeframe: day, retrievedAt: now });
+      expect(byKey.get("polar.orders.month")).toMatchObject({ kind: "usage", unit: "orders", label: "Orders on 2026-11-03", timeframe: day });
+      // Polar counts run rates and active subscriptions at the end of each day.
+      const endOfDay = { type: "point", at: new Date("2026-11-03T23:59:59.999Z") };
+      expect(byKey.get("polar.mrr.usd")).toMatchObject({ kind: "recurring_revenue", label: "Monthly recurring revenue at the end of 2026-11-03 (USD)", timeframe: endOfDay });
+      expect(byKey.get("polar.subscriptions.active")).toMatchObject({ label: "Active subscriptions at the end of 2026-11-03", timeframe: endOfDay });
+      // Past days are never spend of the current billing period.
+      expect(dashboardSpendAfterSync(polarAdapter, result.metrics, now)).toEqual(dashboardSpendAfterSync(polarAdapter, live(result.metrics), now));
+    });
+
+    it.each([
+      { boundary: "min_date after backfillFrom", limits: { ...metricsLimitsFixture, min_date: "2026-10-01" }, start: "2026-10-01", shortened: true },
+      { boundary: "min_date on backfillFrom", limits: { ...metricsLimitsFixture, min_date: "2026-09-09" }, start: "2026-09-09", shortened: false },
+      {
+        boundary: "a daily read of at most 30 days",
+        limits: { ...metricsLimitsFixture, intervals: { ...metricsLimitsFixture.intervals, day: { min_days: 0, max_days: 30 } } },
+        start: "2026-10-12",
+        shortened: true,
+      },
+    ])("starts the read where Polar's limits allow ($boundary)", async ({ limits, start, shortened }) => {
+      const { calls, logger, result: pending } = sync(backfillRoutes(undefined, limits), undefined, now, backfill);
+      const result = await pending;
+
+      expect(checkSyncResult(polarAdapter, orgId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(calls.find((call) => call.url.pathname === "/v1/metrics/")?.url.searchParams.get("start_date")).toBe(start);
+      expect(pastDates(result.metrics).at(0)).toBe(start);
+      if (shortened) expect(logger.warn).toHaveBeenCalledWith("polar.metrics.backfill_shortened", expect.objectContaining({ backfillFrom: backfill }));
+      else expect(logger.warn).not.toHaveBeenCalledWith("polar.metrics.backfill_shortened", expect.anything());
+      // Days before a start moved later were never asked for, so none is missing.
+      expect(logger.warn).not.toHaveBeenCalledWith("polar.metrics.days_absent", expect.anything());
+    });
+
+    it("leaves out, and logs, a past day's null value and a past day's fees below zero, keeping the rest of the day", async () => {
+      const periods = withDays({
+        "2026-10-20": { revenue: null },
+        "2026-10-21": { revenue: 1000, net_revenue: 1001 },
+        "2026-10-22": { monthly_recurring_revenue: null },
+      });
+      const { logger, result: pending } = sync(backfillRoutes(periods), undefined, now, backfill);
+      const result = await pending;
+
+      expect(checkSyncResult(polarAdapter, orgId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(Object.keys(onDay(result.metrics, "2026-10-20")).sort()).toEqual([
+        "polar.arr.usd",
+        "polar.mrr.usd",
+        "polar.orders.month",
+        "polar.subscriptions.active",
+        "polar.subscriptions.canceled.month",
+        "polar.subscriptions.new.month",
+      ]);
+      expect(onDay(result.metrics, "2026-10-21")).not.toHaveProperty(["polar.fees.month.usd"]);
+      expect(onDay(result.metrics, "2026-10-21")).toHaveProperty(["polar.revenue.month.usd"], 1000);
+      expect(onDay(result.metrics, "2026-10-22")).not.toHaveProperty(["polar.mrr.usd"]);
+      expect(onDay(result.metrics, "2026-10-22")).toHaveProperty(["polar.arr.usd"], 1800000);
+      expect(logger.warn).toHaveBeenCalledWith("polar.metrics.day_missing", { forDate: "2026-10-20", metrics: ["revenue"] });
+      expect(logger.warn).toHaveBeenCalledWith("polar.fees.net_credit", { currency: "USD", forDate: "2026-10-21" });
+      expect(logger.warn).toHaveBeenCalledWith("polar.metrics.day_missing", { forDate: "2026-10-22", metrics: ["monthly_recurring_revenue"] });
+    });
+
+    it("logs in one line the days Polar sends no period for, and states the rest", async () => {
+      const absent = ["2026-10-15", "2026-10-20"];
+      const periods = withDays({}).filter((period) => !absent.includes(period.timestamp.slice(0, 10)));
+      const { logger, result: pending } = sync(backfillRoutes(periods), undefined, now, backfill);
+      const result = await pending;
+
+      expect(checkSyncResult(polarAdapter, orgId, result, { backfillFrom: backfill })).toEqual([]);
+      expect(pastDates(result.metrics)).toHaveLength(60);
+      expect(pastDates(result.metrics)).not.toContain("2026-10-15");
+      expect(pastDates(result.metrics)).toContain("2026-10-16");
+      expect(logger.warn).toHaveBeenCalledWith("polar.metrics.days_absent", { forDates: absent });
+      expect(logger.warn.mock.calls.filter(([event]) => event === "polar.metrics.days_absent")).toHaveLength(1);
+    });
+
+    it("states no past days of a metric this month cannot read, since they would have no live reading", async () => {
+      const { result: pending } = sync(backfillRoutes(withDays({ "2026-11-05": { revenue: null } })), undefined, now, backfill);
+      const result = await pending;
+
+      expect(checkSyncResult(polarAdapter, orgId, result, { backfillFrom: backfill })).toEqual([]);
+      const keys = new Set(result.metrics.map((metric) => metric.metricKey));
+      expect(keys.has("polar.revenue.month.usd")).toBe(false);
+      expect(keys.has("polar.fees.month.usd")).toBe(false);
+      expect(onDay(result.metrics, "2026-10-20")).toHaveProperty(["polar.orders.month"], 0);
+    });
   });
 
   it("stops at the pagination cap of 10 pages and reports no partial customer count", async () => {

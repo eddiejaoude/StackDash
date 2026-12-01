@@ -79,7 +79,7 @@ Not requested: `webhooks:read` (StackDash never lists or reads webhooks), `openi
 
 ### Analytics: `GET /v1/metrics/`
 
-One call per organization per sync: `start_date` the first of the current UTC month, `end_date` today, `interval=day`, `timezone=UTC`, `organization_id`, and one `metrics` parameter for each field in the table below, so Polar runs only those queries instead of every series in its schema. The response has one period per day. Currency values are documented as "output in cents"; the response carries no currency field (see [Units](#units-freshness-retention)).
+One call per organization per sync: `start_date` the first of the current UTC month, `end_date` today, `interval=day`, `timezone=UTC`, `organization_id`, and one `metrics` parameter for each field in the table below, so Polar runs only those queries instead of every series in its schema. The response has one period per day. Currency values are documented as "output in cents"; the response carries no currency field (see [Units](#units-freshness-retention)). An organization's first sync starts the same call earlier and reads `GET /v1/metrics/limits` before it (see [Past days on the first sync](#past-days-on-the-first-sync)).
 
 | Polar field | StackDash metric | Kind | How |
 |---|---|---|---|
@@ -99,6 +99,17 @@ Rounding: amounts are summed exactly and rounded once to cents, half to even (`s
 A day with a missing or null value makes that metric unavailable for the sync, never zero. Net revenue above revenue (fees below zero) is not shown as spend and is logged.
 
 Polar's definitions ([Analytics](https://polar.sh/docs/features/analytics)): revenue is "gross revenue from every completed order in the interval", "computed on the order subtotal, before Polar fees and tax". MRR is the sum of every ongoing subscription's net amount normalized to a month, excluding trials and including paused and past-due subscriptions. Active subscriptions are counted at the end of each interval.
+
+### Past days on the first sync
+
+An organization's first sync also stores the 62 days before it (see [Past days on the first sync](../adapters.md#past-days-on-the-first-sync)), so the dashboard compares revenue on the day Polar connects:
+
+1. `GET /v1/metrics/limits` gives `min_date`, the first date the metrics endpoint answers for, and `intervals.day.max_days`, the longest range of one daily request. Polar's source refuses a range whose end date minus its start date, in days, is more than `max_days`, with a `422` validation error before it reads anything (`is_under_limits` in `time_queries.py`, raised by `metrics/endpoints.py`). The metrics call above then starts on the latest of 62 days back, `min_date`, and the earliest start `max_days` allows counting both ends of the range, one day inside Polar's limit, and never later than the month's first day. A start moved later is logged (`polar.metrics.backfill_shortened`). One metrics call still covers it: Polar's source sets `max_days` for a daily interval at 366 (Unverified item 19).
+2. This month's figures come from this month's days, exactly as on every sync.
+3. Every earlier day, and every day of this month before today, is stored as that day's reading under the same keys: revenue, fees, orders, and new and canceled subscriptions as that day's amount, and MRR, ARR, and active subscriptions as their value at the last instant of the day, since Polar counts them at the end of each interval.
+4. A day whose value is null has no reading for that metric (logged as `polar.metrics.day_missing`), and a day whose fees are below zero has no fee reading (logged as `polar.fees.net_credit`). A day from the read's start to yesterday that Polar sends no period for has no readings at all; those days are logged together in one line (`polar.metrics.days_absent`). Days before `min_date` have no readings. A metric this month cannot be read for gets no past days either, because a past day is stored only beside its current reading.
+
+New customers have no past days: the customer list has no date filter and stops at 10 pages. Later syncs read from the first of the month only.
 
 ### New customers: `GET /v1/customers/`
 
@@ -125,9 +136,9 @@ Every event type here needs only a read scope; none was left out for needing a w
 
 - Money: integer cents in USD. The metrics endpoint has no currency field. Polar settles in USD ("Polar's settlement currency (USD)" in the organization schema), and Polar's [multi-currency design document](https://handbook.polar.sh/engineering/design-documents/multi-currency) says metrics are computed in USD. Unverified item 3.
 - Counts: orders, subscriptions, and customers, as numbers with those units.
-- Periods: UTC days from the first of the month to now. Month totals are period metrics from the first of the month to the read time, so the dashboard counts them in the current billing period. MRR, ARR, and active subscriptions are point readings at the read time.
+- Periods: UTC days from the first of the month to now. Month totals are period metrics from the first of the month to the read time, so the dashboard counts them in the current billing period. MRR, ARR, and active subscriptions are point readings at the read time. On the first sync, each UTC day of the 62 before it is also stored as that day's reading: a day's amount for the month totals, and a point at the end of the day for the rest.
 - Freshness: not documented. StackDash polls hourly.
-- Retention: the metrics endpoint has a minimum date per organization (`GET /v1/metrics/limits`, `min_date`); a month to date is always inside it.
+- Retention: the metrics endpoint answers from a minimum date (`GET /v1/metrics/limits`, `min_date`); a month to date is always inside it, and the first sync starts no earlier.
 
 ## Achievements
 
@@ -163,7 +174,7 @@ Counts only, never amounts. The payment and subscription ladder is the same on S
 
 - Production: 500 requests per minute per organization, customer, or OAuth client. Sandbox: 100 per minute.
 - Exceeded: `429` with `Retry-After`. The sync runner backs off with that delay.
-- Budget: about six requests per organization per hourly sync (metrics, customers, orders, two subscription queries, refunds), more only for busy organizations that need extra pages.
+- Budget: about six requests per organization per hourly sync (metrics, customers, orders, two subscription queries, refunds), more only for busy organizations that need extra pages. An organization's first sync adds one, `GET /v1/metrics/limits`.
 
 ## Webhooks
 
@@ -319,6 +330,21 @@ All samples are from documentation, not recorded: shaped after the API reference
 }
 ```
 
+`GET /v1/metrics/limits` (the reference gives the shape without values; these are the values in Polar's source, [`time_queries.py`](https://github.com/polarsource/polar/blob/main/server/polar/kit/time_queries.py)):
+
+```json
+{
+  "min_date": "2023-01-01",
+  "intervals": {
+    "hour": { "min_days": 0, "max_days": 7 },
+    "day": { "min_days": 0, "max_days": 366 },
+    "week": { "min_days": 14, "max_days": 371 },
+    "month": { "min_days": 60, "max_days": 1460 },
+    "year": { "min_days": 366, "max_days": 3650 }
+  }
+}
+```
+
 `GET /v1/orders/` (trimmed; the embedded customer is dropped at the parse boundary):
 
 ```json
@@ -435,7 +461,7 @@ Confirm with a real Polar organization before the adapter is used for real conne
 2. Whether refresh tokens rotate on every use, how long they last, and the exact error for a used, expired, or revoked refresh token (a `400 invalid_grant` is assumed from RFC 6749 section 5.2; `invalid_grant` is treated as revoked with `400` or `401`, and every other code is not).
 3. That every currency value from `GET /v1/metrics/` is in USD cents for organizations selling in other presentment currencies.
 4. Whether `revenue` in the metrics endpoint deducts refunds, and whether `revenue` minus `net_revenue` is exactly the fees Polar keeps (platform fee plus payment processing, without payout fees).
-5. That daily periods with `timezone=UTC` are stamped at 00:00 UTC and include today up to the request time, and that the `metrics` parameter the request names its fields with returns each of them under the same key.
+5. That daily periods with `timezone=UTC` are stamped at 00:00 UTC and include today up to the request time, and that the `metrics` parameter the request names its fields with returns each of them under the same key. The first sync dates each past day by its period's UTC day.
 6. The status code when a token limited to some organizations is asked about another organization (`403`, `404`, or an empty result).
 7. Whether `created_after`, `started_after`, and `canceled_at_after` are inclusive, and whether `sorting=-started_at` is honored together with `started_after`.
 8. Whether revoking the refresh token also revokes the access token, or the other way round.
@@ -449,6 +475,7 @@ Confirm with a real Polar organization before the adapter is used for real conne
 16. Whether `started_at` is already set on `subscription.created` for a subscription that is active at once, and on `subscription.active`.
 17. Whether Polar's consent screen offers `webhooks:write` again on a reconnect of a connection that already holds it.
 18. Whether the dashboard still lets a user type an endpoint's secret, as the "Setup Webhooks" guide and its screenshot say, and which key Polar signs with for a typed one (Standard Webhooks' base64 key, or the UTF-8 bytes of the text). Setup by hand asks for a generated secret until this is known.
+19. That a real organization's `intervals.day.max_days` from `GET /v1/metrics/limits` is 366, as in Polar's source, and that a daily range over it is refused with a `422`, as the source does. The source compares the difference in days (`end_date - start_date <= max_days`), and StackDash stays one day inside it.
 
 ## Sources
 
@@ -483,3 +510,5 @@ All checked 2026-11-05, except the webhook pages, checked 2026-11-16.
 - [API reference 2026-10: Delete Webhook Endpoint](https://polar.sh/docs/api-reference/2026-10/webhooks/delete-webhook-endpoint)
 - [API reference 2026-10: order.paid](https://polar.sh/docs/api-reference/2026-10/order_paid), [subscription.created](https://polar.sh/docs/api-reference/2026-10/subscription_created), [subscription.canceled](https://polar.sh/docs/api-reference/2026-10/subscription_canceled), [subscription.revoked](https://polar.sh/docs/api-reference/2026-10/subscription_revoked), [refund.created](https://polar.sh/docs/api-reference/2026-10/refund_created), [refund.updated](https://polar.sh/docs/api-reference/2026-10/refund_updated) (payload schemas in the [2026-10 OpenAPI document](https://polar.sh/docs/openapi/2026-10.openapi.json))
 - [Standard Webhooks specification](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+- [Polar source: `MIN_DATE` and `MAX_INTERVAL_DAYS` behind `GET /v1/metrics/limits`](https://github.com/polarsource/polar/blob/main/server/polar/kit/time_queries.py), checked 2026-12-01
+- [Polar source: `is_under_limits` refusing a longer range in `GET /v1/metrics/`](https://github.com/polarsource/polar/blob/main/server/polar/metrics/endpoints.py), and the `422` of `PolarRequestValidationError` in [`exceptions.py`](https://github.com/polarsource/polar/blob/main/server/polar/exceptions.py), checked 2026-12-01
