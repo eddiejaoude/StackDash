@@ -30,6 +30,10 @@
  *   a reading, or the provider is unavailable for the window.
  * - A comparison needs every connection behind the current figure to be available in the previous
  *   window as well, and the previous figure is taken over those same connections.
+ * - A connection that first reported after the previous window to date began is too new to compare
+ *   (#678): the figure says the first window it can be, the first whose whole previous window
+ *   comes after its first reading (`comparisonStartDate`). One that reported earlier and still
+ *   cannot is named, and so is every one in a last complete window, which is past.
  * - When no figure can be reported for the window to date because a connection in view has not
  *   synced since its last required day (stale, #267), the strip shows the last complete week or
  *   month instead: the newest one that ended before the day of the newest of those stale syncs,
@@ -160,6 +164,20 @@ export function headlineWindows(kind: HeadlineWindowKind, now: Date): HeadlineWi
 }
 
 /**
+ * The first day of the first window, from the one to date on, whose previous window starts on or
+ * after `firstReading`: when a connection that first reported that day can be compared (#678). For
+ * a week, the Monday on or after a week past `firstReading`.
+ */
+export function comparisonStartDate(firstReading: string, kind: HeadlineWindowKind, now: Date): string {
+  let windows = headlineWindows(kind, now);
+  while (windows.previous.start < firstReading) {
+    // A month is at most 31 days, so 31 days past its first day is in the next month.
+    windows = headlineWindows(kind, new Date(dayStart(addDays(windows.current.start, kind === "week" ? 7 : 31))));
+  }
+  return windows.current.start;
+}
+
+/**
  * The last whole UTC week (Monday to Sunday) or month that ended on or before `through`, against
  * the whole one before it. Whole months differ in length, so October compares with all of September.
  */
@@ -261,6 +279,12 @@ type MoneySeries = Readonly<{
   increments: readonly Increment[];
   /** The first UTC day of every period read, so a last complete month is checked against its own. */
   periodStarts: ReadonlySet<string>;
+  /**
+   * The first UTC day the series reports on its own, so a window can start on it: the first
+   * reading's day when that reading covers it alone, else the day after, since a first reading's
+   * amount spans every day since its period began.
+   */
+  reportsFrom: string;
 }>;
 
 function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string, T[]> {
@@ -309,8 +333,9 @@ function buildMoneySeries(rows: readonly SnapshotInput[], projectedSpend: readon
       previous = row;
     }
     const first = list[0];
+    const opening = increments[0];
     const measure = first === undefined ? null : moneyMeasure(first.kind);
-    if (first === undefined || measure === null || increments.length === 0) continue;
+    if (first === undefined || measure === null || opening === undefined) continue;
     series.push({
       connectionId: first.connection_id,
       measure,
@@ -318,6 +343,7 @@ function buildMoneySeries(rows: readonly SnapshotInput[], projectedSpend: readon
       estimated: isEstimated(first),
       increments,
       periodStarts: new Set(list.map((row) => isoDate(Date.parse(row.period_start ?? "")))),
+      reportsFrom: opening.from === opening.to ? opening.to : addDays(opening.to, 1),
     });
   }
   return series;
@@ -439,15 +465,16 @@ export type FigureSources = Readonly<{
   included: readonly string[];
   /** Provider names that could not report the window; never counted as zero. */
   unavailable: readonly string[];
-  /** Provider names behind the current value with no complete previous window, so no comparison. */
-  previousUnavailable: readonly string[];
 }>;
 
+/** Why the figure has no comparison when a source behind it could not report the previous window. */
+type Gap = Readonly<{ comparisonGap: ComparisonGap | null }>;
+
 /** `lines` is null when no source could report the window. */
-export type MoneyFigure = FigureSources & Readonly<{ lines: readonly MoneyLine[] | null }>;
+export type MoneyFigure = FigureSources & Gap & Readonly<{ lines: readonly MoneyLine[] | null }>;
 
 /** `value` is null when no source could report the window. */
-export type CountFigure = FigureSources & Readonly<{ value: FigureValue | null }>;
+export type CountFigure = FigureSources & Gap & Readonly<{ value: FigureValue | null }>;
 
 export type DeploysFigure = CountFigure & Readonly<{ failed: number | null }>;
 
@@ -456,13 +483,10 @@ export type SignupsFigure = CountFigure & Readonly<{ wholeDays: readonly string[
 
 /**
  * Revenue minus spend, per currency and provenance. `lines` is null unless both revenue and spend
- * have a source; the providers left out on each side are the revenue and spend figures' own.
+ * have a source; the providers left out on each side are the revenue and spend figures' own. Its
+ * comparison needs every source behind either side.
  */
-export type NetFigure = Readonly<{
-  lines: readonly MoneyLine[] | null;
-  /** Providers behind either side with no complete previous window, so no comparison. */
-  previousUnavailable: readonly string[];
-}>;
+export type NetFigure = Gap & Readonly<{ lines: readonly MoneyLine[] | null }>;
 
 /** The providers behind cost per signup, and the ones left out because they could not report. */
 export type CostPerSignupSources = Readonly<{
@@ -567,11 +591,46 @@ function assemble(
 }
 
 function sourcesOf(assembled: Assembled): FigureSources {
-  return {
-    included: names(assembled.included),
-    unavailable: names(assembled.unavailable),
-    previousUnavailable: names(assembled.previousUnavailable),
-  };
+  return { included: names(assembled.included), unavailable: names(assembled.unavailable) };
+}
+
+/**
+ * A connection behind a figure that could not report the previous window, with the first UTC day it
+ * reports the figure from, null when that is not known.
+ */
+type Uncompared = Readonly<{ connection: ConnectionInput; reportsFrom: string | null }>;
+
+/**
+ * Why a figure has no comparison, from the connections behind it that could not report the previous
+ * window; null when every one could. Too new when each of them reports only from after the previous
+ * window to date began, from the first window the last of them can be compared in (#678). Else the
+ * providers by name: one that reported in time failed for another reason, such as a reading that
+ * spans the previous window's edge, and a last complete window is past.
+ */
+function comparisonGapOf(uncompared: readonly Uncompared[], windows: HeadlineWindows): ComparisonGap | null {
+  if (uncompared.length === 0) return null;
+  const providers: ComparisonGap = { reason: "providers", names: names(uncompared.map(({ connection }) => connection)) };
+  if (windows.complete) return providers;
+  // The window to date ends today, so its last day stands for the clock.
+  const today = new Date(dayStart(windows.current.end));
+  let date = windows.current.start;
+  for (const { reportsFrom } of uncompared) {
+    if (reportsFrom === null) return providers;
+    const from = comparisonStartDate(reportsFrom, windows.kind, today);
+    if (from <= windows.current.start) return providers;
+    date = maxDate(date, from);
+  }
+  return { reason: "too_new", date };
+}
+
+/** The latest of the UTC dates, or null when there is none or one is not known. */
+function latestDay(days: readonly (string | null)[]): string | null {
+  let latest: string | null = null;
+  for (const day of days) {
+    if (day === null) return null;
+    latest = latest === null ? day : maxDate(latest, day);
+  }
+  return latest;
 }
 
 /**
@@ -590,15 +649,20 @@ function toLines(current: Totals, previous: Totals | null): MoneyLine[] {
   return currencies.map((currency) => ({ currency, verified: valueFor(currency, false), estimated: valueFor(currency, true) }));
 }
 
-function moneyFigure(assembled: Assembled): MoneyFigure {
-  return { ...sourcesOf(assembled), lines: assembled.current === null ? null : toLines(assembled.current, assembled.previous) };
+function moneyFigure(assembled: Assembled, comparisonGap: ComparisonGap | null): MoneyFigure {
+  return {
+    ...sourcesOf(assembled),
+    comparisonGap,
+    lines: assembled.current === null ? null : toLines(assembled.current, assembled.previous),
+  };
 }
 
-function countFigure(assembled: Assembled): CountFigure {
+function countFigure(assembled: Assembled, comparisonGap: ComparisonGap | null): CountFigure {
   const total = (totals: Totals | null) => (totals === null ? null : [...totals.values()].reduce((sum, value) => sum + value, 0));
   const current = total(assembled.current);
   return {
     ...sourcesOf(assembled),
+    comparisonGap,
     value: current === null ? null : { value: current, comparison: compareValues(current, total(assembled.previous)) },
   };
 }
@@ -666,8 +730,36 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   const signupCandidates = connections.filter((connection) => countsSignupEvents(connection) || reportsDailyTotals(connection));
   const signups = assemble(signupCandidates, signupsOf, specs);
   const deploys = assemble(connections.filter(ownsAny(deployTypes)), eventsOf(deployTypes), specs);
-  const signupsFigure: SignupsFigure = { ...countFigure(signups), wholeDays: names(signupCandidates.filter(reportsDailyTotals)) };
-  const deploysFigure = countFigure(deploys);
+
+  // When each connection that cannot compare yet reports a figure from (#678). One whose own first
+  // reading came before the previous window's first day is not new, whatever the figure's rows say:
+  // a read cut at the cap, or a missed reading, can start them later than it did. One that first
+  // read on that day may still be new to a figure, as its money can span the day, so its rows decide.
+  const firstReadingOf = (connection: ConnectionInput) => input.events.firstReadings.get(connection.id) ?? null;
+  const uncompared = (assembled: Assembled, reportsFrom: (connection: ConnectionInput) => string | null): Uncompared[] =>
+    assembled.previousUnavailable.map((connection) => {
+      const first = firstReadingOf(connection);
+      return { connection, reportsFrom: first !== null && first < windows.previous.start ? first : reportsFrom(connection) };
+    });
+  const moneyFrom = (measure: MoneyMeasure) => (connection: ConnectionInput) =>
+    latestDay(seriesOf(connection, measure).map((entry) => entry.reportsFrom));
+  // A daily total series reports from its first day; each part of a connection's signups must have begun.
+  const signupsFrom = (connection: ConnectionInput) =>
+    latestDay([
+      ...(countsSignupEvents(connection) ? [firstReadingOf(connection)] : []),
+      ...(reportsDailyTotals(connection)
+        ? (dailySeries.get(connection.id) ?? []).map((entry) => [...entry.keys()].sort()[0] ?? null)
+        : []),
+    ]);
+  const revenueUncompared = uncompared(revenue, moneyFrom("revenue"));
+  const spendUncompared = uncompared(spend, moneyFrom("spend"));
+  const signupsUncompared = uncompared(signups, signupsFrom);
+
+  const signupsFigure: SignupsFigure = {
+    ...countFigure(signups, comparisonGapOf(signupsUncompared, windows)),
+    wholeDays: names(signupCandidates.filter(reportsDailyTotals)),
+  };
+  const deploysFigure = countFigure(deploys, comparisonGapOf(uncompared(deploys, firstReadingOf), windows));
   const failed = deploysFigure.value === null ? null : deploys.included.reduce((sum, connection) => {
     return sum + (eventsOf(failedTypes)(connection, specs.current)?.get("count") ?? 0);
   }, 0);
@@ -682,7 +774,7 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   };
   const netCurrent = netTotals(revenue.current, spend.current);
   const net: NetFigure = {
-    previousUnavailable: names([...revenue.previousUnavailable, ...spend.previousUnavailable]),
+    comparisonGap: comparisonGapOf([...revenueUncompared, ...spendUncompared], windows),
     lines: netCurrent === null ? null : toLines(netCurrent, netTotals(revenue.previous, spend.previous)),
   };
 
@@ -701,13 +793,8 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   else if (signupCount === null) costPerSignup = { ...costSources, missing: "signups", lines: null };
   else if (signupCount === 0) costPerSignup = { ...costSources, missing: "no_signups", lines: null };
   else {
-    const unavailableBefore = names([...spend.previousUnavailable, ...signups.previousUnavailable]);
     const comparisonGap: ComparisonGap | null =
-      unavailableBefore.length > 0
-        ? { reason: "providers", names: unavailableBefore }
-        : previousSignups === 0
-          ? { reason: "no_signups" }
-          : null;
+      comparisonGapOf([...spendUncompared, ...signupsUncompared], windows) ?? (previousSignups === 0 ? { reason: "no_signups" } : null);
     const previousCost =
       spend.previous === null || previousSignups === null || previousSignups === 0
         ? null
@@ -735,8 +822,8 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   const behindFigures = [...revenue.included, ...spend.included, ...signups.included, ...deploys.included];
   return {
     windows,
-    revenue: moneyFigure(revenue),
-    spend: moneyFigure(spend),
+    revenue: moneyFigure(revenue, comparisonGapOf(revenueUncompared, windows)),
+    spend: moneyFigure(spend, comparisonGapOf(spendUncompared, windows)),
     net,
     signups: signupsFigure,
     costPerSignup,
@@ -825,10 +912,15 @@ export function headlineEmptyNote(current: HeadlineWindowLabel): string {
   return `Nothing can be shown for ${words.title.toLowerCase()} or for the ${words.completeTitle.toLowerCase()}: each figure needs a reading for every day of its window, and no connection in this view has one. Figures appear once a connection has synced every day of a ${words.noun}.`;
 }
 
-/** Why there is no comparison, when the figure knows more than "unavailable". */
+/**
+ * Why there is no comparison, when the figure knows more than "unavailable". `too_new`: every source
+ * that could not report the previous window connected after it began, so the figure compares from
+ * `date`, a UTC date (#678).
+ */
 export type ComparisonGap =
   | Readonly<{ reason: "providers"; names: readonly string[] }>
-  | Readonly<{ reason: "no_signups" }>;
+  | Readonly<{ reason: "no_signups" }>
+  | Readonly<{ reason: "too_new"; date: string }>;
 
 /**
  * "Up 12 percent from $1,100.00 on the same days last week", or why there is no comparison.
@@ -843,6 +935,7 @@ export function headlineComparisonText(
   const words = WINDOW_WORDS[windows.kind];
   const previous = windows.complete ? words.completePrevious : words.previous;
   if (comparison.status === "unavailable") {
+    if (gap?.reason === "too_new") return `Comparison from ${gap.date}, once a full ${words.noun} has passed since connecting.`;
     if (gap?.reason === "providers" && gap.names.length > 0) {
       return `No comparison: ${formatList(gap.names)} could not report ${previous.name}`;
     }

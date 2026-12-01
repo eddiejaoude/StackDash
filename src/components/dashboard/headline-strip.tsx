@@ -73,11 +73,6 @@ function SourcesLine({ sources }: { sources: FigureSources }) {
   return <p className="text-xs leading-5 text-muted">{parts.join(" ")}</p>;
 }
 
-/** The providers that could not report the previous window, as the reason for no comparison. */
-function providersGap(names: readonly string[]): ComparisonGap | null {
-  return names.length === 0 ? null : { reason: "providers", names };
-}
-
 function Value({
   value,
   format,
@@ -130,7 +125,7 @@ function MoneyFigureBody({ figure, windows, noun }: { figure: MoneyFigure; windo
   if (figure.lines === null) return <UnavailableFigure reason={sourcesUnavailable(figure, noun)} />;
   return (
     <>
-      <MoneyLines lines={figure.lines} gap={providersGap(figure.previousUnavailable)} windows={windows} />
+      <MoneyLines lines={figure.lines} gap={figure.comparisonGap} windows={windows} />
       <SourcesLine sources={figure} />
     </>
   );
@@ -163,7 +158,7 @@ function CountFigureBody({
         value={figure.value}
         format={(value) => formatCount(value, singular, noun)}
         windows={windows}
-        gap={providersGap(figure.previousUnavailable)}
+        gap={figure.comparisonGap}
       />
       {children}
       <SourcesLine sources={figure} />
@@ -211,7 +206,7 @@ function Figures({ strip }: { strip: Strip }) {
             <UnavailableFigure reason="Needs both revenue and spend for this window." />
           ) : (
             <>
-              <MoneyLines lines={net.lines} gap={providersGap(net.previousUnavailable)} windows={windows} />
+              <MoneyLines lines={net.lines} gap={net.comparisonGap} windows={windows} />
               <LeftOut side="revenue" names={strip.revenue.unavailable} />
               <LeftOut side="spend" names={strip.spend.unavailable} />
             </>

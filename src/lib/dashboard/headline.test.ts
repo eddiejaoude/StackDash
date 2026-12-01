@@ -18,6 +18,7 @@ import type { ConnectionInput, SnapshotInput } from "./aggregate";
 import {
   buildHeadline,
   chooseHeadline,
+  comparisonStartDate,
   costPerSignupExplanation,
   fallbackWindows,
   hasFigure,
@@ -280,6 +281,22 @@ describe("headlineWindows", () => {
   });
 });
 
+describe("comparisonStartDate", () => {
+  it.each<[string, string, HeadlineWindowKind, string, string]>([
+    ["a week: the Monday on or after a week past a Friday's first reading", "2026-11-13", "week", "2026-11-13T12:00:00.000Z", "2026-11-23"],
+    ["a week: a Monday's first reading compares from the next Monday", "2026-11-16", "week", "2026-11-17T12:00:00.000Z", "2026-11-23"],
+    ["boundary: first read on the previous window's first day, so this window compares", "2026-11-09", "week", "2026-11-17T12:00:00.000Z", "2026-11-16"],
+    ["boundary: first read the day after it, so a week later", "2026-11-10", "week", "2026-11-17T12:00:00.000Z", "2026-11-23"],
+    ["boundary: first read long before, so this window compares", "2026-01-01", "week", "2026-11-05T12:00:00.000Z", "2026-11-02"],
+    ["a month: the first of the month after the next", "2026-11-13", "month", "2026-11-20T12:00:00.000Z", "2027-01-01"],
+    ["a month: a first reading on the 1st compares from the next month", "2026-12-01", "month", "2026-12-01T00:00:00.000Z", "2027-01-01"],
+    ["a month across a new year, from the last day of a 31 day month", "2026-12-31", "month", "2026-12-31T23:59:59.999Z", "2027-02-01"],
+    ["a month past February, the shortest", "2027-02-01", "month", "2027-02-14T12:00:00.000Z", "2027-03-01"],
+  ])("%s", (_name, firstReading, kind, now, expected) => {
+    expect(comparisonStartDate(firstReading, kind, new Date(now))).toBe(expected);
+  });
+});
+
 describe("buildHeadline money", () => {
   const vercelSpend = runningTotal({ connectionId: vercel.id, metricKey: "vercel.spend.total", perDay: 100, from: "2026-10-01", to: "2026-11-05" });
 
@@ -350,7 +367,7 @@ describe("buildHeadline money", () => {
     const nonSpending = (["gitlab", "resend", "sentry", "supabase"] as const).map((provider) => connection(`c-${provider}`, provider));
     const readings = nonSpending.map((owner) => allowance(owner.id, "2026-10-01"));
     const strip = headline({ snapshots: [...vercelSpend, ...readings], connections: [vercel, ...nonSpending] });
-    expect(strip.spend).toMatchObject({ included: ["Vercel"], unavailable: [], previousUnavailable: [] });
+    expect(strip.spend).toMatchObject({ included: ["Vercel"], unavailable: [], comparisonGap: null });
     expect(strip.costPerSignup).toMatchObject({ spendUnavailable: [] });
     // Boundary: with only those in view, no provider reports spend, so none is named as failing.
     expect(headline({ snapshots: readings, connections: nonSpending }).spend).toMatchObject({ lines: null, included: [], unavailable: [] });
@@ -385,7 +402,8 @@ describe("buildHeadline money", () => {
     expect(week.spend).toMatchObject({ lines: null, unavailable: ["Vercel"] });
     const month = headline({ snapshots: late, connections: [vercel], kind: "month" });
     expect(line(month.spend.lines, "USD")?.verified).toMatchObject({ value: 500, comparison: { status: "unavailable", missing: "previous" } });
-    expect(month.spend.previousUnavailable).toEqual(["Vercel"]);
+    // Its first reading counts 2026-11-01 to 2026-11-04, so the first previous month after it is December.
+    expect(month.spend.comparisonGap).toEqual({ reason: "too_new", date: "2027-01-01" });
   });
 
   it("counts a missed day inside the window from the next reading, but not a missing last required day", () => {
@@ -404,7 +422,8 @@ describe("buildHeadline money", () => {
   it("gives no comparison when a reading spans the previous window's end", () => {
     const strip = headline({ snapshots: vercelSpend.filter((row) => !["2026-10-29", "2026-10-30"].includes(row.snapshot_date)), connections: [vercel] });
     expect(line(strip.spend.lines, "USD")?.verified).toEqual({ value: 400, comparison: { status: "unavailable", missing: "previous" } });
-    expect(strip.spend.previousUnavailable).toEqual(["Vercel"]);
+    // Vercel reported long before last week, so it is named rather than called new.
+    expect(strip.spend.comparisonGap).toEqual({ reason: "providers", names: ["Vercel"] });
   });
 
   it("counts GitHub's daily spend inside its month once, and skips rolling windows", () => {
@@ -451,7 +470,7 @@ describe("buildHeadline money", () => {
       (row) => ({ ...row, amount_minor: 3_100, period_start: "2026-10-01T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z" }),
     );
     const strip = headline({ snapshots: [...monthToDate, ...invoice], connections: [digitalocean] });
-    expect(strip.spend).toMatchObject({ included: ["DigitalOcean"], unavailable: [], previousUnavailable: [] });
+    expect(strip.spend).toMatchObject({ included: ["DigitalOcean"], unavailable: [], comparisonGap: null });
     expect(line(strip.spend.lines, "USD")?.verified?.value).toBe(400);
   });
 
@@ -463,7 +482,7 @@ describe("buildHeadline money", () => {
     // First read on 2026-10-31, the last day of October's period, where its period looks like a
     // total that is still running, then on every day of November's.
     const strip = headline({ snapshots: [...spentSoFar, ...projection(owner.id, metricKey, "2026-10-31", "2026-11-05")], connections: [owner] });
-    expect(strip.spend).toMatchObject({ included: [providerName(provider)], unavailable: [], previousUnavailable: [] });
+    expect(strip.spend).toMatchObject({ included: [providerName(provider)], unavailable: [], comparisonGap: null });
     expect(line(strip.spend.lines, "USD")).toEqual({
       currency: "USD",
       verified: { value: 400, comparison: { status: "change", direction: "same", percent: 0, previous: 400 } },
@@ -560,13 +579,13 @@ describe("buildHeadline counts", () => {
     });
     expect(strip.costPerSignup).toMatchObject({ missing: null, comparisonGap: { reason: "no_signups" } });
     expect(line(strip.costPerSignup.lines, "USD")?.verified).toEqual({ value: 125, comparison: { status: "unavailable", missing: "previous" } });
-    // A source that could not report the previous window is the reason instead.
+    // A source connected after the previous window began is the reason instead.
     const late = headline({
       snapshots: [allowance(supabase.id, "2026-10-28"), ...spend],
       connections: [vercel, supabase],
       events: { current: [{ connection_id: supabase.id, type_id: "supabase.auth.signup", events: 4 }], previous: [] },
     });
-    expect(late.costPerSignup).toMatchObject({ missing: null, comparisonGap: { reason: "providers", names: ["Supabase"] } });
+    expect(late.costPerSignup).toMatchObject({ missing: null, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
   });
 
   it("shows no cost per signup with zero signups, without signups, or without spend", () => {
@@ -588,7 +607,7 @@ describe("buildHeadline counts", () => {
     const strip = headline({ snapshots: [allowance(supabase.id, "2026-10-28")], connections: [supabase] });
     expect(strip.signups).toMatchObject({
       value: { value: 0, comparison: { status: "unavailable", missing: "previous" } },
-      previousUnavailable: ["Supabase"],
+      comparisonGap: { reason: "too_new", date: "2026-11-09" },
     });
   });
 
@@ -626,10 +645,66 @@ describe("buildHeadline counts", () => {
     const thisWeek = [allowance(supabase.id, "2026-11-03")];
     const signups = { current: [{ connection_id: supabase.id, type_id: "supabase.auth.signup", events: 3 }], previous: [] };
     const strip = headline({ snapshots: thisWeek, connections: [supabase], events: signups, firstReadings: new Map([[supabase.id, "2026-10-01"]]) });
-    expect(strip.signups).toMatchObject({ value: { value: 3, comparison: { status: "change", direction: "up", previous: 0 } }, previousUnavailable: [] });
+    expect(strip.signups).toMatchObject({ value: { value: 3, comparison: { status: "change", direction: "up", previous: 0 } }, comparisonGap: null });
     // No first reading at all: connected after the window began.
     const unknown = headline({ snapshots: history, connections: [supabase], events: signups, firstReadings: new Map() });
     expect(unknown.signups).toMatchObject({ value: null, unavailable: ["Supabase"] });
+  });
+});
+
+describe("a connection too new to compare (#678)", () => {
+  const supabaseSignups = { current: [{ connection_id: supabase.id, type_id: "supabase.auth.signup", events: 4 }], previous: [] };
+
+  it("says when signups and deploys compare from, for a connection first read on this week's first day", () => {
+    const strip = headline({
+      snapshots: [allowance(supabase.id, "2026-11-02"), allowance(vercel.id, "2026-10-27")],
+      connections: [supabase, vercel],
+      events: { ...supabaseSignups, current: [...supabaseSignups.current, { connection_id: vercel.id, type_id: "vercel.deployment.succeeded", events: 2 }] },
+    });
+    expect(strip.signups).toMatchObject({ value: { value: 4 }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
+    expect(strip.deploys).toMatchObject({ value: { value: 2 }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
+  });
+
+  it("says when PostHog's daily totals compare from, by their first day", () => {
+    const totals = postHogTotals({ from: "2026-10-27", to: "2026-11-04", signupsOn: () => 5 });
+    const strip = headline({ snapshots: totals, connections: [posthog] });
+    expect(strip.signups).toMatchObject({ value: { value: 15 }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
+  });
+
+  it("never promises a day that has come: money first read on the previous window's first day spans it (boundary)", () => {
+    const spend = runningTotal({ connectionId: vercel.id, metricKey: "vercel.spend.total", perDay: 100, from: "2026-10-26", to: "2026-11-05" });
+    const revenue = runningTotal({ connectionId: stripe.id, metricKey: "stripe.revenue.month.usd", kind: "revenue", perDay: 300, from: "2026-10-01", to: "2026-11-05" });
+    const strip = headline({ snapshots: [...spend, ...revenue], connections: [stripe, vercel] });
+    expect(strip.revenue.comparisonGap).toBeNull();
+    expect(strip.spend.comparisonGap).toEqual({ reason: "too_new", date: "2026-11-09" });
+    // Revenue minus spend compares once both sides do.
+    expect(strip.net.comparisonGap).toEqual({ reason: "too_new", date: "2026-11-09" });
+  });
+
+  it("dates the figure by the last of its new connections to compare", () => {
+    const vercelSpend = runningTotal({ connectionId: vercel.id, metricKey: "vercel.spend.total", perDay: 100, from: "2026-10-15", to: "2026-11-05" });
+    const fakeSpend = runningTotal({ connectionId: fake.id, metricKey: "fake.spend.month", perDay: 100, from: "2026-11-03", to: "2026-11-05" });
+    const strip = headline({ snapshots: [...vercelSpend, ...fakeSpend], connections: [fake, vercel], kind: "month" });
+    expect(line(strip.spend.lines, "USD")?.verified).toMatchObject({ value: 1_000, comparison: { status: "unavailable" } });
+    expect(strip.spend.comparisonGap).toEqual({ reason: "too_new", date: "2027-01-01" });
+  });
+
+  it("names every provider when one of them reported in time and still could not (boundary: one new, one failing)", () => {
+    const gapped = runningTotal({ connectionId: vercel.id, metricKey: "vercel.spend.total", perDay: 100, from: "2026-10-01", to: "2026-11-05", skip: ["2026-10-29", "2026-10-30"] });
+    const fresh = runningTotal({ connectionId: fake.id, metricKey: "fake.spend.month", perDay: 100, from: "2026-10-28", to: "2026-11-05" });
+    const strip = headline({ snapshots: [...gapped, ...fresh], connections: [fake, vercel] });
+    expect(strip.spend.comparisonGap).toEqual({ reason: "providers", names: ["Example provider", "Vercel"] });
+  });
+
+  it("names the provider in a last complete window, which is past (boundary: complete window)", () => {
+    const windows: HeadlineWindows = {
+      kind: "week",
+      complete: true,
+      current: { start: "2026-10-26", end: "2026-11-01" },
+      previous: { start: "2026-10-19", end: "2026-10-25" },
+    };
+    const strip = headline({ snapshots: [allowance(supabase.id, "2026-10-21")], connections: [supabase], events: supabaseSignups, windows });
+    expect(strip.signups).toMatchObject({ value: { value: 4 }, comparisonGap: { reason: "providers", names: ["Supabase"] } });
   });
 });
 
@@ -680,7 +755,7 @@ describe("buildHeadline daily signup totals", () => {
     const missingBefore = headline({ snapshots: totals({ skip: ["2026-10-27"] }), connections: [posthog] });
     expect(missingBefore.signups).toMatchObject({
       value: { value: 120, comparison: { status: "unavailable", missing: "previous" } },
-      previousUnavailable: ["PostHog"],
+      comparisonGap: { reason: "providers", names: ["PostHog"] },
     });
   });
 
@@ -876,6 +951,16 @@ describe("headline copy", () => {
     );
   });
 
+  it("says when a figure whose sources are all new compares from, in place of naming them", () => {
+    const unavailable = { status: "unavailable", missing: "previous" } as const;
+    expect(headlineComparisonText(unavailable, usd, week, { reason: "too_new", date: "2026-11-09" })).toBe(
+      "Comparison from 2026-11-09, once a full week has passed since connecting.",
+    );
+    expect(headlineComparisonText(unavailable, usd, month, { reason: "too_new", date: "2027-01-01" })).toBe(
+      "Comparison from 2027-01-01, once a full month has passed since connecting.",
+    );
+  });
+
   it("compares a last complete window with the whole one before it", () => {
     expect(headlineTitle(week)).toBe("This week so far");
     expect(headlineTitle(lastWeek)).toBe("Last complete week");
@@ -932,6 +1017,7 @@ describe("headline copy", () => {
     const texts = [
       headlineComparisonText({ status: "change", direction: "down", percent: 50, previous: -500 }, usd, week),
       headlineComparisonText({ status: "unavailable", missing: "previous" }, usd, lastWeek),
+      headlineComparisonText({ status: "unavailable", missing: "previous" }, usd, month, { reason: "too_new", date: "2027-01-01" }),
       windowDescription(month),
       costPerSignupExplanation({ spendFrom: ["Vercel"], signupsFrom: ["PostHog"], spendUnavailable: [], signupsUnavailable: [], signupsWholeDays: ["PostHog"] }),
       wholeDaysNote(["PostHog"]),
