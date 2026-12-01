@@ -4,6 +4,7 @@ import { createHmac } from "node:crypto";
 
 import { derivedKey } from "@/lib/crypto/credentials";
 import { clientIpEnv } from "@/lib/env";
+import { formatLondonHourMinute } from "@/lib/format";
 import { clientIp } from "@/lib/public-metrics/requests";
 import { createAdminClient } from "@/lib/supabase/admin";
 
@@ -62,6 +63,12 @@ export function combineDecisions(...decisions: readonly RateLimitDecision[]): Ra
 /** Lowercase hex HMAC-SHA-256, the only form support_rate_limit_counters accepts. */
 export function rateLimitKey(secret: Buffer, scope: RateLimitScope, kind: "user" | "ip", value: string): string {
   return createHmac("sha256", secret).update(`${scope}:${kind}:${value.toLowerCase()}`).digest("hex");
+}
+
+/** How long a refused attempt waits, for its refusal: "about 12 minutes, at 14:05 London time". */
+export function retryWait(retryAt: Date, now: Date): string {
+  const minutes = Math.max(1, Math.ceil((retryAt.getTime() - now.getTime()) / 60_000));
+  return `${minutes === 1 ? "about a minute" : `about ${minutes} minutes`}, at ${formatLondonHourMinute(retryAt)} London time`;
 }
 
 /**

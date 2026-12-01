@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { refresh } from "next/cache";
+import { headers } from "next/headers";
 import { unstable_rethrow } from "next/navigation";
 import { z } from "zod";
 
@@ -66,6 +67,7 @@ import { emailPreferenceUrl, messageOrigin, unsubscribeUrls, workspaceLinks } fr
 import { DESTINATION_KINDS, DIGEST_FREQUENCIES, EMAIL_FREQUENCIES } from "@/lib/notifications/model";
 import { testNotice } from "@/lib/notifications/notice";
 import { unsubscribeToken } from "@/lib/notifications/unsubscribe";
+import { countAttempt, retryWait, type AttemptLimit } from "@/lib/rate-limit/attempts";
 import { Constants } from "@/lib/supabase/database.types";
 import { requireWorkspaceAction } from "@/lib/workspaces/access";
 import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions";
@@ -480,10 +482,9 @@ export async function saveAlertEmails(_previous: AlertActionResult | null, formD
 
 const emailTestSchema = z.object({ workspace: workspaceField }).strict();
 const EMAIL_OFF = "Email is not set up on this instance, so no test email was sent. Post alerts to a channel instead.";
-// One test email per member and workspace a minute: Resend answers a repeat of the same key and
-// body with the first send and sends nothing more (https://resend.com/docs/dashboard/emails/idempotency-keys,
-// checked 2026-12-01). The fake Resend API in e2e does the same.
-const EMAIL_TEST_WINDOW_MS = 60_000;
+// A few test emails an hour per member and per client IP, across every workspace: each one is a
+// real send out of the instance's shared email quota (src/lib/rate-limit/attempts.ts).
+const EMAIL_TEST_LIMIT: AttemptLimit = { perUser: 5, perIp: 20, windowSeconds: 3600 };
 
 /**
  * Sends one test alert email to the signed-in owner or admin's own address, never anyone else's,
@@ -502,6 +503,13 @@ export async function sendAlertEmailTest(_previous: AlertActionResult | null, fo
     if (user.email === null) {
       return { ok: false, message: "Your account has no email address, so no test email was sent. Post alerts to a channel instead." };
     }
+    const limit = await countAttempt("alert-email-test", EMAIL_TEST_LIMIT, user.id, await headers());
+    if (!limit.allowed) {
+      return {
+        ok: false,
+        message: `You have sent several test emails in a short time, so this one was not sent. You can send another in ${retryWait(limit.retryAt, new Date())}.`,
+      };
+    }
     const origin = messageOrigin();
     const urls = unsubscribeUrls(origin, unsubscribeToken(workspace.id, user.id));
     const rendered = renderNoticeEmail(testNotice(workspace.name, { kind: "email" }, workspaceLinks(origin, workspace.slug)), {
@@ -510,9 +518,9 @@ export async function sendAlertEmailTest(_previous: AlertActionResult | null, fo
       unsubscribePageUrl: urls.page,
       oneClickUrl: urls.oneClick,
     });
-    const minute = Math.floor(Date.now() / EMAIL_TEST_WINDOW_MS);
     try {
-      await transport.send({ ...rendered, to: user.email, idempotencyKey: `alert-email-test:${workspace.id}:${user.id}:${minute}` });
+      // Per attempt: it makes a retry of this send a no-op and never folds a second test into the first.
+      await transport.send({ ...rendered, to: user.email, idempotencyKey: `alert-email-test:${randomUUID()}` });
     } catch (error) {
       if (!(error instanceof EmailSendError)) throw error;
       const referenceId = logError("alerts.email_test_rejected", error, { workspaceId: workspace.id, retryable: error.retryable });

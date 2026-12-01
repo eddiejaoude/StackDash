@@ -3,8 +3,8 @@ import "server-only";
 import { unstable_rethrow } from "next/navigation";
 import { z } from "zod";
 
-import { formatLondonHourMinute } from "@/lib/format";
 import { logError } from "@/lib/log/logger";
+import { retryWait } from "@/lib/rate-limit/attempts";
 
 import { claimAttachment } from "./attachment-store";
 import { ATTACHMENT_MIME_TYPES, attachmentRefusalMessage } from "./attachments";
@@ -77,8 +77,7 @@ export function bodyFailure(reason: Extract<BodyCheck, { ok: false }>["reason"])
 
 /** The rate limit's refusal: when sending (or attaching) works again, in minutes and London time. */
 function rateLimited(what: "send" | "claim", retryAt: Date, now: Date): SupportFailure {
-  const minutes = Math.max(1, Math.ceil((retryAt.getTime() - now.getTime()) / 60_000));
-  const wait = `${minutes === 1 ? "about a minute" : `about ${minutes} minutes`}, at ${formatLondonHourMinute(retryAt)} London time`;
+  const wait = retryWait(retryAt, now);
   const message =
     what === "send"
       ? `You have sent many messages in a short time, so this one was not sent. You can send again in ${wait}. Your message is still here.`

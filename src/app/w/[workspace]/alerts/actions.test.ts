@@ -4,6 +4,7 @@ import type { AlertRule } from "@/lib/data/alert-rules";
 import type { ConnectionSummary } from "@/lib/data/connections";
 import { EmailSendError, type EmailMessage, type EmailTransport } from "@/lib/email/send";
 import type { EmailFrequency } from "@/lib/notifications/model";
+import type { AttemptLimit, RateLimitDecision } from "@/lib/rate-limit/attempts";
 import type { WorkspaceAccess } from "@/lib/workspaces/access";
 import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions";
 
@@ -16,7 +17,7 @@ import { acknowledgeAllAlerts, addConnectAlerts, sendAlertEmailTest } from "./ac
  *
  * The alerts offered at connect (#702): which rule is added comes from the connection re-read on
  * the server, never the form; and the test alert email goes to the signed-in member's own address
- * only, once, recording "As each alert happens" when they never chose a setting.
+ * only, a few an hour at most, recording "As each alert happens" when they never chose a setting.
  */
 
 const mocks = vi.hoisted(() => ({
@@ -31,9 +32,15 @@ const mocks = vi.hoisted(() => ({
   transport: vi.fn<() => EmailTransport | null>(),
   savedFrequency: vi.fn<(workspaceId: string, userId: string) => Promise<EmailFrequency | null>>(),
   saveFrequency: vi.fn<(workspaceId: string, userId: string, frequency: EmailFrequency) => Promise<boolean>>(),
+  countAttempt: vi.fn<(scope: string, limit: AttemptLimit, userId: string, headers: Headers) => Promise<RateLimitDecision>>(),
 }));
 
 vi.mock("next/cache", () => ({ refresh: mocks.refresh }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers({ "x-forwarded-for": "203.0.113.7" }) }));
+vi.mock("@/lib/rate-limit/attempts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/rate-limit/attempts")>()),
+  countAttempt: mocks.countAttempt,
+}));
 vi.mock("@/lib/workspaces/access", () => ({ requireWorkspaceAction: mocks.requireWorkspaceAction }));
 vi.mock("@/lib/data/triggered-alerts", () => ({
   acknowledgeAllTriggeredAlerts: mocks.acknowledgeAll,
@@ -80,6 +87,7 @@ beforeEach(() => {
   mocks.insertSpend.mockResolvedValue(1);
   mocks.savedFrequency.mockResolvedValue(null);
   mocks.saveFrequency.mockResolvedValue(true);
+  mocks.countAttempt.mockResolvedValue({ allowed: true });
 });
 
 describe("acknowledgeAllAlerts", () => {
@@ -272,7 +280,53 @@ describe("sendAlertEmailTest", () => {
     expect(message?.text).toContain("This is a test message for your alert emails.");
     expect(message?.text).toContain("Unsubscribe: ");
     expect(message?.headers?.["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
-    expect(message?.idempotencyKey).toMatch(new RegExp(`^alert-email-test:${ACCESS.workspace.id}:${ACCESS.user.id}:\\d+$`));
+    expect(message?.idempotencyKey).toMatch(/^alert-email-test:[0-9a-f-]{36}$/);
+  });
+
+  it("counts the attempt against the member and the request's client IP before it sends", async () => {
+    mocks.countAttempt.mockImplementation(async () => {
+      expect(sent).toHaveLength(0);
+      return { allowed: true };
+    });
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(mocks.countAttempt).toHaveBeenCalledTimes(1);
+    const [scope, limit, userId, headers] = mocks.countAttempt.mock.calls[0] ?? [];
+    expect([scope, userId, headers?.get("x-forwarded-for")]).toEqual(["alert-email-test", ACCESS.user.id, "203.0.113.7"]);
+    expect(limit).toEqual({ perUser: 5, perIp: 20, windowSeconds: 3600 });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("sends a second test the limit allows as a send of its own, never folded into the first by its key", async () => {
+    await sendAlertEmailTest(null, form({ workspace: "acme" }));
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.idempotencyKey).not.toBe(sent[1]?.idempotencyKey);
+  });
+
+  it("refuses a test past the limit, says when another can be sent, and sends and records nothing", async () => {
+    vi.useFakeTimers({ now: new Date("2026-12-01T14:00:00.000Z"), toFake: ["Date"] });
+    try {
+      mocks.countAttempt.mockResolvedValue({ allowed: false, retryAt: new Date("2026-12-01T14:12:00.000Z") });
+      expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({
+        ok: false,
+        message:
+          "You have sent several test emails in a short time, so this one was not sent. You can send another in about 12 minutes, at 14:12 London time.",
+      });
+      expect(sent).toHaveLength(0);
+      expect(mocks.saveFrequency).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends nothing when the attempt cannot be counted (boundary: the limiter fails closed here)", async () => {
+    mocks.countAttempt.mockRejectedValue(new Error("Counting an attempt failed"));
+    expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({
+      ok: false,
+      message: "The test email could not be sent. Try again in a moment.",
+      referenceId: "ref-268",
+    });
+    expect(sent).toHaveLength(0);
   });
 
   it("records As each alert happens when the member never chose a setting", async () => {
