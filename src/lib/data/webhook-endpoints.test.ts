@@ -14,6 +14,7 @@ import {
   forgetSourceWebhooks,
   getConnectionWebhook,
   insertWebhookEndpoint,
+  listKeptSourceWebhooks,
   listWebhookSources,
   loadWebhookEndpoint,
   markSourceWebhookCurrent,
@@ -333,5 +334,25 @@ describe("webhook sources (#428)", () => {
     const { db } = fakeSupabase({ webhook_sources: [] });
     vi.mocked(createAdminClient).mockReturnValue(db);
     expect(await listWebhookSources(ENDPOINT_ID)).toEqual([]);
+  });
+
+  it("lists only the webhooks a disconnect kept on this endpoint, by name, for the after-sync pass to replace (#534)", async () => {
+    const kept = (row: Row): Row => ({ ...row, kept_on_disconnect: true });
+    const { db } = fakeSupabase({
+      webhook_sources: [
+        kept(source("10", ENDPOINT_ID, "group1/web", "21", null)),
+        kept(source("9", ENDPOINT_ID, "group1/api", "17", null)),
+        { ...source("11", ENDPOINT_ID, "group1/docs", "22", null), kept_on_disconnect: false },
+        // Marked, but known only from its deliveries: no webhook of StackDash's to delete.
+        kept(source("12", ENDPOINT_ID, "group1/site", null, null)),
+        kept(source("9", "28100000-0000-4000-8000-000000000009", "group1/api", "17", null)),
+      ],
+    });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+
+    expect(await listKeptSourceWebhooks(ENDPOINT_ID)).toEqual([
+      { sourceId: "9", name: "group1/api", providerWebhookId: "17" },
+      { sourceId: "10", name: "group1/web", providerWebhookId: "21" },
+    ]);
   });
 });

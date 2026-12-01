@@ -25,6 +25,7 @@ import {
   getConnectionWebhook,
   getWebhookEndpointSetup,
   insertWebhookEndpoint,
+  listKeptSourceWebhooks,
   listWebhookSources,
   loadWebhookEndpoint,
   markSourceWebhookCurrent,
@@ -75,6 +76,7 @@ vi.mock("@/lib/data/webhook-endpoints", async (importOriginal) => {
     getConnectionWebhook: vi.fn(),
     getWebhookEndpointSetup: vi.fn(),
     insertWebhookEndpoint: vi.fn(),
+    listKeptSourceWebhooks: vi.fn(),
     listWebhookSources: vi.fn(),
     loadWebhookEndpoint: vi.fn(),
     markSourceWebhookCurrent: vi.fn(),
@@ -515,6 +517,7 @@ describe("one webhook per source (#428)", () => {
     vi.mocked(noteSourcesWithoutWebhook).mockResolvedValue(true);
     vi.mocked(forgetSourceWebhooks).mockResolvedValue();
     vi.mocked(listWebhookSources).mockResolvedValue([]);
+    vi.mocked(listKeptSourceWebhooks).mockResolvedValue([]);
     vi.mocked(markSourceWebhookCurrent).mockResolvedValue();
     vi.mocked(loadCredential).mockResolvedValue(WRITE);
     vi.stubEnv("NEXT_PUBLIC_SITE_URL", ORIGIN);
@@ -925,6 +928,78 @@ describe("one webhook per source (#428)", () => {
       expect(listSources).not.toHaveBeenCalled();
       expect(create).not.toHaveBeenCalled();
       expect(log.warn).toHaveBeenCalledWith("webhook_setup.sources_deferred", expect.objectContaining({ step: "list" }));
+    });
+
+    describe("webhooks a disconnect left (#534)", () => {
+      // Both projects the sync reads still have the rows a disconnect kept; 1001's webhook is also
+      // one an older build made.
+      const KEPT: SourceWebhook[] = [
+        { sourceId: "1001", name: "example-group/web", providerWebhookId: "hook_1001" },
+        { sourceId: "1002", name: "example-group/api", providerWebhookId: "hook_1002" },
+      ];
+
+      /** The endpoint's rows, source to webhook id, as the database holds them through the pass. */
+      function keptRows() {
+        const rows = new Map<string, string | null>(KEPT.map((hook) => [hook.sourceId, hook.providerWebhookId]));
+        vi.mocked(listWebhookSources).mockResolvedValue(
+          KEPT.map((hook) => ({ ...hook, providerWebhookOutdated: hook.sourceId === "1001", lastDeliveryAt: null })),
+        );
+        vi.mocked(listKeptSourceWebhooks).mockResolvedValue(KEPT);
+        vi.mocked(forgetSourceWebhooks).mockImplementation(({ hooks: forgotten }) => {
+          for (const hook of forgotten) if (rows.get(hook.sourceId) === hook.providerWebhookId) rows.delete(hook.sourceId);
+          return Promise.resolve();
+        });
+        vi.mocked(saveCreatedWebhookSource).mockImplementation(({ source, providerWebhookId }) => {
+          if ((rows.get(source.id) ?? null) !== null) return Promise.resolve(false);
+          rows.set(source.id, providerWebhookId);
+          return Promise.resolve(true);
+        });
+        return rows;
+      }
+
+      it("deletes each one and gives its project a new webhook, so no row is left naming one the user deleted by hand", async () => {
+        const { remove, create, update } = withSourceSpies();
+        create.mockImplementation(({ sourceId }) => Promise.resolve({ webhookId: `new_${sourceId}` }));
+        const rows = keptRows();
+
+        expect(await addMissingSourceWebhooks(WORKSPACE_ID, CONNECTION_ID, "gitlab")).toBe(2);
+
+        // One already deleted by hand answers 404, which GitLab's remove counts as deleted.
+        expect(remove.mock.calls.map(([input]) => input)).toEqual([
+          { credential: WRITE, webhookId: "hook_1001", sourceId: "1001" },
+          { credential: WRITE, webhookId: "hook_1002", sourceId: "1002" },
+        ]);
+        expect(Object.fromEntries(rows)).toEqual({ "1001": "new_1001", "1002": "new_1002" });
+        // Deleted rather than updated, although an older build made it.
+        expect(update).not.toHaveBeenCalled();
+      });
+
+      it("keeps the row and its mark where GitLab refuses the delete, and leaves that project for the next sync (boundary: delete fails)", async () => {
+        const { remove, create } = withSourceSpies();
+        create.mockImplementation(({ sourceId }) => Promise.resolve({ webhookId: `new_${sourceId}` }));
+        remove.mockImplementation(({ sourceId }) => (sourceId === "1001" ? Promise.reject(new Error("403 Forbidden")) : Promise.resolve()));
+        const rows = keptRows();
+
+        expect(await addMissingSourceWebhooks(WORKSPACE_ID, CONNECTION_ID, "gitlab")).toBe(1);
+
+        expect(Object.fromEntries(rows)).toEqual({ "1001": "hook_1001", "1002": "new_1002" });
+        expect(create.mock.calls.map(([input]) => input.sourceId)).toEqual(["1002"]);
+        expect(logError).toHaveBeenCalledWith("webhook_setup.kept_sources_failed", expect.any(Error), expect.objectContaining({ failed: 1 }));
+      });
+
+      it("starts no delete once its share of the tick is nearly spent, and lists no project (boundary: every delete takes the timeout)", async () => {
+        const { remove, listSources } = withSourceSpies();
+        const many = Array.from({ length: 40 }, (_, index) => ({ sourceId: String(index + 1), name: `g/p${index + 1}`, providerWebhookId: `hook_${index + 1}` }));
+        vi.mocked(listKeptSourceWebhooks).mockResolvedValue(many);
+        vi.mocked(listWebhookSources).mockResolvedValue(many.map((hook) => ({ ...hook, providerWebhookOutdated: false, lastDeliveryAt: null })));
+        remove.mockImplementation(takesTimeout);
+
+        expect(await addMissingSourceWebhooks(WORKSPACE_ID, CONNECTION_ID, "gitlab")).toBe(0);
+
+        expect(fakeClock.ms - START_MS).toBeLessThanOrEqual(30_000);
+        expect(remove.mock.calls.length).toBeLessThan(many.length);
+        expect(listSources).not.toHaveBeenCalled();
+      });
     });
 
     describe("webhooks an older build made (#617)", () => {

@@ -4,14 +4,15 @@
 -- endpoint; a per-source automatic endpoint names no provider webhook of its own, while every other
 -- automatic endpoint still must; save_created_webhook_source never overwrites a recorded webhook;
 -- delete_webhook_endpoint keeps an endpoint while a source holds a webhook StackDash created and
--- returns those webhooks to delete first, then removes the endpoint once none is left (#534); only
--- the service role reaches the table and the functions.
+-- returns those webhooks to delete first, marking their rows so the pass after a sync replaces
+-- them (kept_on_disconnect), then removes the endpoint once none is left (#534); only the service
+-- role reaches the table and the functions.
 -- Rows are seeded as postgres (the migration owner, which bypasses RLS).
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(27);
+select plan(29);
 
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
@@ -157,6 +158,12 @@ select is(
   3,
   'the endpoint and its sources stay while those webhooks are still at the provider, so a cut-off disconnect can resume'
 );
+select is(
+  (select array_agg(source_id || ' ' || kept_on_disconnect::text order by source_id)
+   from public.webhook_sources where endpoint_id = 'c3500004-0000-4000-8000-000000000002'),
+  array['7 true', '8 true'],
+  'the rows it keeps are marked, so a reconnect replaces those webhooks rather than trusting them'
+);
 
 -- Disconnect deleted both webhooks and forgot their rows; meanwhile a sync recorded a new one on
 -- project 9, and project 10 sent a delivery to a webhook added by hand.
@@ -171,6 +178,12 @@ select is(
     'sources', jsonb_build_array(jsonb_build_object('source_id', '9', 'source_name', 'third/project', 'provider_webhook_id', 'hook-d'))
   ),
   'a webhook recorded while the others were deleted keeps the endpoint and is returned (boundary: a sync raced the disconnect)'
+);
+select is(
+  (select array_agg(source_id || ' ' || kept_on_disconnect::text order by source_id)
+   from public.webhook_sources where endpoint_id = 'c3500004-0000-4000-8000-000000000002'),
+  array['10 false', '9 true'],
+  'only a source holding a webhook StackDash created is marked, not one known from its deliveries'
 );
 
 delete from public.webhook_sources where endpoint_id = 'c3500004-0000-4000-8000-000000000002' and source_id = '9';

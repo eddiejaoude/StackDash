@@ -31,6 +31,7 @@ import {
   getConnectionWebhook,
   getWebhookEndpointSetup,
   insertWebhookEndpoint,
+  listKeptSourceWebhooks,
   listWebhookSources,
   loadWebhookEndpoint,
   markSourceWebhookCurrent,
@@ -40,6 +41,7 @@ import {
   WEBHOOK_SOURCES_PER_ENDPOINT,
   WebhookEndpointExistsError,
   WebhookEndpointLimitError,
+  type SourceWebhook,
   type StoredWebhookSource,
 } from "@/lib/data/webhook-endpoints";
 import { log, logError, type LogFields } from "@/lib/log/logger";
@@ -63,7 +65,10 @@ import { WEBHOOK_ENDPOINTS_PER_WORKSPACE } from "./webhook-copy";
  * `webhook_sources` as soon as it exists, so a webhook is never created without a row that deletes
  * it on disconnect. Disconnect keeps those rows, and the endpoint, until each webhook is deleted at
  * the provider (#534), so a disconnect cut off partway leaves rows naming every webhook still there,
- * and a retry finishes from them. Sources the connection reads later get theirs after a sync
+ * and a retry finishes from them. It marks the rows it keeps (kept_on_disconnect), and the pass
+ * after a sync deletes those webhooks and adds new ones, so a reconnect after a disconnect that left
+ * webhooks never trusts a row naming one the user may have deleted by hand since. Sources the
+ * connection reads later get theirs after a sync
  * (`addMissingSourceWebhooks`). Every path that calls the provider (setup, removal on disconnect,
  * and the after-sync pass) loads the stored credential once and refreshes it through
  * `refreshIfExpiring` (#496) before its first provider call, so one setup, removal, or pass spends a
@@ -273,6 +278,29 @@ async function settleInBatches<T>(
   return { failures, deferred: [] };
 }
 
+/**
+ * Deletes source webhooks at the provider while the budget lasts (the adapter's `remove` counts a
+ * 404 as deleted), and forgets each batch's deleted ones before the next batch starts, so the rows
+ * always name every webhook still there. `onForgotten` gets each forgotten batch. Returns the
+ * failures and the webhooks never tried; a failure to forget is thrown.
+ */
+async function deleteSourceWebhooks(
+  hooks: readonly SourceWebhook[],
+  { endpointId, automatic, credential, ctx }: Pick<SourceWebhooksInput, "endpointId" | "automatic" | "credential" | "ctx">,
+  budget: Budget,
+  onForgotten: (batch: readonly SourceWebhook[]) => void,
+): Promise<Readonly<{ failures: unknown[]; deferred: readonly SourceWebhook[] }>> {
+  return settleInBatches(
+    hooks,
+    budget,
+    (hook) => automatic.remove({ credential, webhookId: hook.providerWebhookId, sourceId: hook.sourceId }, ctx),
+    async (deleted) => {
+      await forgetSourceWebhooks({ endpointId, hooks: deleted });
+      onForgotten(deleted);
+    },
+  );
+}
+
 type SourceWebhooksInput = Readonly<{
   endpointId: string;
   automatic: PerSourceWebhookSetup;
@@ -384,6 +412,24 @@ async function updateOutdatedSourceWebhooks(stored: readonly StoredWebhookSource
     updated: outdated.length - failures.length - deferred.length,
     deferred: deferred.length,
   });
+}
+
+/**
+ * Deletes the webhooks a disconnect left (kept_on_disconnect, #534) and forgets their rows, so the
+ * create step that follows gives each source the connection still reads a new webhook. A row is
+ * never trusted: the user may have deleted its webhook by hand after the disconnect message said
+ * to. A webhook that cannot be deleted, or that the budget does not reach, keeps its row and mark,
+ * and the next sync tries again. Returns the sources whose rows were forgotten.
+ */
+async function replaceKeptSourceWebhooks(kept: readonly SourceWebhook[], input: SourceWebhooksInput, budget: Budget): Promise<ReadonlySet<string>> {
+  const forgotten = new Set<string>();
+  if (kept.length === 0) return forgotten;
+  const { failures, deferred } = await deleteSourceWebhooks(kept, input, budget, (batch) => {
+    for (const hook of batch) forgotten.add(hook.sourceId);
+  });
+  if (failures.length > 0) logError("webhook_setup.kept_sources_failed", failures[0], { ...input.fields, failed: failures.length });
+  log.info("webhook_setup.kept_sources_deleted", { ...input.fields, kept: kept.length, deleted: forgotten.size, deferred: deferred.length });
+  return forgotten;
 }
 
 type PerSourceTarget = Readonly<{
@@ -514,8 +560,10 @@ export async function setUpWebhookAutomatically({
  * connection whose webhooks were set up automatically per source, so a project added later gets
  * one on the next sync, and a project whose webhook failed before is tried again. A source with
  * StackDash's webhook recorded is left alone, including one the user deleted at the provider since,
- * except that one an older build made is updated once first (#617, updateOutdatedSourceWebhooks).
- * The URL is built on the instance's public origin, as other work done from a job is
+ * except that one an older build made is updated once first (#617, updateOutdatedSourceWebhooks),
+ * and one a disconnect left is deleted and replaced first (#534, replaceKeptSourceWebhooks), which
+ * is how a reconnect after a disconnect that left webhooks gets back to one live webhook per
+ * project. The URL is built on the instance's public origin, as other work done from a job is
  * (NEXT_PUBLIC_SITE_URL). Stops starting provider calls once AFTER_SYNC_BUDGET_MS runs out (#534):
  * what it did not reach waits for the next sync. Returns how many webhooks it created; throws when
  * every one it tried failed. Returns at once, with no query, for a provider without per-source
@@ -534,10 +582,11 @@ export async function addMissingSourceWebhooks(workspaceId: string, connectionId
 
   // Usually fresh, since the sync has just refreshed it, but refreshed here too (#496): a sync that
   // read many accounts can leave it close to expiry, and no refresh token is spent outside the lock.
-  const [loaded, accountIds, stored] = await Promise.all([
+  const [loaded, accountIds, listed, kept] = await Promise.all([
     loadCredential({ workspaceId, connectionId }),
     includedAccountIds(workspaceId, connectionId),
     listWebhookSources(endpoint.id),
+    listKeptSourceWebhooks(endpoint.id),
   ]);
   if (loaded === null) return 0;
   if (automatic.extraPermissions.some((permission) => !loaded.scopes.includes(permission.scope))) {
@@ -553,7 +602,16 @@ export async function addMissingSourceWebhooks(workspaceId: string, connectionId
 
   const url = webhookUrl(messageOrigin(), provider, endpoint.id);
   const input: SourceWebhooksInput = { endpointId: endpoint.id, automatic, credential, url, secret: endpoint.secret, ctx, fields };
-  await updateOutdatedSourceWebhooks(stored, input, budget);
+  const forgotten = await replaceKeptSourceWebhooks(kept, input, budget);
+  // A forgotten source counts as missing below, so it gets a new webhook; one still kept is left
+  // for the next sync, and never updated, since it is to be deleted.
+  const stored = listed.filter((source) => !forgotten.has(source.sourceId));
+  const keptIds = new Set(kept.map((hook) => hook.sourceId));
+  await updateOutdatedSourceWebhooks(
+    stored.filter((source) => !keptIds.has(source.sourceId)),
+    input,
+    budget,
+  );
   if (!hasTimeForCall(budget)) {
     log.warn("webhook_setup.sources_deferred", { ...fields, step: "list" });
     return 0;
@@ -637,12 +695,11 @@ export async function removeConnectionWebhook({
     if (automatic.per === "source") {
       const endpoint = await getWebhookEndpointSetup(workspaceId, connectionId);
       if (endpoint === null) throw new Error("The endpoint was deleted while its webhooks were being removed.");
-      const { failures, deferred } = await settleInBatches(
+      const { failures, deferred } = await deleteSourceWebhooks(
         removed.sourceWebhooks,
+        { endpointId: endpoint.id, automatic, credential: current, ctx },
         budget,
-        (hook) => automatic.remove({ credential: current, webhookId: hook.providerWebhookId, sourceId: hook.sourceId }, ctx),
-        async (deleted) => {
-          await forgetSourceWebhooks({ endpointId: endpoint.id, hooks: deleted });
+        (deleted) => {
           left = left.filter((hook) => !deleted.includes(hook));
         },
       );
