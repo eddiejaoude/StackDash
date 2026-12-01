@@ -480,7 +480,9 @@ async function syncBilling(
 
   // A row belongs to the month when its billing day starts in it: the previous month's last
   // billing day runs into the 1st until 07:00 or 08:00 UTC, and is that month's daily amount on a
-  // first sync, so the month to date must not count it again.
+  // first sync, so the month to date must not count it again. What that day gains after the old
+  // month's last read before 00:00 UTC on the 1st is in no reading on a later sync, and a first
+  // sync before that day ends stores it partial for good (#731).
   const monthCharges = charges.filter((charge) => charge.ChargePeriodStart >= from);
   const byCategory: ChargesByCategory = new Map(chargeCategories.map((category) => [category, []]));
   for (const charge of monthCharges) byCategory.get(charge.ChargeCategory)?.push(charge.BilledCost);
