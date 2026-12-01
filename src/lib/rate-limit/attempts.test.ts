@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { combineDecisions, rateLimitKey, windowDecision } from "./rate-limit";
+import { combineDecisions, rateLimitKey, windowDecision } from "./attempts";
 
 const START = new Date("2026-11-28T10:00:00.000Z");
 const WIDTH = 300;

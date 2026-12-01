@@ -173,6 +173,7 @@ export function createSimulatedAdapter(profile: SimulatedProfile, provider: Live
     ...(real.signupDailyTotals === undefined ? {} : { signupDailyTotals: real.signupDailyTotals }),
     ...(real.dailyTotals === undefined ? {} : { dailyTotals: real.dailyTotals }),
     ...(real.projectedSpend === undefined ? {} : { projectedSpend: real.projectedSpend }),
+    ...(real.spendCurrency === undefined ? {} : { spendCurrency: real.spendCurrency }),
     ...(real.beta === undefined ? {} : { beta: real.beta }),
     ...(webhooks === undefined ? {} : { webhooks }),
     oauth: {

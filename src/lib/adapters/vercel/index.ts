@@ -737,6 +737,7 @@ function parseWebhook({ rawBody }: WebhookRequest, ctx: AdapterContext): Webhook
 export const vercelAdapter: ProviderAdapter = {
   id: "vercel",
   displayName: PROVIDER_NAMES.vercel,
+  spendCurrency: BILLING_CURRENCY,
   capabilities: {
     oauth: true,
     polling: true,

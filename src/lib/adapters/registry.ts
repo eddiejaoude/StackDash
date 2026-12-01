@@ -149,6 +149,11 @@ export function declaredCapabilities(provider: ProviderId): AdapterCapabilities 
   return provider === "fake" ? fakeAdapter.capabilities : liveAdapters[provider].capabilities;
 }
 
+/** The fixed currency `provider`'s spend is reported in (`spendCurrency`), whatever the flags say; null when it has none. */
+export function declaredSpendCurrency(provider: ProviderId): string | null {
+  return (provider === "fake" ? fakeAdapter.spendCurrency : liveAdapters[provider].spendCurrency) ?? null;
+}
+
 function readEnv(name: string): string | undefined {
   const value = process.env[name];
   return value === undefined || value.trim() === "" ? undefined : value;

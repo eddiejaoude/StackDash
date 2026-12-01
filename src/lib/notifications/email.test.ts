@@ -119,11 +119,12 @@ describe("alert email", () => {
     expect(email.subject).not.toMatch(/[\r\n]/);
   });
 
-  it("follows the house voice for one alert, many alerts, a digest, and a test", () => {
+  it("follows the house voice for one alert, many alerts, a digest, and a test of a channel or of alert emails", () => {
     expectHouseVoice(alertNotice({ workspaceName: "Acme", alerts: [alert()], links }));
     expectHouseVoice(alertNotice({ workspaceName: "Acme", alerts: [alert(), alert({ id: "b", severity: "warning" })], links }));
     expectHouseVoice(digestNotice(digest, links));
-    expectHouseVoice(testNotice("Acme", "#alerts", links));
+    expectHouseVoice(testNotice("Acme", { kind: "channel", name: "#alerts" }, links));
+    expectHouseVoice(testNotice("Acme", { kind: "email" }, links));
   });
 });
 

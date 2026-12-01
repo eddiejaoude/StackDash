@@ -102,6 +102,28 @@ async function readRuleLinks(
   return rows;
 }
 
+/** How many channels a workspace has, how many receive every alert rule, and how many need attention. */
+export type ChannelCounts = Readonly<{ total: number; allRules: number; needsAttention: number }>;
+
+/**
+ * The workspace's channels counted, for saying where its alerts go without listing them: whether a
+ * member still needs to choose, and whether a channel there would miss a new rule.
+ */
+export async function countDestinations(workspaceId: string): Promise<ChannelCounts> {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("notification_destinations")
+    .select("all_rules, status")
+    .eq("workspace_id", workspaceId)
+    .limit(DESTINATIONS_LIMIT);
+  if (error) throw failure("count", error);
+  return {
+    total: data.length,
+    allRules: data.filter((row) => row.all_rules).length,
+    needsAttention: data.filter((row) => row.status === "needs_attention").length,
+  };
+}
+
 /** The workspace's channels, oldest first, with the rules each one receives. */
 export async function listDestinations(workspaceId: string): Promise<DestinationRow[]> {
   const supabase = await createClient();

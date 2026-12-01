@@ -27,7 +27,7 @@ export const UNREAD_COUNT_CAP = 100;
 
 /**
  * Sending: one window is SEND_WINDOW_SECONDS long, and an attempt is refused once it and the
- * attempts of the window before it pass a limit (src/lib/support/rate-limit.ts). A conversation
+ * attempts of the window before it pass a limit (src/lib/rate-limit/attempts.ts). A conversation
  * at a typing pace never meets it; a script does, and so does a flood of operator email.
  */
 export const SEND_WINDOW_SECONDS = 300;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { onboardingSteps, type OnboardingReads, type OnboardingSteps } from "./onboarding-checklist";
+import { newestActiveConnectionId, onboardingSteps, type OnboardingReads, type OnboardingSteps } from "./onboarding-checklist";
 
 /*
  * The setup checklist's step rules (#674): what makes each step done, which reads count, and the
@@ -53,5 +53,24 @@ describe("onboardingSteps", () => {
 
   it("leaves the assistant step unknown, not to do, when the role cannot read API keys", () => {
     expect(onboardingSteps({ ...NOTHING, hasAssistantKey: null })).toEqual({ ...ALL_TODO, assistant: "unknown" });
+  });
+});
+
+describe("newestActiveConnectionId", () => {
+  // Oldest first, as getWorkspaceScope reads them.
+  it("picks the newest active connection for the alerts offer", () => {
+    const connections = [
+      { id: "first", status: "active" },
+      { id: "second", status: "active" },
+    ] as const;
+    expect(newestActiveConnectionId(connections)).toBe("second");
+  });
+
+  it.each([
+    { case: "no connection", connections: [], expected: null },
+    { case: "only connections that are not active", connections: [{ id: "a", status: "revoked" }, { id: "b", status: "needs_attention" }], expected: null },
+    { case: "a newer one that is not active", connections: [{ id: "a", status: "active" }, { id: "b", status: "pending" }], expected: "a" },
+  ] as const)("skips what has no offer, with $case (boundary)", ({ connections, expected }) => {
+    expect(newestActiveConnectionId(connections)).toBe(expected);
   });
 });

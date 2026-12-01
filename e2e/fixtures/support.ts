@@ -1,5 +1,4 @@
-import { createHmac, hkdfSync, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 
 import { expect, type Browser, type BrowserContext, type Locator, type Page, type WebSocket } from "@playwright/test";
 import { z } from "zod";
@@ -8,6 +7,7 @@ import { ATTACHMENT_BUCKET, SEND_LIMIT_PER_USER, SEND_WINDOW_SECONDS, STAGED_ATT
 
 import { createSyntheticUser, E2E_USERS, findUserId, removeSyntheticUser, type SyntheticUser } from "./auth";
 import { adminClient, personalWorkspace } from "./db";
+import { clearUserAttempts, clientAddress, rateLimitUserKey } from "./rate-limit";
 import { FrameSchema, LIVE_TIMEOUT_MS, StreamReadySchema } from "./realtime";
 
 /*
@@ -41,17 +41,6 @@ export async function removeSupportMember(member: SupportMember): Promise<void> 
     if (removed.error) throw new Error(`Removing the member's support images failed: ${removed.error.message}`);
   }
   await removeSyntheticUser(member.user);
-}
-
-/**
- * A client address in the IPv6 documentation range, new per call. Support chat's rate limit counts
- * by user and by client address (src/lib/support/rate-limit.ts), and every local request comes
- * from one address, so a context that sends gets its own: no other test, and no earlier run within
- * the limit's window, shares the count. Reached directly, the app reads the client from
- * x-forwarded-for, as e2e/project-pages.spec.ts relies on too.
- */
-export function clientAddress(): string {
-  return `2001:db8::${randomBytes(4).toString("hex").replace(/(.{4})(.{4})/, "$1:$2")}`;
 }
 
 /** A browser context signed in as the member, from a client address of its own. */
@@ -123,19 +112,6 @@ export async function expectStreamReady(channel: SupportChannel, topic: string):
 }
 
 /**
- * The rate limit key of the user's sends, made the way src/lib/support/rate-limit.ts makes it
- * (`rateLimitKey`, under `derivedKey("support-rate-limit")` from src/lib/crypto/credentials.ts),
- * both server-only modules this spec cannot import. If either changes, the seeded count lands on
- * another key and the rate limit test fails on the missing refusal, never silently.
- */
-function sendLimitUserKey(userId: string): string {
-  if (existsSync(".env.local")) process.loadEnvFile(".env.local");
-  const encryptionKey = Buffer.from(z.string().min(1).parse(process.env.STACKDASH_ENCRYPTION_KEY).trim(), "base64");
-  const derived = Buffer.from(hkdfSync("sha256", encryptionKey, Buffer.alloc(0), "stackdash key v1:support-rate-limit", 32));
-  return createHmac("sha256", derived).update(`send:user:${userId.toLowerCase()}`).digest("hex");
-}
-
-/**
  * Spends the user's whole send allowance through the counter the app bumps
  * (bump_support_rate_limit), so the next send is refused, without sending the messages. The
  * client address side gets a key nobody uses, so no other sender is limited. The limit counts the
@@ -143,7 +119,7 @@ function sendLimitUserKey(userId: string): string {
  * counts these attempts.
  */
 export async function spendSendLimit(userId: string): Promise<void> {
-  const userKey = sendLimitUserKey(userId);
+  const userKey = rateLimitUserKey("send", userId);
   const ipKey = randomBytes(32).toString("hex");
   for (let attempt = 0; attempt < SEND_LIMIT_PER_USER; attempt += 1) {
     const { error } = await adminClient().rpc("bump_support_rate_limit", {
@@ -165,8 +141,7 @@ export async function clearOperatorSendCount(): Promise<void> {
   const admin = adminClient();
   const operatorId = await findUserId(admin, E2E_USERS.owner.email);
   if (operatorId === null) throw new Error("No e2e owner; global setup creates it.");
-  const { error } = await admin.from("support_rate_limit_counters").delete().eq("key", sendLimitUserKey(operatorId));
-  if (error) throw new Error(`Clearing the e2e owner's support send count failed (code ${error.code}).`);
+  await clearUserAttempts("send", operatorId);
 }
 
 /** How many support emails about the thread the database recorded for `recipient`. */

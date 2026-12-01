@@ -278,3 +278,39 @@ export async function insertSuggestedAllowanceRules(workspaceId: string, provide
   if (error) throw new Error("Failed to add suggested alert rules", { cause: error });
   return rows.length;
 }
+
+/**
+ * Adds the spend amount rule offered when a provider connects (#702): one provider-wide
+ * `spend_amount` rule at `amountMinor` in `currency`. Skipped when a provider-wide spend amount
+ * rule in that currency already exists, whatever its amount, so a double click or a reconnect
+ * never adds a second. Returns how many were added, as `insertSuggestedAllowanceRules` does.
+ */
+export async function insertSuggestedSpendRule(
+  workspaceId: string,
+  provider: ProviderId,
+  amountMinor: number,
+  currency: string,
+): Promise<number> {
+  const supabase = await createClient();
+  const { data: existing, error: readError } = await supabase
+    .from("alert_rules")
+    .select("id")
+    .eq("workspace_id", workspaceId)
+    .eq("kind", "spend_amount")
+    .eq("scope", "provider")
+    .eq("provider", provider)
+    .eq("currency", currency)
+    .limit(1);
+  if (readError) throw new Error("Failed to read existing spend rules", { cause: readError });
+  if (existing.length > 0) return 0;
+  const { error } = await supabase.from("alert_rules").insert({
+    workspace_id: workspaceId,
+    kind: "spend_amount",
+    scope: "provider",
+    provider,
+    threshold_amount_minor: amountMinor,
+    currency,
+  });
+  if (error) throw new Error("Failed to add the suggested spend rule", { cause: error });
+  return 1;
+}
