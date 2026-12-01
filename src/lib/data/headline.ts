@@ -14,13 +14,19 @@ const DAY_MS = 86_400_000;
  * money kinds and the declared daily totals, from the day before the previous window (that day's
  * reading is where the window's first amount starts) to today. A week's money is read from the
  * first day of that day's UTC month instead, so a running total read after a first sync's daily
- * amounts (#706) is netted against every day of its month (`buildMoneySeries`). Read on their own
- * rather than from the trend history, so the allowance and usage rows that make up most of a busy
- * workspace's history do not count toward the read cap. The cap still applies (`loadSnapshots`,
- * 10,000 rows each, newest first): past it the oldest days are left out, so the previous window is
- * named unavailable and the figures lose their comparison, with a `dashboard.snapshots_truncated`
- * warning. `completeFrom` is then the later of the two reads' first whole days, which the
- * dashboard's notice names (#336). Call only after `requireWorkspace` has confirmed membership.
+ * amounts (#706) is netted against every day of its month (`buildMoneySeries`). That read spans up
+ * to 45 days instead of 15, of every connection's money rows, so a workspace reaches the cap about
+ * three times sooner. Read on their own rather than from the trend history, so the allowance and
+ * usage rows that make up most of a busy workspace's history do not count toward the read cap.
+ * The cap still applies (`loadSnapshots`, 10,000 rows each, newest first): past it the oldest days
+ * are left out, with a `dashboard.snapshots_truncated` warning, and `completeFrom`, the later of
+ * the two reads' first whole days, is what the dashboard's notice names (#336). A cut inside the
+ * previous window leaves it unavailable and the figures without their comparison. A cut in the
+ * week's added days, before the day before the previous window, changes no connection read live
+ * since before them, but a running total read after daily amounts keeps its whole span when the
+ * cut took some of them, so the window that holds that span's edge is unavailable for its
+ * connection; the notice is raised either way. Call only after `requireWorkspace` has confirmed
+ * membership.
  */
 export async function getHeadlineSnapshots(
   workspaceId: string,
