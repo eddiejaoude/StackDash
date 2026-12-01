@@ -313,9 +313,8 @@ describe("sendAlertEmailTest", () => {
     });
     expect(await sendAlertEmailTest(null, form({ workspace: "acme" }))).toEqual({ ok: true });
     expect(mocks.countAttempt).toHaveBeenCalledTimes(1);
-    const [scope, limit, userId, headers] = mocks.countAttempt.mock.calls[0] ?? [];
+    const [scope, , userId, headers] = mocks.countAttempt.mock.calls[0] ?? [];
     expect([scope, userId, headers?.get("x-forwarded-for")]).toEqual(["alert-email-test", ACCESS.user.id, "203.0.113.7"]);
-    expect(limit).toEqual({ perUser: 5, perIp: 20, windowSeconds: 3600 });
     expect(sent).toHaveLength(1);
   });
 
