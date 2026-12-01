@@ -6,7 +6,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(22);
+select plan(30);
 
 -- An owner and a viewer of workspace A, and the owner of workspace B.
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
@@ -37,10 +37,11 @@ insert into public.connections (id, workspace_id, provider, status, display_name
 values
   ('a7050004-0000-4000-8000-000000000001', 'a7050002-0000-4000-8000-000000000001', 'github', 'active', 'GitHub', 3600),
   ('a7050004-0000-4000-8000-000000000002', 'a7050002-0000-4000-8000-000000000001', 'github', 'revoked', 'Old GitHub', 3600),
+  ('a7050004-0000-4000-8000-000000000003', 'a7050002-0000-4000-8000-000000000001', 'vercel', 'active', 'Vercel', 3600),
   ('b7050004-0000-4000-8000-000000000001', 'b7050002-0000-4000-8000-000000000001', 'github', 'active', 'GitHub B', 3600);
 
 -- 1 and 2: unassigned and included. 3: in the other project. 4: on the disconnected connection.
--- 5: excluded. 6: workspace B's.
+-- 5: excluded. 6: workspace B's. 7: a Vercel account, unassigned.
 insert into public.external_accounts (id, workspace_id, connection_id, external_id, display_name, kind, project_id, included)
 values
   ('a7050005-0000-4000-8000-000000000001', 'a7050002-0000-4000-8000-000000000001', 'a7050004-0000-4000-8000-000000000001',
@@ -54,7 +55,9 @@ values
   ('a7050005-0000-4000-8000-000000000005', 'a7050002-0000-4000-8000-000000000001', 'a7050004-0000-4000-8000-000000000001',
    'org-5', 'excluded-org', 'organization', null, false),
   ('b7050005-0000-4000-8000-000000000001', 'b7050002-0000-4000-8000-000000000001', 'b7050004-0000-4000-8000-000000000001',
-   'org-b', 'b-org', 'organization', null, true);
+   'org-b', 'b-org', 'organization', null, true),
+  ('a7050005-0000-4000-8000-000000000007', 'a7050002-0000-4000-8000-000000000001', 'a7050004-0000-4000-8000-000000000003',
+   'team-7', 'example-team', 'team', null, true);
 
 -- What publishing in workspace A has written so far: projects, assigned accounts, live rows, events.
 create function pg_temp.written()
@@ -67,6 +70,14 @@ as $$
     (select count(*) from public.published_metrics where workspace_id = 'a7050002-0000-4000-8000-000000000001' and revoked_at is null),
     (select count(*) from public.activity_events
      where workspace_id = 'a7050002-0000-4000-8000-000000000001' and type_id = 'stackdash.metric_published'))
+$$;
+
+-- The project the first publish creates.
+create function pg_temp.badge_project()
+returns uuid
+language sql
+as $$
+  select id from public.projects where workspace_id = 'a7050002-0000-4000-8000-000000000001' and name = 'Badge A'
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -93,55 +104,68 @@ select is_empty(
 -- ---------------------------------------------------------------------------
 select throws_ok(
   $$ select public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000002',
-       array['a7050005-0000-4000-8000-000000000001']::uuid[], 'github-stars', 'exact', 0::smallint,
+       array['a7050005-0000-4000-8000-000000000001']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
        'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A') $$,
   '42501', null,
   'publish_readme_badge: a viewer is refused');
 select throws_ok(
   $$ select public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'b7050001-0000-4000-8000-000000000001',
-       array['a7050005-0000-4000-8000-000000000001']::uuid[], 'github-stars', 'exact', 0::smallint,
+       array['a7050005-0000-4000-8000-000000000001']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
        'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A') $$,
   '42501', null,
   'publish_readme_badge: an owner of another workspace is refused');
 select throws_ok(
   $$ select public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-       array[]::uuid[], 'github-stars', 'exact', 0::smallint, 'Published GitHub stars', null) $$,
+       array[]::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint, 'Published GitHub stars', null) $$,
   '22023', null,
   'publish_readme_badge: neither a project id nor a name is refused');
+select throws_ok(
+  $$ select public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
+       array['a7050005-0000-4000-8000-000000000001']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
+       'Published GitHub stars', 'Project Other product. Exact, current.',
+       p_project_id => 'a7050003-0000-4000-8000-000000000001', p_project_name => 'Badge A') $$,
+  '22023', null,
+  'publish_readme_badge: both a project id and a name are refused');
+select throws_ok(
+  $$ select public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
+       array[]::uuid[], '{}', '{github}', true, 'github-stars', 'exact', 0::smallint,
+       'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A') $$,
+  '22023', null,
+  'publish_readme_badge: a project to create with its page on is refused');
 
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000003']::uuid[], 'github-stars', 'exact', 0::smallint,
-    'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A'),
+    array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000003']::uuid[], '{}', '{github}', false,
+    'github-stars', 'exact', 0::smallint, 'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A'),
   'accounts_changed',
   'publish_readme_badge: an account in another project is refused');
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000004']::uuid[], 'github-stars', 'exact', 0::smallint,
+    array['a7050005-0000-4000-8000-000000000004']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
     'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A'),
   'accounts_changed',
   'publish_readme_badge: an account of a disconnected connection is refused');
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000005']::uuid[], 'github-stars', 'exact', 0::smallint,
+    array['a7050005-0000-4000-8000-000000000005']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
     'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A'),
   'accounts_changed',
   'publish_readme_badge: an excluded account is refused');
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['b7050005-0000-4000-8000-000000000001']::uuid[], 'github-stars', 'exact', 0::smallint,
+    array['b7050005-0000-4000-8000-000000000001']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
     'Published GitHub stars', 'Project Badge A. Exact, current.', p_project_name => 'Badge A'),
   'accounts_changed',
   'publish_readme_badge: another workspace''s account is refused');
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000001']::uuid[], 'github-stars', 'exact', 0::smallint,
+    array['a7050005-0000-4000-8000-000000000001']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
     'Published GitHub stars', 'Project Other product. Exact, current.', p_project_name => '  OTHER product '),
   'project_changed',
   'publish_readme_badge: a name taken since the preview, ignoring case and spaces, is refused');
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000001']::uuid[], 'github-stars', 'exact', 0::smallint,
+    array['a7050005-0000-4000-8000-000000000001']::uuid[], '{}', '{github}', false, 'github-stars', 'exact', 0::smallint,
     'Published GitHub stars', 'Project Gone. Exact, current.', p_project_id => 'a7050003-0000-4000-8000-0000000000ff'),
   'not_found',
   'publish_readme_badge: a project that is gone is not found');
@@ -154,8 +178,9 @@ select is(pg_temp.written(), 'projects=1 assigned=1 live=0 events=0',
 -- ---------------------------------------------------------------------------
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002']::uuid[], 'github-stars', 'tens', 7::smallint,
-    'Published GitHub stars', 'Project Badge A. Rounded down to 10, 7 days late.', p_project_name => ' Badge A '),
+    array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002']::uuid[], '{}', '{github}', false,
+    'github-stars', 'tens', 7::smallint, 'Published GitHub stars', 'Project Badge A. Rounded down to 10, 7 days late.',
+    p_project_name => ' Badge A '),
   'published',
   'publish_readme_badge: an owner publishes into a new project');
 
@@ -165,9 +190,7 @@ select is(
   1,
   'publish_readme_badge: exactly one project, named without the spaces, created by the owner');
 select is(
-  (select array_agg(ea.id order by ea.id)::text from public.external_accounts ea
-   join public.projects p on p.id = ea.project_id
-   where ea.workspace_id = 'a7050002-0000-4000-8000-000000000001' and p.name = 'Badge A'),
+  (select array_agg(ea.id order by ea.id)::text from public.external_accounts ea where ea.project_id = pg_temp.badge_project()),
   '{a7050005-0000-4000-8000-000000000001,a7050005-0000-4000-8000-000000000002}',
   'publish_readme_badge: both accounts are assigned to it');
 select is(
@@ -176,8 +199,7 @@ select is(
   'publish_readme_badge: the other project keeps its account');
 select is(
   (select format('%s %s %s', pm.metric_id, pm.rounding, pm.delay_days) from public.published_metrics pm
-   join public.projects p on p.id = pm.project_id
-   where pm.workspace_id = 'a7050002-0000-4000-8000-000000000001' and p.name = 'Badge A' and pm.revoked_at is null),
+   where pm.project_id = pg_temp.badge_project() and pm.revoked_at is null),
   'github-stars tens 7',
   'publish_readme_badge: one live row with the chosen rounding and delay');
 select is(
@@ -189,21 +211,68 @@ select is(
 
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array[]::uuid[], 'github-stars', 'tens', 7::smallint, 'Published GitHub stars', 'Project Badge A. Rounded down to 10, 7 days late.',
-    p_project_id => (select id from public.projects where workspace_id = 'a7050002-0000-4000-8000-000000000001' and name = 'Badge A')),
+    array[]::uuid[], array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002']::uuid[], '{github}', false,
+    'github-stars', 'tens', 7::smallint, 'Published GitHub stars', 'Project Badge A. Rounded down to 10, 7 days late.',
+    p_project_id => pg_temp.badge_project()),
   'unchanged',
   'publish_readme_badge: the same publication again changes nothing');
 select is(pg_temp.written(), 'projects=2 assigned=3 live=1 events=1',
   'publish_readme_badge: the second call wrote no project, row, or event');
 
--- An account that sits in the reused project already is not an account that changed.
+-- ---------------------------------------------------------------------------
+-- The reused project changed since the preview
+-- ---------------------------------------------------------------------------
 select is(
   public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
-    array['a7050005-0000-4000-8000-000000000001']::uuid[], 'github-stars', 'exact', 0::smallint,
-    'Published GitHub stars', 'Project Badge A. Exact, current.',
-    p_project_id => (select id from public.projects where workspace_id = 'a7050002-0000-4000-8000-000000000001' and name = 'Badge A')),
+    array[]::uuid[], array['a7050005-0000-4000-8000-000000000001']::uuid[], '{github}', false,
+    'github-stars', 'exact', 0::smallint, 'Published GitHub stars', 'Project Badge A. Exact, current.',
+    p_project_id => pg_temp.badge_project()),
+  'accounts_changed',
+  'publish_readme_badge: an account the project gained since the preview is refused');
+select is(
+  public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
+    array[]::uuid[],
+    array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002', 'a7050005-0000-4000-8000-000000000003']::uuid[],
+    '{github}', false, 'github-stars', 'exact', 0::smallint, 'Published GitHub stars', 'Project Badge A. Exact, current.',
+    p_project_id => pg_temp.badge_project()),
+  'accounts_changed',
+  'publish_readme_badge: an account the project lost since the preview is refused');
+select is(
+  public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
+    array['a7050005-0000-4000-8000-000000000001']::uuid[],
+    array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002']::uuid[], '{github}', false,
+    'github-stars', 'exact', 0::smallint, 'Published GitHub stars', 'Project Badge A. Exact, current.',
+    p_project_id => pg_temp.badge_project()),
+  'accounts_changed',
+  'publish_readme_badge: an account to assign that has a project already is refused');
+
+insert into public.project_pages (project_id, workspace_id, slug, enabled)
+select pg_temp.badge_project(), 'a7050002-0000-4000-8000-000000000001', 'badge-a', true;
+select is(
+  public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
+    array[]::uuid[], array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002']::uuid[], '{github}', false,
+    'github-stars', 'exact', 0::smallint, 'Published GitHub stars', 'Project Badge A. Exact, current.',
+    p_project_id => pg_temp.badge_project()),
+  'project_changed',
+  'publish_readme_badge: a project page turned on since the preview is refused');
+
+select is(
+  (select format('%s %s', pm.rounding, pm.delay_days) from public.published_metrics pm
+   where pm.project_id = pg_temp.badge_project() and pm.revoked_at is null),
+  'tens 7',
+  'publish_readme_badge: no refusal of the reused project changed the live row');
+select is(pg_temp.written(), 'projects=2 assigned=3 live=1 events=1',
+  'publish_readme_badge: no refusal of the reused project wrote anything');
+
+-- A Vercel account in the project is not one a GitHub metric counts.
+update public.external_accounts set project_id = pg_temp.badge_project() where id = 'a7050005-0000-4000-8000-000000000007';
+select is(
+  public.publish_readme_badge('a7050002-0000-4000-8000-000000000001', 'a7050001-0000-4000-8000-000000000001',
+    array[]::uuid[], array['a7050005-0000-4000-8000-000000000001', 'a7050005-0000-4000-8000-000000000002']::uuid[], '{github}', true,
+    'github-stars', 'exact', 0::smallint, 'Published GitHub stars', 'Project Badge A. Exact, current.',
+    p_project_id => pg_temp.badge_project()),
   'published',
-  'publish_readme_badge: new options on the reused project publish again');
+  'publish_readme_badge: new options on the reused project, as the preview showed it, publish again');
 select is(
   (select count(*)::int from public.published_metrics pm
    where pm.workspace_id = 'a7050002-0000-4000-8000-000000000001' and pm.revoked_at is null),
