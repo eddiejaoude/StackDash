@@ -55,7 +55,7 @@ Changing either option revokes the publication and publishes a new one, so the h
 
 ## Publishing and the audit trail
 
-Owners and admins publish on a project's public metrics page (Projects, then Public metrics). Every change writes a StackDash event to the workspace timeline in the same transaction:
+Owners and admins publish on a project's public metrics page (Projects, then Public metrics), or one metric as a README badge from the setup checklist's **Add a badge to your README** step. That page previews the first of `github-stars`, `vercel-deployments-30d`, `supabase-signups-30d`, and `resend-emails-month` that has a value, counted over the accounts of the project named after the workspace plus the accounts with no project yet, and says what becomes public before anything does. Its one confirm creates or reuses that project, assigns those accounts to it, and publishes the metric, and refuses if any of that changed since the preview. Every change writes a StackDash event to the workspace timeline in the same transaction:
 
 | Event type | Title | Body |
 |---|---|---|

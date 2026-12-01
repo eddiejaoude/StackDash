@@ -8,7 +8,7 @@ Open your StackDash site and select **Sign in**, then **Continue with GitHub**, 
 
 You land on the **Timeline** of your personal workspace. The navigation along the top of every workspace page holds **Timeline**, **Dashboard**, **Connections**, **Alerts**, **Projects**, and **Settings**.
 
-Under the **Timeline** heading, **Set up this workspace** lists four steps: **Connect a provider**, **Choose where alerts go**, **Connect your assistant**, and **Share a badge**. Each step says **To do** or **Done** from what the workspace already has, and links to the page that completes it, for example **Go to Connections**. Until alerts have somewhere to go, **Choose where alerts go** links with **Set up alerts** to the alerts offered on your newest active connection (see "Set an alert" below). Every step needs the owner or admin role, so a viewer sees why in place of each link. A viewer also sees neither **To do** nor **Done** on **Connect your assistant**, because only owners and admins can see API keys. Select **Hide checklist** to hide it for yourself; it stays hidden after a reload, and every other member still sees it until they hide it too. Once hidden, it cannot be shown again.
+Under the **Timeline** heading, **Set up this workspace** lists four steps: **Connect a provider**, **Choose where alerts go**, **Connect your assistant**, and **Add a badge to your README**. Each step says **To do** or **Done** from what the workspace already has, and links to the page that completes it, for example **Go to Connections**. Until alerts have somewhere to go, **Choose where alerts go** links with **Set up alerts** to the alerts offered on your newest active connection (see "Set an alert" below). Every step needs the owner or admin role, so a viewer sees why in place of each link. A viewer also sees neither **To do** nor **Done** on **Connect your assistant**, because only owners and admins can see API keys. Select **Hide checklist** to hide it for yourself; it stays hidden after a reload, and every other member still sees it until they hide it too. Once hidden, it cannot be shown again.
 
 ## 2. Explore with sample data
 
@@ -56,6 +56,18 @@ A rule raises an alert at most once per billing period. Alerts that fired are li
 ## 6. Publish a metric
 
 Spend, budgets, and alerts are never public. Usage metrics such as deployments or GitHub stars can be, one project at a time, and only after an owner or admin publishes them.
+
+The quickest way to a badge for your README is the **Add a badge to your README** step of **Set up this workspace**: select **Add a badge**. The page preselects the first of **GitHub stars**, **Deployments in 30 days**, **Signups in 30 days**, and **Emails this month** that has a value, and before anything is public it shows:
+
+- the badge exactly as your README will show it, with its value and where it comes from, for example "GitHub stars: 1,204 stars. Verified by StackDash";
+- **Metric**, **Rounding**, and **Timing**, which redraw the badge as you change them;
+- what becomes public (the badge, a card of the same value, and the project's public data) and what stays private (the project name while its project page is off, account and repository names, spend, budgets, and alerts);
+- the project the badge goes in: the one named after your workspace, or a new one with that name;
+- the accounts it counts, none of which are shown publicly. Accounts that belong to other projects are never moved or counted.
+
+Select **Publish badge** to create the project if needed, add the counted accounts that have no project yet, and publish the metric, all at once. The page then shows the badge's Markdown with **Copy badge Markdown**, and the badge, card, and public data addresses. **Unpublish badge** takes it down again; the project and its accounts stay, private. A count over 30 days needs 30 days of stored history, so until then the page says when it **Can show from**, and a metric whose provider is not connected links to **Connections**. If something changed between the preview and your select, for example a new connection, nothing is published and the page asks you to review the new preview.
+
+To publish any other metric, or to choose the project and its accounts yourself:
 
 1. Open **Projects**, enter a **Project name**, and select **Create project**. A project groups accounts from different providers into one product.
 2. Assign accounts to it: open **Connections**, select a connection, and under **Accounts** choose the project in **Project for** that account, then select **Save project**.
