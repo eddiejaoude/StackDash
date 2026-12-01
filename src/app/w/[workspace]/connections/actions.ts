@@ -422,6 +422,10 @@ export async function exploreWithSampleData(
       "The sample data could not be added in full. Any simulated provider it connected is on the Connections page, where it keeps syncing or can be deleted.",
     );
   }
+  // The redirect alone renders only the timeline: the router keeps the workspace layout it already
+  // shows, whose header still counts the empty workspace's connections (#692). The refresh renders
+  // that layout again with the redirect.
+  refresh();
   redirect(`${timelinePath}?${new URLSearchParams({ [SAMPLE_DATA_ADDED_PARAM]: "added" }).toString()}`);
 }
 
