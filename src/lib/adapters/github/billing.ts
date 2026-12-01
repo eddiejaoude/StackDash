@@ -141,9 +141,13 @@ function addTo(groups: Map<string, Group>, key: string, label: string, value: De
 type MetricBase = {
   externalAccountId: string;
   retrievedAt: Date;
+  forDate?: string;
   provenance: Provenance;
   timeframe: Timeframe;
 };
+
+/** When a metric was read, and the past UTC day it is stored on when that is not the day it was read. */
+type Reading = Readonly<{ retrievedAt: Date; forDate?: string }>;
 
 class MetricCollector {
   readonly metrics: AdapterMetric[] = [];
@@ -153,17 +157,17 @@ class MetricCollector {
     private readonly target: BillingTarget,
   ) {}
 
-  base(endpoint: Endpoint, timeframe: Timeframe): MetricBase {
+  base(endpoint: Endpoint, timeframe: Timeframe, reading: Reading): MetricBase {
     return {
       externalAccountId: this.target.externalAccountId,
-      retrievedAt: this.ctx.now(),
+      ...reading,
       provenance: { source: "provider_api", endpoint: endpoint.template },
       timeframe,
     };
   }
 
   /** Rounds each group's exact sum once. Credits and adjustments are netted into the total. */
-  spend(groups: Map<string, Group>, endpoint: Endpoint, timeframe: Timeframe): void {
+  spend(groups: Map<string, Group>, endpoint: Endpoint, timeframe: Timeframe, reading: Reading = { retrievedAt: this.ctx.now() }): void {
     for (const [metricKey, group] of groups) {
       const amountMinor = toMinorUnits(addDecimals(group.values), CURRENCY);
       if (amountMinor < 0) {
@@ -172,7 +176,7 @@ class MetricCollector {
         continue;
       }
       this.metrics.push({
-        ...this.base(endpoint, timeframe),
+        ...this.base(endpoint, timeframe, reading),
         kind: "verified_spend",
         metricKey,
         label: group.label,
@@ -183,12 +187,13 @@ class MetricCollector {
   }
 
   usage(groups: Map<string, Group & { unit: string }>, endpoint: Endpoint, timeframe: Timeframe): void {
+    const reading = { retrievedAt: this.ctx.now() };
     for (const [metricKey, group] of groups) {
       const total = addDecimals(group.values);
       const value = Number(`${total.coefficient}e-${total.scale}`);
       if (value < 0) continue;
       this.metrics.push({
-        ...this.base(endpoint, timeframe),
+        ...this.base(endpoint, timeframe, reading),
         kind: "usage",
         metricKey,
         label: group.label,
@@ -229,17 +234,39 @@ function collectSummary(collector: MetricCollector, items: readonly AggregatedUs
   collector.usage(usage, endpoint, monthTimeframe(month));
 }
 
-function collectDaily(collector: MetricCollector, items: readonly BillingUsageItem[], endpoint: Endpoint): void {
+/**
+ * `/usage` items summed per UTC day (`date`) and product, under the metric name `nameOf` gives a
+ * product. Exact sums: `MetricCollector.spend` rounds each day's product once.
+ */
+function spendPerDay(items: readonly BillingUsageItem[], nameOf: (product: string) => MetricName): Map<string, Map<string, Group>> {
   const byDay = new Map<string, Map<string, Group>>();
   for (const item of items) {
     const day = byDay.get(item.date) ?? new Map<string, Group>();
     byDay.set(item.date, day);
-    const name = billingMetricNames.dailySpend(item.product);
+    const name = nameOf(item.product);
     addTo(day, name.metricKey, name.label, item.netAmount);
   }
-  for (const [date, groups] of byDay) {
-    const start = new Date(`${date}T00:00:00Z`);
-    collector.spend(groups, endpoint, { type: "period", start, end: new Date(start.getTime() + DAY_MS) });
+  return byDay;
+}
+
+/**
+ * Daily spend per product, one row per UTC day. A day has ended once the next UTC day starts, so it
+ * is a finished day (docs/adapters.md, "Past days on the first sync"): stored the day after, over
+ * that day. Yesterday is the live reading. GitHub can still add late usage to a finished day, so
+ * every earlier day of the months read is stated again on every sync, with `forDate` the day after
+ * it: each day keeps its own row, and late usage replaces that row. Today is still running, so it is
+ * first stored tomorrow. That `date` is a UTC day is an assumption (the page's Unverified list).
+ */
+function collectDaily(collector: MetricCollector, items: readonly BillingUsageItem[], endpoint: Endpoint, retrievedAt: Date): void {
+  // One instant for every day, so the day each is stored on is decided against the day it is read
+  // on, even when the sync crosses 00:00 UTC.
+  const today = retrievedAt.toISOString().slice(0, 10);
+  for (const [date, groups] of spendPerDay(items, billingMetricNames.dailySpend)) {
+    const start = Date.parse(`${date}T00:00:00Z`);
+    const storedOn = new Date(start + DAY_MS).toISOString().slice(0, 10);
+    if (storedOn > today) continue;
+    const timeframe: Timeframe = { type: "period", start: new Date(start), end: new Date(start + DAY_MS) };
+    collector.spend(groups, endpoint, timeframe, storedOn === today ? { retrievedAt } : { retrievedAt, forDate: storedOn });
   }
 }
 
@@ -307,7 +334,7 @@ export async function collectBilling(ctx: OAuthContext, target: BillingTarget): 
     else partialErrors.set(endpoints.summary.template, summary.error);
 
     const daily = await read(endpoints.usage, BillingUsageSchema, month);
-    if (daily.ok) collectDaily(collector, daily.value.usageItems, endpoints.usage);
+    if (daily.ok) collectDaily(collector, daily.value.usageItems, endpoints.usage, ctx.now());
     else partialErrors.set(endpoints.usage.template, daily.error);
 
     // Copilot is billed in AI credits since 2026-06-01; premium requests are the legacy fallback

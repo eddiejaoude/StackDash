@@ -12,10 +12,13 @@ import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncCo
  * Idempotent by construction, so a retried or repeated sync never duplicates data:
  * - Snapshots upsert on (external_account_id, metric_key, snapshot_date). The latest row per
  *   (external_account_id, metric_key) is the current value; older rows are the daily history.
- * - A snapshot's date is the UTC day it was read, or the past day it states (`forDate`, only on an
- *   account's first sync, #706). A re-sync of a past day upserts on the same key and replaces its
- *   row, as a second sync of today replaces today's row: only a retried first sync can, and one on
- *   a later UTC day may replace the first attempt's live row of a day with that day's past value.
+ * - A snapshot's date is the UTC day it was read, or the past day it states (`forDate`, #706): any
+ *   past day on an account's first sync, and a finished day on every sync. A re-sync of a past day
+ *   upserts on the same key and replaces its row, as a second sync of today replaces today's row.
+ *   A finished day restated on a later sync replaces the row of that day with a newer reading of
+ *   the same day (GitHub's daily spend per product, which late usage changes). Only a retried
+ *   first sync can restate a daily amount or a point, and one on a later UTC day may replace the
+ *   first attempt's live row of a day with that day's past value.
  *   A daily amount or a point is never the latest row: its key has a live reading in the same batch.
  * - Events insert on (workspace_id, dedupe_key). An event already stored only gains a body it was
  *   stored without (#499): a webhook delivery that lacks a detail the poll reads, such as Vercel's

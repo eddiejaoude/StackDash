@@ -805,7 +805,7 @@ describe("checkSyncResult: past days on the first sync (#706)", () => {
   });
 
   it.each<[string, AdapterMetric[], { backfillFrom?: string }, string]>([
-    ["a past day on a later sync, with no backfillFrom", [monthToDate, pastDay], {}, "metrics[1].forDate: a past day is stated only on an account's first sync"],
+    ["a past day on a later sync, with no backfillFrom", [monthToDate, pastDay], {}, "metrics[1].forDate: only a finished day is stated after an account's first sync"],
     [
       "a day before backfillFrom (boundary)",
       [monthToDate, { ...pastDay, forDate: "2026-09-14", timeframe: dayOf("2026-09-14") }],

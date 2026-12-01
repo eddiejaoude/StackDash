@@ -383,7 +383,7 @@ function batchProblems(label: string, batch: BatchValidation<unknown>): string[]
  * metric kind is a declared capability, a declared projection is estimated spend, and a declared
  * daily total is usage over exactly one whole UTC day. Pass `backfillFrom` for a result of an
  * account's first sync, as the sync runner does (`SyncInput.backfillFrom`): without it, any past
- * day (`AdapterMetric.forDate`) is a problem.
+ * day (`AdapterMetric.forDate`) other than a finished day is a problem.
  */
 export function checkSyncResult(
   adapter: ProviderAdapter<string>,
