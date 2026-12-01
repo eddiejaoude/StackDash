@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { z } from "zod";
 
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { log } from "@/lib/log/logger";
@@ -12,12 +13,33 @@ import type { HistoryEvent, HistoryStore } from "./history";
 import type { DayCount, ProviderCount, YearReviewStore } from "./yearly";
 
 /*
- * The engine's reads for one project (or, with `projectId` null, every included account of the
- * workspace, for the yearly card #151), against Supabase. Every query is scoped to the workspace
- * and to those accounts explicitly, because the public route runs it with the service role, which
- * bypasses row level security. In the app it runs as the signed-in member, and row level security
- * applies as well.
+ * The engine's reads for one scope of included accounts, against Supabase: one project, every
+ * included account of the workspace (the yearly card #151), or one project's accounts plus the
+ * ones with no project yet (the README badge preview, which counts what publishing would assign).
+ * Every query is scoped to the workspace and to those accounts explicitly, because the public route
+ * runs it with the service role, which bypasses row level security. In the app it runs as the
+ * signed-in member, and row level security applies as well.
  */
+
+/**
+ * Which included accounts a store reads. `project_or_unassigned` with a null `projectId` reads the
+ * accounts with no project only: the preview of a project that does not exist yet.
+ */
+export type MetricStoreScope =
+  | Readonly<{ kind: "project"; projectId: string }>
+  | Readonly<{ kind: "workspace" }>
+  | Readonly<{ kind: "project_or_unassigned"; projectId: string | null }>;
+
+function scopeLabel(scope: MetricStoreScope): string {
+  switch (scope.kind) {
+    case "project":
+      return ` project ${scope.projectId}`;
+    case "workspace":
+      return "";
+    case "project_or_unassigned":
+      return scope.projectId === null ? " unassigned accounts" : ` project ${scope.projectId} and unassigned accounts`;
+  }
+}
 
 type MetricKind = Database["public"]["Enums"]["metric_kind"];
 
@@ -39,29 +61,48 @@ const YEAR_REVIEW_COUNT_ROWS = 366 + Constants.public.Enums.provider_id.length +
 type YearReviewCountRow = Readonly<{ bucket: string; day: string | null; provider: Database["public"]["Enums"]["provider_id"] | null; events: number }>;
 
 /**
- * The project (or, with no project, the workspace) has more included accounts than ACCOUNTS_LIMIT,
- * so no number may be computed from what the read returned (#220). Public routes answer it as any
- * failed read; the owner's settings page shows its metrics as unavailable and says why.
+ * The scope has more included accounts than ACCOUNTS_LIMIT, so no number may be computed from what
+ * the read returned (#220). Public routes answer it as any failed read; the owner's settings page
+ * and the README badge page show the metrics as unavailable and say why.
  */
 export class AccountBoundError extends Error {
   override readonly name = "AccountBoundError";
 }
 
+/**
+ * The `or` filter of the `project_or_unassigned` scope. The id goes into the filter's text, where
+ * anything but a uuid could add conditions and, under the service role, read another project's
+ * accounts, so anything else is refused before a request is made.
+ */
+function unassignedOrProjectFilter(projectId: string): string {
+  // `guid`, not `uuid`: fixtures use hand-written ids that skip the RFC version bits.
+  if (!z.guid().safeParse(projectId).success) throw new Error("A metric store's project id must be a uuid");
+  return `project_id.is.null,project_id.eq.${projectId}`;
+}
+
 export function createSupabaseMetricStore(
   db: SupabaseClient<Database>,
   workspaceId: string,
-  projectId: string | null,
+  scope: MetricStoreScope,
 ): HistoryStore & YearReviewStore {
   return {
     async accounts(): Promise<SourceAccount[]> {
       const included = db.from("external_accounts").select("id, connection_id").eq("workspace_id", workspaceId).eq("included", true);
-      const accounts = await (projectId === null ? included : included.eq("project_id", projectId)).order("id").limit(ACCOUNTS_LIMIT + 1);
+      const scoped =
+        scope.kind === "project"
+          ? included.eq("project_id", scope.projectId)
+          : scope.kind === "workspace"
+            ? included
+            : scope.projectId === null
+              ? included.is("project_id", null)
+              : included.or(unassignedOrProjectFilter(scope.projectId));
+      const accounts = await scoped.order("id").limit(ACCOUNTS_LIMIT + 1);
       if (accounts.error) throw new Error("Failed to load the project's accounts", { cause: accounts.error });
       // Every number rests on every included account, so a read that may be missing some publishes
       // nothing (#220).
       if (accounts.data.length > ACCOUNTS_LIMIT) {
         throw new AccountBoundError(
-          `Public metrics read at most ${ACCOUNTS_LIMIT} included accounts, and workspace ${workspaceId}${projectId === null ? "" : ` project ${projectId}`} has more`,
+          `Public metrics read at most ${ACCOUNTS_LIMIT} included accounts, and workspace ${workspaceId}${scopeLabel(scope)} has more`,
         );
       }
       if (accounts.data.length === 0) return [];
@@ -121,7 +162,10 @@ export function createSupabaseMetricStore(
       }, SNAPSHOT_READ_MAX_ROWS);
       // Callers see the cut by the row count (snapshotsWholeFrom in engine.ts), so the mapping below
       // must keep every row.
-      if (!complete) log.warn("public_metrics.snapshots_truncated", { workspaceId, projectId, fromDate, toDate, rows: rows.length });
+      if (!complete) {
+        const projectId = scope.kind === "workspace" ? null : scope.projectId;
+        log.warn("public_metrics.snapshots_truncated", { workspaceId, scope: scope.kind, projectId, fromDate, toDate, rows: rows.length });
+      }
       return rows.map((row) => {
         if (row.value === null) throw new Error("usage_snapshots returned a null value the query excluded");
         return {

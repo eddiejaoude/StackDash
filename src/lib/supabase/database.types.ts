@@ -1307,6 +1307,9 @@ isOneToOne: false
 "publish_metric":
 { Args: { "p_actor_id": string,"p_body": string,"p_delay_days": number,"p_metric_id": Database["public"]['Enums']["public_metric_id"],"p_project_id": string,"p_rounding": Database["public"]['Enums']["published_metric_rounding"],"p_title": string,"p_workspace_id": string }; Returns: string
                            },
+"publish_readme_badge":
+{ Args: { "p_account_ids": (string)[],"p_actor_id": string,"p_body": string,"p_delay_days": number,"p_metric_id": Database["public"]['Enums']["public_metric_id"],"p_page_enabled": boolean,"p_project_account_ids": (string)[],"p_project_id"?: string,"p_project_name"?: string,"p_providers": (Database["public"]['Enums']["provider_id"])[],"p_rounding": Database["public"]['Enums']["published_metric_rounding"],"p_title": string,"p_workspace_id": string }; Returns: string
+                           },
 "publish_self_reported_metric":
 { Args: { "p_actor_id": string,"p_body": string,"p_label": string,"p_project_id": string,"p_title": string,"p_unit": string,"p_value": number,"p_workspace_id": string }; Returns: string
                            },

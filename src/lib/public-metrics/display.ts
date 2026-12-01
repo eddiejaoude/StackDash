@@ -1,13 +1,15 @@
 import { formatPercent, formatQuantity } from "@/lib/format";
 
 import {
+  PUBLISHED_METRIC_DELAYS,
   ROUNDING_LABELS,
   UNIT_NOUNS,
   type MetricUnit,
   type PublishedMetricDelay,
   type PublishedMetricRounding,
 } from "./definitions";
-import type { UnavailableReason } from "./engine";
+import type { ComputedMetric, UnavailableReason } from "./engine";
+import type { PublishedValue } from "./published";
 
 /*
  * How a published value reads. Client-safe: no data access and no adapter or Node module, here or
@@ -57,10 +59,36 @@ export const UNAVAILABLE_LABELS: Record<UnavailableReason, string> = {
   too_many_accounts: "Not computed: too many accounts",
 };
 
+/**
+ * A computed engine value as published with `rounding`: rounded down and marked "at least" when
+ * rounded or a lower bound, or why there is none. Badges, cards, and project pages read every value
+ * through here, and so does the README badge preview before anything is published.
+ */
+export function publishedValue(computed: Pick<ComputedMetric, "result">, unit: MetricUnit, rounding: PublishedMetricRounding): PublishedValue {
+  const { result } = computed;
+  if (result.status === "unavailable") {
+    return { status: "unavailable", reason: result.reason, text: UNAVAILABLE_LABELS[result.reason] };
+  }
+  const display = publishedDisplay(result.value, unit, rounding, result.lowerBound);
+  return {
+    status: "available",
+    value: display.value,
+    text: display.text,
+    atLeast: result.lowerBound || rounding !== "exact",
+    lastSyncedAt: result.lastSyncedAt,
+    simulated: result.simulated,
+  };
+}
+
 /** "Exact, current" or "Rounded down to 100, 7 days late": how a publication is shown. */
 export function publicationSummary(rounding: PublishedMetricRounding, delayDays: PublishedMetricDelay): string {
   return `${ROUNDING_LABELS[rounding]}, ${delayDays === 0 ? "current" : `${delayDays} days late`}`;
 }
+
+/** The timing choices of a publish form: "Current value" and "7 days late", as select values. */
+export const DELAY_CHOICES: readonly Readonly<{ value: `${PublishedMetricDelay}`; label: string }>[] = PUBLISHED_METRIC_DELAYS.map(
+  (days) => ({ value: `${days}`, label: days === 0 ? "Current value" : `${days} days late` }),
+);
 
 /**
  * What "Unpublish everything" reaches in a workspace (#413): live metric publications, engine and

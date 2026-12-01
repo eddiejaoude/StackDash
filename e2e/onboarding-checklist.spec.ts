@@ -19,7 +19,7 @@ const STEPS = [
   { title: "Connect a provider", link: "Go to Connections", href: (slug: string) => `/w/${slug}/connections` },
   { title: "Choose where alerts go", link: "Go to alert settings", href: (slug: string) => `/w/${slug}/alerts/settings#alert-emails` },
   { title: "Connect your assistant", link: "Go to AI assistants", href: (slug: string) => `/w/${slug}/settings#assistants-title` },
-  { title: "Share a badge", link: "Go to Projects", href: (slug: string) => `/w/${slug}/projects` },
+  { title: "Add a badge to your README", link: "Add a badge", href: (slug: string) => `/w/${slug}/projects/readme-badge` },
 ] as const;
 
 function checklist(page: Page): Locator {
@@ -182,7 +182,7 @@ ownerTest.describe("setup checklist as the owner", () => {
       await tabTo(page, checklist(page).getByRole("button", { name: "Hide checklist" }), 1);
       for (const { link } of STEPS) await tabTo(page, checklist(page).getByRole("link", { name: link }), 1);
       await page.keyboard.press("Enter");
-      await expect(page).toHaveURL(`/w/${workspace.slug}/projects`);
+      await expect(page).toHaveURL(`/w/${workspace.slug}/projects/readme-badge`);
 
       // The AI assistants section streams in behind Suspense: arriving on its link still lands on
       // its heading, scrolled into view and focused.
@@ -214,7 +214,7 @@ ownerTest.describe("setup checklist as the owner", () => {
       await seedEvent(workspace);
       await page.reload();
       await expect(page.getByRole("heading", { name: "Checklist deploy ready", exact: true })).toBeVisible();
-      await expectStatus(page, "Share a badge", "Done");
+      await expectStatus(page, "Add a badge to your README", "Done");
 
       // The member's own alert email setting counts as well as a channel.
       const admin = adminClient();
@@ -296,7 +296,7 @@ viewerTest.describe("setup checklist as a viewer", () => {
       await expect(step(page, "Connect a provider")).toContainText("Only owners and admins can connect providers.");
       await expect(step(page, "Choose where alerts go")).toContainText("Only owners and admins can add or change where alerts are posted.");
       await expect(step(page, "Connect your assistant")).toContainText("Only owners and admins can create, see, or revoke API keys.");
-      await expect(step(page, "Share a badge")).toContainText("Only owners and admins can publish or unpublish metrics.");
+      await expect(step(page, "Add a badge to your README")).toContainText("Only owners and admins can publish or unpublish metrics.");
       // API keys are hidden from viewers, so the assistant step claims neither state.
       await expect(step(page, "Connect your assistant").getByText(/^(Done|To do)$/)).toHaveCount(0);
       await expectStatus(page, "Connect a provider", "To do");

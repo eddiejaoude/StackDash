@@ -5,6 +5,7 @@ import { unstable_rethrow } from "next/navigation";
 import { z } from "zod";
 
 import { SELF_REPORTED_LIVE_MAX, selfReportedFields } from "@/components/public-metrics/self-reported-rules";
+import { loadReadmeBadge } from "@/lib/data/readme-badge";
 import { formatQuantity } from "@/lib/format";
 import { logError } from "@/lib/log/logger";
 import {
@@ -15,16 +16,19 @@ import {
 } from "@/lib/public-metrics/definitions";
 import { livePublicationsText, publicationSummary } from "@/lib/public-metrics/display";
 import { pageSlugSchema, projectPagePath } from "@/lib/public-metrics/project-page";
+import { README_BADGE_METRICS } from "@/lib/public-metrics/readme-badge";
+import { ACCOUNTS_LIMIT } from "@/lib/public-metrics/supabase-store";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { requireWorkspaceAction } from "@/lib/workspaces/access";
 import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions";
 
 /*
- * Publishing and unpublishing (#148), and turning the project page on and off (#150). Owner or
- * admin only: `requireWorkspaceAction` checks the signed-in member, then a service role function
- * writes the row and its timeline audit event in one transaction and checks the member's role
- * again (20261105023129_published_metrics.sql, 20261105120500_project_pages.sql).
+ * Publishing and unpublishing (#148), turning the project page on and off (#150), and the one-step
+ * README badge (#705). Owner or admin only: `requireWorkspaceAction` checks the signed-in member,
+ * then a service role function writes the row and its timeline audit event in one transaction and
+ * checks the member's role again (20261105023129_published_metrics.sql,
+ * 20261105120500_project_pages.sql, 20261202090000_publish_readme_badge.sql).
  */
 
 export type PublicMetricActionResult =
@@ -46,6 +50,21 @@ const publishSchema = z
     delayDays: z.enum(["0", "7"]),
   })
   .strict();
+const readmeBadgeSchema = z
+  .object({
+    workspace,
+    metricId: z.enum(README_BADGE_METRICS),
+    rounding: z.enum(PUBLISHED_METRIC_ROUNDINGS),
+    delayDays: z.enum(["0", "7"]),
+    // Empty when the preview said the project is created on publish.
+    projectId: z.union([z.literal(""), id]),
+    projectName: z.string(),
+    pageEnabled: z.enum(["true", "false"]),
+    assignIds: z.array(id).max(ACCOUNTS_LIMIT),
+    projectAccountIds: z.array(id).max(ACCOUNTS_LIMIT),
+    alsoChanges: z.array(z.enum(PUBLIC_METRIC_IDS)).max(PUBLIC_METRIC_IDS.length),
+  })
+  .strict();
 const unpublishSchema = z.object({ workspace, publicationId: id }).strict();
 const unpublishAllSchema = z.object({ workspace }).strict();
 const selfReportedSchema = z.object({ workspace, projectId: id, ...selfReportedFields }).strict();
@@ -56,6 +75,7 @@ const OUT_OF_DATE = "This form is out of date. Reload the page and try again.";
 // Same answer for a project or publication that is gone and one in another workspace.
 const PROJECT_GONE = "This project no longer exists. Reload the page to see your projects.";
 const PUBLICATION_GONE = "This metric is no longer published. Reload the page to see what is public now.";
+const STALE_PREVIEW = "This preview is out of date. Review the new preview and publish again.";
 const INSUFFICIENT_PRIVILEGE = "42501";
 
 function unexpected(error: unknown, event: string, message: string): Failure {
@@ -70,6 +90,12 @@ function unexpected(error: unknown, event: string, message: string): Failure {
 function rpcFailure(error: { code: string }, what: string): never {
   if (error.code === INSUFFICIENT_PRIVILEGE) throw new ForbiddenError("admin", actionDeniedReason("publish_metrics"));
   throw new Error(`${what} failed`, { cause: error });
+}
+
+/** Whether `shown` holds exactly the values of `current`, whose values are distinct. */
+function sameSet(current: readonly string[], shown: readonly string[]): boolean {
+  const values = new Set(shown);
+  return current.length === values.size && current.every((value) => values.has(value));
 }
 
 async function projectName(workspaceId: string, projectId: string): Promise<string | null> {
@@ -124,6 +150,89 @@ export async function publishMetric(
     };
   } catch (error) {
     return unexpected(error, "public_metrics.publish_failed", "The metric was not published. Try again in a moment.");
+  }
+}
+
+/**
+ * Publishes one metric as a README badge in one step: creates or reuses the project, assigns the
+ * accounts the value counts, and publishes, in one transaction (publish_readme_badge). The form
+ * sends everything its preview showed: the project (its id or the name to create, and whether its
+ * page is on), the accounts already in it and the ones to assign, the values the assignment also
+ * changes, and the metric, rounding, and timing. The preview is read again here, and anything that
+ * no longer matches, or a timing with no value, publishes nothing. The function checks the project,
+ * its page, and its accounts again inside its transaction, so nothing becomes public that the owner
+ * was not shown.
+ */
+export async function publishReadmeBadge(
+  _previous: PublicMetricActionResult | null,
+  formData: FormData,
+): Promise<PublicMetricActionResult> {
+  const parsed = readmeBadgeSchema.safeParse({
+    workspace: formData.get("workspace"),
+    metricId: formData.get("metricId"),
+    rounding: formData.get("rounding"),
+    delayDays: formData.get("delayDays"),
+    projectId: formData.get("projectId"),
+    projectName: formData.get("projectName"),
+    pageEnabled: formData.get("pageEnabled"),
+    assignIds: formData.getAll("assignId"),
+    projectAccountIds: formData.getAll("projectAccountId"),
+    alsoChanges: formData.getAll("alsoChanges"),
+  });
+  if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
+  const { metricId, rounding, projectId, assignIds, projectAccountIds, alsoChanges } = parsed.data;
+  const delayDays = parsed.data.delayDays === "7" ? 7 : 0;
+  const definition = publicMetricDefinition(metricId);
+  if (!allowedRoundings(definition.unit).includes(rounding)) return { ok: false, message: OUT_OF_DATE };
+
+  try {
+    const { workspace: ws, user } = await requireWorkspaceAction(parsed.data.workspace, "publish_metrics");
+    const preview = await loadReadmeBadge(ws, new Date());
+    const option = preview.state === "preview" ? preview.options.find((candidate) => candidate.metricId === metricId) : undefined;
+    const inProject = option?.accounts.filter((account) => account.inProject).map((account) => account.id) ?? [];
+    if (
+      preview.state !== "preview" ||
+      (preview.target.projectId ?? "") !== projectId ||
+      preview.target.name !== parsed.data.projectName ||
+      `${preview.target.pageEnabled}` !== parsed.data.pageEnabled ||
+      option === undefined ||
+      option.values[delayDays].status !== "available" ||
+      !sameSet(option.assignIds, assignIds) ||
+      !sameSet(inProject, projectAccountIds) ||
+      !sameSet(
+        option.alsoChanges.map((changed) => changed.metricId),
+        alsoChanges,
+      )
+    ) {
+      refresh();
+      return { ok: false, message: STALE_PREVIEW };
+    }
+
+    const { target } = preview;
+    const { data, error } = await createAdminClient().rpc("publish_readme_badge", {
+      p_workspace_id: ws.id,
+      p_actor_id: user.id,
+      p_account_ids: [...option.assignIds],
+      // Checked again under the project's lock: the accounts the value counts already, by the
+      // metric's providers, and the page the preview described.
+      p_project_account_ids: inProject,
+      p_providers: [...definition.providers],
+      p_page_enabled: target.pageEnabled,
+      p_metric_id: metricId,
+      p_rounding: rounding,
+      p_delay_days: delayDays,
+      // The same audit event publishMetric records.
+      p_title: `Published ${definition.label}`,
+      p_body: `Project ${target.name}. ${publicationSummary(rounding, delayDays)}.`,
+      ...(target.projectId === null ? { p_project_name: target.name } : { p_project_id: target.projectId }),
+    });
+    if (error) rpcFailure(error, "Publish README badge");
+    refresh();
+    // project_changed, accounts_changed, not_found: changed between the read above and the write.
+    if (data !== "published" && data !== "unchanged") return { ok: false, message: STALE_PREVIEW };
+    return { ok: true, message: `Published ${definition.label} as a badge. Copy its Markdown into your README.` };
+  } catch (error) {
+    return unexpected(error, "public_metrics.readme_badge_failed", "The badge was not published. Try again in a moment.");
   }
 }
 

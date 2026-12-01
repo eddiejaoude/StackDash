@@ -1,7 +1,7 @@
 import { formatPercent } from "@/lib/format";
 
-import type { PublishedAchievement, PublishedEngineMetric } from "./published";
-import { achievementBadgeAltText, achievementEarnedText, badgeAltText, shareableMetric } from "./share";
+import type { PublishedAchievement } from "./published";
+import { achievementBadgeAltText, achievementEarnedText, badgeAltText, shareableMetric, type ShareSource } from "./share";
 
 /*
  * The SVG badge of a published metric (#149) or a published achievement (#413), in the two-part
@@ -52,8 +52,11 @@ export const UNAVAILABLE_BADGE: BadgeContent = {
   title: "StackDash could not read this badge. Try again in a moment.",
 };
 
-/** What the badge of `metric` says; null is a metric that is not published (or never existed). */
-export function badgeContent(metric: PublishedEngineMetric | null): BadgeContent {
+/**
+ * What the badge of `metric` says; null is a metric that is not published (or never existed). The
+ * README badge preview passes a value before it is published, so the preview is this same badge.
+ */
+export function badgeContent(metric: ShareSource | null): BadgeContent {
   if (metric === null) return UNPUBLISHED;
   const title = badgeAltText(shareableMetric(metric));
   const { value } = metric;

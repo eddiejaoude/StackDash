@@ -15,7 +15,7 @@ import { createClient } from "@/lib/supabase/server";
 
 export async function loadYearReview(workspaceId: string, year: number, now: Date, slides?: readonly YearSlideId[]): Promise<YearReview> {
   const supabase = await createClient();
-  return computeYearReview(createSupabaseMetricStore(supabase, workspaceId, null), year, now, slides);
+  return computeYearReview(createSupabaseMetricStore(supabase, workspaceId, { kind: "workspace" }), year, now, slides);
 }
 
 /**

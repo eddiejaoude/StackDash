@@ -5,7 +5,7 @@ import { fakeSupabase, MAX_ROWS, type Row } from "@/lib/supabase/fake-postgrest"
 
 import { computePublicMetrics, SNAPSHOT_READ_MAX_ROWS, type SnapshotPoint } from "./engine";
 import { MemoryMetricStore } from "./memory-store";
-import { AccountBoundError, ACCOUNTS_LIMIT, createSupabaseMetricStore } from "./supabase-store";
+import { AccountBoundError, ACCOUNTS_LIMIT, createSupabaseMetricStore, type MetricStoreScope } from "./supabase-store";
 import { computeTrend } from "./trend";
 
 /*
@@ -73,7 +73,7 @@ function starWorkspace(accountCount: number, dayCount: number) {
     ],
     usage_snapshots: snapshotRows,
   });
-  const store = createSupabaseMetricStore(db, WORKSPACE_ID, PROJECT_ID);
+  const store = createSupabaseMetricStore(db, WORKSPACE_ID, { kind: "project", projectId: PROJECT_ID });
   return { store, points, accountIds, requests };
 }
 
@@ -151,11 +151,13 @@ describe("createSupabaseMetricStore snapshots", () => {
   });
 });
 
+const PROJECT_SCOPE: MetricStoreScope = { kind: "project", projectId: PROJECT_ID };
+
 /**
  * `accountCount` included GitHub accounts of one project, spread over the first of
  * `connectionCount` connections of the workspace in id order, and one account on the last one.
  */
-function accountWorkspace(accountCount: number, connectionCount: number, projectId: string | null = PROJECT_ID) {
+function accountWorkspace(accountCount: number, connectionCount: number, scope: MetricStoreScope = PROJECT_SCOPE) {
   const connections: Row[] = Array.from({ length: connectionCount }, (_, index) => ({
     id: uuid(3, index),
     workspace_id: WORKSPACE_ID,
@@ -174,25 +176,31 @@ function accountWorkspace(accountCount: number, connectionCount: number, project
     included: true,
   }));
   const { db, requests } = fakeSupabase({ external_accounts: accounts, connections });
-  return { store: createSupabaseMetricStore(db, WORKSPACE_ID, projectId), requests };
+  return { store: createSupabaseMetricStore(db, WORKSPACE_ID, scope), requests };
 }
 
 describe("createSupabaseMetricStore accounts", () => {
   it.each([
-    { name: "one account", accounts: 1, projectId: PROJECT_ID },
-    { name: "exactly ACCOUNTS_LIMIT", accounts: ACCOUNTS_LIMIT, projectId: PROJECT_ID },
-    { name: "exactly ACCOUNTS_LIMIT across the workspace", accounts: ACCOUNTS_LIMIT, projectId: null },
-  ])("returns every included account (boundary: $name)", async ({ accounts, projectId }) => {
-    const { store } = accountWorkspace(accounts, 2, projectId);
+    { name: "one account", accounts: 1, scope: PROJECT_SCOPE },
+    { name: "exactly ACCOUNTS_LIMIT", accounts: ACCOUNTS_LIMIT, scope: PROJECT_SCOPE },
+    { name: "exactly ACCOUNTS_LIMIT across the workspace", accounts: ACCOUNTS_LIMIT, scope: { kind: "workspace" } as const },
+    {
+      name: "exactly ACCOUNTS_LIMIT in the project or unassigned",
+      accounts: ACCOUNTS_LIMIT,
+      scope: { kind: "project_or_unassigned", projectId: PROJECT_ID } as const,
+    },
+  ])("returns every included account (boundary: $name)", async ({ accounts, scope }) => {
+    const { store } = accountWorkspace(accounts, 2, scope);
     const read = await store.accounts();
     expect(read.map((account) => account.accountId)).toEqual(Array.from({ length: accounts }, (_, index) => uuid(1, index)));
   });
 
   it.each([
-    { name: "for a project", projectId: PROJECT_ID },
-    { name: "across the workspace", projectId: null },
-  ])("refuses to return part of the accounts (boundary: one past ACCOUNTS_LIMIT $name)", async ({ projectId }) => {
-    const { store, requests } = accountWorkspace(ACCOUNTS_LIMIT + 1, 2, projectId);
+    { name: "for a project", scope: PROJECT_SCOPE },
+    { name: "across the workspace", scope: { kind: "workspace" } as const },
+    { name: "for a project or unassigned", scope: { kind: "project_or_unassigned", projectId: PROJECT_ID } as const },
+  ])("refuses to return part of the accounts (boundary: one past ACCOUNTS_LIMIT $name)", async ({ scope }) => {
+    const { store, requests } = accountWorkspace(ACCOUNTS_LIMIT + 1, 2, scope);
     const read = store.accounts();
     await expect(read).rejects.toBeInstanceOf(AccountBoundError);
     await expect(read).rejects.toThrow(`Public metrics read at most ${ACCOUNTS_LIMIT} included accounts`);
@@ -221,7 +229,55 @@ describe("createSupabaseMetricStore accounts", () => {
       included: true,
     }));
     const { db } = fakeSupabase({ external_accounts: accounts, connections });
-    const read = await createSupabaseMetricStore(db, WORKSPACE_ID, PROJECT_ID).accounts();
+    const read = await createSupabaseMetricStore(db, WORKSPACE_ID, PROJECT_SCOPE).accounts();
     expect(read.map((account) => account.accountId)).toEqual([uuid(1, 0)]);
+  });
+
+  describe("a project or the accounts with no project (the README badge preview)", () => {
+    const OTHER_PROJECT_ID = "20900000-0000-4000-8000-000000000004";
+    // One account per case, each on its own active connection, so only the scope decides.
+    const cases = [
+      { index: 0, project_id: PROJECT_ID, included: true },
+      { index: 1, project_id: null, included: true },
+      { index: 2, project_id: OTHER_PROJECT_ID, included: true },
+      { index: 3, project_id: null, included: false },
+      { index: 4, project_id: PROJECT_ID, included: false },
+    ];
+    function mixedWorkspace() {
+      return fakeSupabase({
+        external_accounts: cases.map(({ index, project_id, included }) => ({
+          id: uuid(1, index),
+          connection_id: uuid(3, index),
+          workspace_id: WORKSPACE_ID,
+          project_id,
+          included,
+        })),
+        connections: cases.map(({ index }) => ({
+          id: uuid(3, index),
+          workspace_id: WORKSPACE_ID,
+          provider: "github",
+          status: "active",
+          created_at: "2026-01-01T00:00:00.000Z",
+          last_synced_at: AS_OF.toISOString(),
+          granted_scopes: [],
+        })),
+      }).db;
+    }
+
+    it("reads the project's included accounts and the unassigned ones, never another project's (boundary: three owners)", async () => {
+      const read = await createSupabaseMetricStore(mixedWorkspace(), WORKSPACE_ID, { kind: "project_or_unassigned", projectId: PROJECT_ID }).accounts();
+      expect(read.map((account) => account.accountId)).toEqual([uuid(1, 0), uuid(1, 1)]);
+    });
+
+    it("reads only the unassigned included accounts for a project that does not exist yet (boundary: null project)", async () => {
+      const read = await createSupabaseMetricStore(mixedWorkspace(), WORKSPACE_ID, { kind: "project_or_unassigned", projectId: null }).accounts();
+      expect(read.map((account) => account.accountId)).toEqual([uuid(1, 1)]);
+    });
+
+    it("refuses a project id that is not a uuid, which could add conditions to the filter (boundary: injected filter)", async () => {
+      const injected = `${PROJECT_ID},project_id.eq.${OTHER_PROJECT_ID}`;
+      const read = createSupabaseMetricStore(mixedWorkspace(), WORKSPACE_ID, { kind: "project_or_unassigned", projectId: injected }).accounts();
+      await expect(read).rejects.toThrow("A metric store's project id must be a uuid");
+    });
   });
 });

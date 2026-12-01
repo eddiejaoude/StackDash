@@ -46,13 +46,13 @@ export type ShareDialogProps = Readonly<{
   notes: readonly string[];
 }>;
 
-type CopyTarget = "badge Markdown" | "card URL" | "alt text" | "link";
+export type CopyTarget = "badge Markdown" | "card URL" | "alt text" | "link" | "badge URL" | "public data URL";
 
-export function ShareDialog({ title, triggerText, subject, card, badge, xIntentUrl, link, notes }: ShareDialogProps) {
-  const dialog = useModalDialog();
+export type Copy = (text: string, target: CopyTarget) => Promise<void>;
+
+/** Copies text to the clipboard and says how it went, for one `OutcomeAnnouncement` beside the buttons. */
+export function useCopy(): Readonly<{ status: Outcome | null; copy: Copy; clear: () => void }> {
   const [status, setStatus] = useState<Outcome | null>(null);
-  const baseId = useId();
-
   async function copy(text: string, target: CopyTarget) {
     try {
       await navigator.clipboard.writeText(text);
@@ -62,13 +62,40 @@ export function ShareDialog({ title, triggerText, subject, card, badge, xIntentU
       setStatus({ tone: "error", message: `Could not copy the ${target}. Select the text in its field and copy it yourself.` });
     }
   }
+  return { status, copy, clear: () => setStatus(null) };
+}
+
+/**
+ * A published badge, its Markdown for a README in a labelled read-only field, and "Copy badge
+ * Markdown": the share dialog's badge section and the README badge page (#705) say it one way.
+ */
+export function BadgeMarkdownField({ id, badge, copy }: { id: string; badge: Readonly<{ src: string; alt: string; markdown: string }>; copy: Copy }) {
+  return (
+    <>
+      {/* Unoptimized: the badge is a live SVG; the optimizer would cache and rasterize it. */}
+      <Image src={badge.src} alt={badge.alt} width={160} height={20} unoptimized className="h-5 w-auto" />
+      <label htmlFor={id} className="block font-medium">
+        Badge Markdown for a README
+      </label>
+      <textarea id={id} readOnly rows={2} value={badge.markdown} className={`${inputClass} border-line-strong font-mono text-xs`} />
+      <button type="button" onClick={() => copy(badge.markdown, "badge Markdown")} className={SMALL_BUTTON}>
+        Copy badge Markdown
+      </button>
+    </>
+  );
+}
+
+export function ShareDialog({ title, triggerText, subject, card, badge, xIntentUrl, link, notes }: ShareDialogProps) {
+  const dialog = useModalDialog();
+  const { status, copy, clear } = useCopy();
+  const baseId = useId();
 
   return (
     <>
       <button
         type="button"
         onClick={(event) => {
-          setStatus(null);
+          clear();
           dialog.open(event.currentTarget);
         }}
         className={SMALL_BUTTON}
@@ -97,21 +124,7 @@ export function ShareDialog({ title, triggerText, subject, card, badge, xIntentU
               <h3 id={`${baseId}-badge`} className="font-semibold">
                 Badge
               </h3>
-              {/* Unoptimized: the badge is a live SVG; the optimizer would cache and rasterize it. */}
-              <Image src={badge.src} alt={badge.alt} width={160} height={20} unoptimized className="h-5 w-auto" />
-              <label htmlFor={`${baseId}-markdown`} className="block font-medium">
-                Badge Markdown for a README
-              </label>
-              <textarea
-                id={`${baseId}-markdown`}
-                readOnly
-                rows={2}
-                value={badge.markdown}
-                className={`${inputClass} border-line-strong font-mono text-xs`}
-              />
-              <button type="button" onClick={() => copy(badge.markdown, "badge Markdown")} className={SMALL_BUTTON}>
-                Copy badge Markdown
-              </button>
+              <BadgeMarkdownField id={`${baseId}-markdown`} badge={badge} copy={copy} />
             </section>
           )}
 
