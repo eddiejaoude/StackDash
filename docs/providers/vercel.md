@@ -493,6 +493,7 @@ Could not be confirmed from documentation on 2026-10-31. Check each with a test 
 - Billing data freshness, and how long a past day can still change, including the days before the month a team's first sync reads once.
 - That every charge period is exactly one Los Angeles day, as the reference says, and whether `from` and `to` select rows by `ChargePeriodStart` or by any overlap with the range. StackDash handles either: a row that starts before the month is left out of the month, and a row that is not one Los Angeles day leaves its days out.
 - Whether a `404` for a range before the month only ever means no costs in that range, once the month's own request has succeeded.
+- Whether the month request answers `200` with no rows or `404` between 00:00 UTC on the 1st and the start of the month's first Vercel day (07:00 or 08:00 UTC), when no charge period starts in the range. That depends on whether `from` and `to` select by `ChargePeriodStart` or by overlap. A `404` there fails the whole sync, deployments included, for 7 or 8 hours every month, and fails any first sync in that window ([#729](https://github.com/eddiejaoude/StackDash/issues/729)). Check the first live sync on the 1st of a month before 08:00 UTC.
 - Decimal precision of `BilledCost` and `EffectiveCost` (sub-cent values or not), and whether they arrive as JSON numbers or strings in practice.
 - Exact key names inside `Tags` for the project id and name.
 - Whether `GET /v1/billing/contract-commitments` returns the $20 Pro commitment or an empty body for Pro.
