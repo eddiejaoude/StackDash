@@ -39,8 +39,12 @@ export type Row = Readonly<Record<string, Cell>>;
 export type Filter = readonly [column: string, filter: string];
 /** A set returning function's rows, or a scalar function's values, for one call's JSON arguments. */
 export type FunctionHandler = (args: Readonly<Record<string, unknown>>) => readonly Row[] | readonly Cell[];
-/** `table` is the table name, or `rpc/<name>` for a function call, whose arguments are `args`. */
+/**
+ * `table` is the table name, or `rpc/<name>` for a function call, whose arguments are `args`.
+ * `target` is the path and query string as sent, what the gateway limits (MAX_REQUEST_TARGET_BYTES).
+ */
 export type PageRequest = Readonly<{
+  target: string;
   table: string;
   args: Readonly<Record<string, unknown>> | null;
   filters: readonly Filter[];
@@ -214,6 +218,7 @@ export function fakeSupabase(
   const requests: PageRequest[] = [];
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    const target = `${url.pathname}${url.search}`;
     const method = input instanceof Request ? input.method : (init?.method ?? "GET");
     const segments = url.pathname.split("/");
     const name = segments.at(-1) ?? "";
@@ -237,7 +242,7 @@ export function fakeSupabase(
         return new Response(JSON.stringify({ message: `The fake PostgREST cannot answer ${url.search} on ${table}` }), { status: 400 });
       }
       const values = source.slice(0, MAX_ROWS);
-      requests.push({ table, args, filters: sent, offset: 0, limit: null, returned: values.length });
+      requests.push({ target, table, args, filters: sent, offset: 0, limit: null, returned: values.length });
       return new Response(JSON.stringify(values), { status: 200, headers: { "content-type": "application/json" } });
     }
     const matches = (row: Row) => filters.every((test) => test?.(row) === true);
@@ -256,7 +261,7 @@ export function fakeSupabase(
         updated.push(next);
         return next;
       });
-      requests.push({ table, args, filters: sent, offset: 0, limit: null, returned: updated.length });
+      requests.push({ target, table, args, filters: sent, offset: 0, limit: null, returned: updated.length });
       // `.select()` after `.update()` asks for the changed rows (`return=representation`).
       if (!/return=representation/.test(prefer)) return new Response(null, { status: 204 });
       return new Response(JSON.stringify(updated.map(project)), { status: 200, headers: { "content-type": "application/json" } });
@@ -265,7 +270,7 @@ export function fakeSupabase(
     // `Prefer: count=exact`: the total of the filtered rows, in the header PostgREST answers it in.
     const counted: Record<string, string> = /count=exact/.test(prefer) ? { "content-range": `*/${rows.length}` } : {};
     if (method === "HEAD") {
-      requests.push({ table, args, filters: sent, offset: 0, limit: null, returned: 0 });
+      requests.push({ target, table, args, filters: sent, offset: 0, limit: null, returned: 0 });
       return new Response(null, { status: 200, headers: counted });
     }
     const order = url.searchParams.get("order");
@@ -285,7 +290,7 @@ export function fakeSupabase(
     // max_rows: whatever the request asked for, never more than this, and no error.
     const page = rows.slice(offset, offset + Math.min(limit ?? MAX_ROWS, MAX_ROWS));
     const body = page.map(project);
-    requests.push({ table, args, filters: sent, offset, limit, returned: body.length });
+    requests.push({ target, table, args, filters: sent, offset, limit, returned: body.length });
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json", ...counted } });
   };
   const db = createClient<Database>("http://postgrest.test", "test-key", {
