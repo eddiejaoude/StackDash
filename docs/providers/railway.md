@@ -82,6 +82,8 @@ Not requested: `workspace:member` and `workspace:admin` (they can deploy, change
 
 Only the workspaces picked on the consent screen. Each becomes an external account with kind `workspace`, keyed by its id; a blank name shows as "Railway workspace".
 
+The credential does not record which workspaces were picked, so every sync of a workspace reads this list first. A workspace missing from it, as after a reconnect that picked other workspaces, is refused before any request about it: it is marked not covered on the connection page and skipped until a reconnect lists it again, while the connection's other workspaces keep syncing. A workspace the list still holds but whose projects Railway refuses with `Not Authorized` stops the whole connection as a missing permission.
+
 ### Projects: `workspace(workspaceId) { projects(first: 50) { ... } }`
 
 `id` and `name` per project. At most 50 projects per workspace per sync; a larger workspace logs `railway.projects.cap_reached` and the rest are skipped until a later version pages through them.
@@ -189,7 +191,7 @@ The deployment ladder is the same on Vercel, DigitalOcean, and GitLab. It counts
 
 From the [Public API page](https://docs.railway.com/integrations/api): 100 requests per hour on Free, 1,000 on Hobby, 10,000 on Pro, custom on Enterprise; 10 requests per second on Hobby and 50 on Pro. Headers: `RateLimit-Policy`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` once the window is used up. An exceeded limit is HTTP 429; StackDash honors `Retry-After`.
 
-Budget per workspace per sync: one projects request, one deployments request per ten projects, and one billing request, so four requests for a workspace of up to ten projects. A project that created more than 50 deployments since the last sync costs one more deployments request per further page of 50, up to five pages. The adapter polls hourly and runs requests one after another, because the limit is shared with the user's own tokens and scripts. Whether the limit counts per token, per user, or per workspace is unverified.
+Budget per workspace per sync: one workspaces request, one projects request, one deployments request per ten projects, and one billing request, so five requests for a workspace of up to ten projects. The workspaces request is repeated for each workspace, because the sync reads each workspace on its own. A project that created more than 50 deployments since the last sync costs one more deployments request per further page of 50, up to five pages. The adapter polls hourly and runs requests one after another, because the limit is shared with the user's own tokens and scripts. Whether the limit counts per token, per user, or per workspace is unverified.
 
 ## Webhooks
 

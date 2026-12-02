@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  AccountNotCoveredError,
   AuthRevokedError,
   InvalidResponseError,
   PermissionMissingError,
@@ -98,6 +99,7 @@ function harness(routes: Partial<Record<Operation | "token", Route>>) {
 }
 
 const syncRoutes = (overrides: Partial<Record<Operation, Route>> = {}): Partial<Record<Operation, Route>> => ({
+  StackDashWorkspaces: () => json(workspacesFixture),
   StackDashProjects: () => json(projectsFixture),
   StackDashDeployments: () => json(deploymentsFixture),
   StackDashBilling: () => json(billingFixture),
@@ -410,7 +412,7 @@ describe("railwayAdapter.listAccounts", () => {
 
 describe("railwayAdapter.sync", () => {
   it("turns deployments into timeline events and billing into metrics, with the latest status time as the cursor", async () => {
-    const { ctx, graphqlCalls } = harness(syncRoutes());
+    const { ctx, calls, graphqlCalls } = harness(syncRoutes());
     const result = await railwayAdapter.sync({ credential, externalAccountId: WORKSPACE }, ctx);
     expectValid(result.metrics, result.events);
     expect(result.partialErrors).toBeUndefined();
@@ -461,8 +463,11 @@ describe("railwayAdapter.sync", () => {
     expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
     expect(checkSyncResult(railwayAdapter, WORKSPACE, result, { now: NOW })).toEqual([]);
 
-    // One request each: projects, deployments for both projects, billing. Never a mutation. The
-    // shop page reports more, but it already reaches a deployment older than the 62 days.
+    // One request each: the granted workspaces, projects, deployments for both projects, billing.
+    // Never a mutation. The shop page reports more, but it already reaches a deployment older than
+    // the 62 days. The granted workspaces are read first, before any request about the workspace.
+    expect(calls).toHaveLength(4);
+    expect(graphqlCalls("StackDashWorkspaces")).toEqual([calls[0]]);
     expect(graphqlCalls("StackDashDeployments")).toHaveLength(1);
     const [deployments] = graphqlCalls("StackDashDeployments");
     if (deployments === undefined) throw new Error("expected a deployments call");
@@ -577,7 +582,33 @@ describe("railwayAdapter.sync", () => {
     await expect(railwayAdapter.sync({ credential, externalAccountId: WORKSPACE }, ctx)).rejects.toBeInstanceOf(RateLimitedError);
   });
 
-  it("fails as a missing permission when the grant no longer covers the workspace", async () => {
+  it.each([
+    { name: "a workspace the grant does not list", externalAccountId: "ws-synthetic-other", workspaces: workspacesFixture.data.me.workspaces },
+    { name: "a listed workspace in another letter case", externalAccountId: WORKSPACE.toUpperCase(), workspaces: workspacesFixture.data.me.workspaces },
+    { name: "an empty workspace id", externalAccountId: "", workspaces: workspacesFixture.data.me.workspaces },
+    { name: "a workspace on a grant that lists none", externalAccountId: WORKSPACE, workspaces: [] },
+  ])("refuses $name as not covered, before any request about it (#820, boundary: another account)", async ({ externalAccountId, workspaces }) => {
+    const { ctx, calls, graphqlCalls } = harness(syncRoutes({ StackDashWorkspaces: () => json({ data: { me: { workspaces } } }) }));
+
+    const error = await railwayAdapter.sync({ credential, externalAccountId }, ctx).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered" });
+    // Only the grant's workspaces were read: no projects, deployments, or billing request.
+    expect(calls).toEqual(graphqlCalls("StackDashWorkspaces"));
+    expect(calls).toHaveLength(1);
+  });
+
+  it("fails the whole sync as a missing permission when Railway refuses to list the granted workspaces", async () => {
+    const { ctx, calls } = harness(syncRoutes({ StackDashWorkspaces: () => json(notAuthorizedFixture) }));
+    await expect(railwayAdapter.sync({ credential, externalAccountId: WORKSPACE }, ctx)).rejects.toMatchObject({
+      code: "permission_missing",
+      missingScopes: ["workspace:viewer"],
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("fails as a missing permission when Railway refuses the projects of a workspace the grant lists", async () => {
     const { ctx } = harness(syncRoutes({ StackDashProjects: () => json(notAuthorizedFixture) }));
     await expect(railwayAdapter.sync({ credential, externalAccountId: WORKSPACE }, ctx)).rejects.toMatchObject({
       code: "permission_missing",

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Achievement } from "@/lib/adapters/achievements";
 import {
+  AccountNotCoveredError,
   AdapterError,
   AuthRevokedError,
   InvalidResponseError,
@@ -1476,8 +1477,11 @@ export const stripeAdapter: ProviderAdapter = {
 
   async sync(input: SyncInput, ctx: OAuthContext): Promise<SyncResult> {
     const account = connectedAccount(input.credential);
+    // The credential is one install's, on one account; after a reconnect that installed the app on
+    // another, the account the old install listed is refused before any request, and the sync job
+    // marks it not covered (#820).
     if (input.externalAccountId !== account.stripeUserId) {
-      throw new Error("Stripe sync was asked for an account this credential does not belong to");
+      throw new AccountNotCoveredError("Stripe sync was asked for an account this credential does not belong to");
     }
     const previous = parseCursor(input.cursor, ctx);
     const [money, timeline] = await Promise.all([

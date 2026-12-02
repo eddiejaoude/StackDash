@@ -4,7 +4,7 @@ import { addDecimals, InvalidDecimalError, toMinorUnits, type Decimal } from "@/
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
 import { BACKFILL_DAYS, eventsBackfillFrom, utcDayStartMs } from "../backfill";
-import { AuthRevokedError, fetchJson, InvalidResponseError, PermissionMissingError, readOAuthErrorCode } from "../errors";
+import { AccountNotCoveredError, AuthRevokedError, fetchJson, InvalidResponseError, PermissionMissingError, readOAuthErrorCode } from "../errors";
 import { titleWithAmount, type ActivityEvent, type EventSeverity, type EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
 import {
@@ -1377,8 +1377,10 @@ export const digitaloceanAdapter: ProviderAdapter = {
   // Requests run one after another: the limit is 250 requests a minute per token.
   async sync({ credential, externalAccountId, cursor: rawCursor, backfillFrom }: SyncInput, ctx): Promise<SyncResult> {
     const teamUuid = readTeamUuid(credential);
+    // The grant is for one team; after a reconnect to another, the team the old grant listed is
+    // refused before any request, and the sync job marks it not covered (#820).
     if (externalAccountId !== teamUuid) {
-      throw new Error("DigitalOcean sync was handed an external account the credential does not cover");
+      throw new AccountNotCoveredError("DigitalOcean sync was handed an external account the credential does not cover");
     }
     const now = ctx.now();
     const cursor = readCursor(rawCursor, ctx);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Logger } from "@/lib/log/logger";
 import {
+  AccountNotCoveredError,
   AuthRevokedError,
   InvalidResponseError,
   PermissionMissingError,
@@ -803,6 +804,28 @@ describe("sync", () => {
     await expect(
       supabaseAdapter.sync({ credential, externalAccountId: REF }, contextFor(api.fetch, NOW_FREE)),
     ).rejects.toBeInstanceOf(AuthRevokedError);
+  });
+
+  it("404 on the project read -> not covered, with nothing else read (#820, boundary: deleted or ungranted project)", async () => {
+    const api = fakeApi({ project: () => Response.json({ message: "Project not found" }, { status: 404 }) });
+
+    const error = await supabaseAdapter
+      .sync({ credential, externalAccountId: REF }, contextFor(api.fetch, NOW_FREE))
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered", status: 404 });
+    expect(api.requests.map(({ url }) => url.pathname)).toEqual([`/v1/projects/${REF}`]);
+  });
+
+  it.each([
+    { name: "a 404 on a later read (health)", overrides: { health: () => new Response(null, { status: 404 }) }, status: 404 },
+    { name: "another 4xx on the project read (400)", overrides: { project: () => new Response(null, { status: 400 }) }, status: 400 },
+  ])("$name -> invalid_response, never not covered (#820)", async ({ overrides, status }) => {
+    const api = fakeApi(overrides);
+    await expect(
+      supabaseAdapter.sync({ credential, externalAccountId: REF }, contextFor(api.fetch, NOW_FREE)),
+    ).rejects.toMatchObject({ code: "invalid_response", status });
   });
 
   it("429 with Retry-After -> rate limited error with the delay", async () => {

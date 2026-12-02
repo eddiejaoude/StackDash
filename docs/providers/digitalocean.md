@@ -39,6 +39,8 @@ The user signs in, chooses the team, and approves. DigitalOcean redirects back w
 
 The response carries `access_token`, `token_type` (`bearer`), `expires_in`, `refresh_token`, `scope`, and `info` with `name`, `email`, `uuid`, `team_uuid`, and `team_name`. StackDash keeps only `info.team_uuid`, as the connection's team. It never stores the name or email. When `info.team_uuid` is missing, it reads the team from `GET /v2/account` instead.
 
+The connection's one account is that team. A sync handed any other team, as after a reconnect that chose another team, refuses it before any request. The team is then marked not covered on the connection page and skipped until a reconnect lists it again, instead of failing every hour.
+
 ### Refresh and rotation
 
 `POST /v1/oauth/token` with `grant_type=refresh_token` and `refresh_token`. StackDash also sends `client_id` and `client_secret`, because RFC 6749 section 6 asks a confidential client to authenticate; the documented example sends only the first two (unverified). The response has the same shape as the exchange: a new access token **and a new refresh token**.

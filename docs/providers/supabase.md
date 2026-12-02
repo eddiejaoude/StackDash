@@ -104,7 +104,7 @@ The third line matters: `analytics:read` returns raw log rows on request, and th
 - `GET /v1/organizations` lists the organizations the token can see: `slug`, `name`, and deprecated `id`.
 - `GET /v1/organizations/{slug}/projects` returns `{ projects, pagination }`. Query `offset`, `limit` (1 to 100, default 100), `sort` (`name_asc`, `name_desc`, `created_asc`, `created_desc`), `statuses`. Each project has `ref`, `name`, `region`, `cloud_provider`, `is_branch`, `status`, `inserted_at`, and `databases[]` with `infra_compute_size`, `status`, `type` (`PRIMARY` or `READ_REPLICA`), and optional `disk_volume_size_gb`.
 - `GET /v1/projects` lists all projects with `ref`, `organization_slug`, `name`, `region`, `created_at`, `status`, and `database` (`host`, `version`, `postgres_engine`, `release_channel`). No pagination parameters are documented. StackDash does not call it.
-- `GET /v1/projects/{ref}` returns one project in the same shape. StackDash reads its `name`, `status`, and `organization_slug` on every sync.
+- `GET /v1/projects/{ref}` returns one project in the same shape. StackDash reads its `name`, `status`, and `organization_slug` on every sync. The credential does not record which projects it covers, so this read is how a sync finds one it does not: a `404` here (a project deleted in Supabase, or one in an organization a reconnect did not grant) marks the project not covered on the connection page, and later syncs skip it until a reconnect lists it again. A `404` on any later read of the same sync is recorded as a failed read and tried again on the next sync.
 
 At connect time StackDash lists projects with the organization-scoped endpoint (`limit=100`, `sort=name_asc`): it is paginated and its rate limit is tracked per organization, while `GET /v1/projects` and `GET /v1/organizations` are tracked per caller (see [Rate limits](#rate-limits)). It reads up to 25 organizations and 10 pages per organization, skips preview branches (`is_branch`), and offers each remaining project as an account. A sync skips health and logs while the project's `status` is `INACTIVE` (paused). Free projects pause after 1 week of inactivity ([pricing](https://supabase.com/pricing)).
 
@@ -488,6 +488,7 @@ Not yet confirmed against a Free and a Pro organization. Until they are, StackDa
 - Whether the user-scoped rate limit on `GET /v1/projects` and `GET /v1/organizations` is one budget for the whole OAuth app.
 - The value types of `count()`, `uniqExact()`, and `timestamp` in the logs `result` array. StackDash accepts a number or a string for counts, and an ISO string or epoch microseconds for `timestamp`.
 - `actor_username` holding the user's email (likely, not stated).
+- That a project in an organization the token was not granted answers `GET /v1/projects/{ref}` with `404`, as a deleted project does. If it answers `403` instead, the sync reports a missing permission for the whole connection rather than marking that one project not covered.
 
 ## Sources
 

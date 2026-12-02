@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  AccountNotCoveredError,
   AuthRevokedError,
   InvalidResponseError,
   PermissionMissingError,
@@ -948,6 +949,21 @@ describe("stripeAdapter.sync", () => {
       expect(onDay(result.metrics, "2026-10-15")).toEqual({ "stripe.revenue.month.usd": 1000 });
       expect(logger.warn).toHaveBeenCalledWith("stripe.fees.net_credit", { window: "month", currency: "USD" });
     });
+  });
+
+  it.each([
+    { name: "another account than the install's", externalAccountId: "acct_otheraccount1" },
+    { name: "the install's account in another letter case", externalAccountId: accountId.toUpperCase() },
+    { name: "an empty account id", externalAccountId: "" },
+  ])("refuses $name as not covered, before any request (#820, boundary: another account)", async ({ externalAccountId }) => {
+    const { fetch, calls } = fakeFetch(syncRoutes);
+    const { ctx } = context(fetch);
+
+    const error = await stripeAdapter.sync({ credential: credential(), externalAccountId }, ctx).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered" });
+    expect(calls).toHaveLength(0);
   });
 
   it("throws auth revoked on 401", async () => {
