@@ -8,6 +8,7 @@ import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { ProviderIdSchema, type ProviderId } from "@/lib/adapters/types";
 import { projectSelection, timelineScope, type ScopeFilters, type TimelineScope } from "@/lib/filters/scope";
 import type { Database } from "@/lib/supabase/database.types";
+import { ascending, instantMicroseconds, readAllByIdChunks } from "@/lib/supabase/paging";
 import { createClient } from "@/lib/supabase/server";
 import {
   MAX_TYPE_FILTERS,
@@ -168,37 +169,63 @@ export const resolveTimelineScope = cache(
 /**
  * One page of the workspace's activity, newest first, keyset paginated on
  * (occurred_at desc, id desc) to match the table's index. Provider account and connection names
- * come from the same request as embedded resources, so a page is always one round trip. Type ids
- * in `types` and `hiddenTypeIds` must have passed `isEventTypeId`. A project filter costs one
- * extra query first, to resolve the projects to their accounts.
+ * come with each event's request as embedded resources, so no second lookup reads them. Type ids
+ * in `types` and `hiddenTypeIds` must have passed `isEventTypeId`. Without a project filter a page
+ * is one round trip. A project filter costs one extra query first, to resolve the projects to their
+ * accounts, and up to PROJECT_ACCOUNTS_LIMIT accounts are then read in lists of
+ * ID_FILTER_CHUNK_SIZE (`readAllByIdChunks`, #735), one request per list, so at most
+ * PROJECT_ACCOUNTS_LIMIT / ID_FILTER_CHUNK_SIZE requests, ID_FILTER_CONCURRENCY at a time: each
+ * list's page from the same cursor, merged and cut to one page, which holds the rows one read of
+ * every account would.
  */
 export async function listTimelineEvents(workspaceId: string, filters: TimelineFilters): Promise<TimelinePage> {
   const supabase = await createClient();
   const scope = await resolveTimelineScope(workspaceId, filters.scope);
   // No account can match, so no event can either.
   if (scope.accountIds !== null && scope.accountIds.length === 0) return { events: [], nextCursor: null };
-  let query = supabase
-    .from("activity_events")
-    .select(EVENT_COLUMNS)
-    .eq("workspace_id", workspaceId);
-
-  if (filters.types.length > 0) query = query.in("type_id", [...filters.types]);
-  if (filters.hiddenTypeIds.length > 0) query = query.not("type_id", "in", `(${filters.hiddenTypeIds.join(",")})`);
-  if (filters.severities.length > 0) query = query.in("severity", [...filters.severities]);
-  if (scope.providers.length > 0) query = query.in("provider", [...scope.providers]);
-  if (scope.accountIds !== null) query = query.in("external_account_id", [...scope.accountIds]);
-  if (filters.search !== null) query = query.regexIMatch("title", titleSearchPattern(filters.search));
   const range = timelineOccurredRange(filters);
-  if (range.from !== null) query = query.gte("occurred_at", range.from);
-  if (range.toExclusive !== null) query = query.lt("occurred_at", range.toExclusive);
-  if (filters.cursor !== null) query = query.or(olderThan(filters.cursor));
-
   // One extra row says whether an older page exists without a count query.
-  const { data, error } = await query
-    .order("occurred_at", { ascending: false })
-    .order("id", { ascending: false })
-    .limit(TIMELINE_PAGE_SIZE + 1);
-  if (error) throw new Error("Failed to load timeline events", { cause: error });
+  const limit = TIMELINE_PAGE_SIZE + 1;
+
+  const pageOf = async (accountIds: readonly string[] | null) => {
+    let query = supabase
+      .from("activity_events")
+      .select(EVENT_COLUMNS)
+      .eq("workspace_id", workspaceId);
+
+    if (filters.types.length > 0) query = query.in("type_id", [...filters.types]);
+    if (filters.hiddenTypeIds.length > 0) query = query.not("type_id", "in", `(${filters.hiddenTypeIds.join(",")})`);
+    if (filters.severities.length > 0) query = query.in("severity", [...filters.severities]);
+    if (scope.providers.length > 0) query = query.in("provider", [...scope.providers]);
+    if (accountIds !== null) query = query.in("external_account_id", accountIds);
+    if (filters.search !== null) query = query.regexIMatch("title", titleSearchPattern(filters.search));
+    if (range.from !== null) query = query.gte("occurred_at", range.from);
+    if (range.toExclusive !== null) query = query.lt("occurred_at", range.toExclusive);
+    if (filters.cursor !== null) query = query.or(olderThan(filters.cursor));
+
+    const { data, error } = await query
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(limit);
+    if (error) throw new Error("Failed to load timeline events", { cause: error });
+    return data;
+  };
+
+  const data =
+    scope.accountIds === null
+      ? await pageOf(null)
+      : (
+          await readAllByIdChunks(
+            scope.accountIds,
+            async (accountIds) => {
+              const rows = await pageOf(accountIds);
+              return { rows, complete: rows.length < limit };
+            },
+            // The query's order: newest first, then the later id.
+            (a, b) => instantMicroseconds(b.occurred_at) - instantMicroseconds(a.occurred_at) || ascending(b.id, a.id),
+            limit,
+          )
+        ).rows;
 
   const page = data.slice(0, TIMELINE_PAGE_SIZE);
   const last = page.at(-1);

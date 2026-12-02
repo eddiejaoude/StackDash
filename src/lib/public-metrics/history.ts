@@ -1,5 +1,5 @@
 import { formatQuantity } from "@/lib/format";
-import { MAX_ROWS_PER_REQUEST, readAllPages } from "@/lib/supabase/paging";
+import { MAX_ROWS_PER_REQUEST, type PagedRows } from "@/lib/supabase/paging";
 
 import { countsProvider, DEPLOYMENT_OUTCOMES, publicMetricDefinition, type PublicMetricId } from "./definitions";
 import {
@@ -33,10 +33,13 @@ export const HISTORY_EVENT_ROWS = 5 * MAX_ROWS_PER_REQUEST;
 /** A stored event with the id the cache deduplicates it by. */
 export type HistoryEvent = StoredEvent & Readonly<{ id: string }>;
 
-/** A metric store that can also page through events, newest first, for the history cache. */
+/** A metric store that can also read a window's events, newest first, for the history cache. */
 export interface HistoryStore extends PublicMetricStore {
-  /** Events of `typeIds` with `occurred_at <= before`, newest first (then id), from `offset`. */
-  eventPage(query: Readonly<{ accountIds: readonly string[]; typeIds: readonly string[]; before: Date; offset: number; limit: number }>): Promise<readonly HistoryEvent[]>;
+  /**
+   * Events of `typeIds` with `occurred_at <= before`, newest first (then id), up to `maxRows`;
+   * `complete` is false when the read stopped at `maxRows`, so older events may exist (readAllPages).
+   */
+  eventsBefore(query: Readonly<{ accountIds: readonly string[]; typeIds: readonly string[]; before: Date; maxRows: number }>): Promise<PagedRows<HistoryEvent>>;
 }
 
 function utcDate(at: Date): string {
@@ -88,10 +91,7 @@ export async function preloadHistoryStore(
 
   const loadEvents = async (): Promise<{ events: HistoryEvent[]; complete: boolean }> => {
     if (accountIds.length === 0 || typeIds.length === 0) return { events: [], complete: true };
-    const { rows, complete } = await readAllPages(
-      (offset, last) => base.eventPage({ accountIds, typeIds, before: to, offset, limit: last - offset + 1 }),
-      HISTORY_EVENT_ROWS,
-    );
+    const { rows, complete } = await base.eventsBefore({ accountIds, typeIds, before: to, maxRows: HISTORY_EVENT_ROWS });
     // An event written while the pages were read shifts the later pages, so one can come twice.
     const byId = new Map(rows.map((row) => [row.id, row]));
     return { events: [...byId.values()], complete };

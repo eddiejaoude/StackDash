@@ -1,7 +1,7 @@
 import { declaredDailyTotals, declaredProjectedSpend } from "@/lib/adapters/registry";
 import type { ProviderAdapter } from "@/lib/adapters/types";
 import { anomalyEvent, anomalySnapshotRange, findAnomalies } from "@/lib/alerts/anomaly";
-import { countedSnapshots, isCurrentPeriod, type ProviderId } from "@/lib/dashboard/aggregate";
+import { countedSnapshots, isCurrentPeriod, isDailyAmount, type ProviderId } from "@/lib/dashboard/aggregate";
 import {
   PROJECTION_WINDOW_POINTS,
   projectAllowances,
@@ -31,6 +31,13 @@ import type { JobOutcome, SyncDeps } from "./sync-connection";
  *   had ended when it was read is a final total, not this period's spending (DigitalOcean's last
  *   invoice, #215, and a SKU's day read the day after), and a rolling window repeats the month
  *   inside it (Stripe's last 30 days, #176).
+ * - Only live readings are read, for the day and its projections alike. A daily amount
+ *   (`isDailyAmount`: a past day an account's first sync stated, #706) is what a running total
+ *   gained on its day, never its month to date, and a first sync shortly after midnight stores the
+ *   summarized day's before its summary runs (#727). That day then has no live reading, so it
+ *   reads unavailable. The daily amount of the month's first day shares the live readings' period,
+ *   so a projection would read it as a point of the month to date: after a first sync later than
+ *   the 1st, it would set the rate from one day's gain.
  * - Each provider's spend projected to the end of its billing period follows its values (#167),
  *   labeled as an estimate by StackDash, or says why there is none; a quota projected to run out
  *   before its reset, or already used up, gets a line too. Projections are as of the end of the
@@ -125,8 +132,8 @@ function projectionLines(
 /**
  * Builds the summary event, or null when the workspace has no connections. Pure: the caller
  * passes the connections, the snapshots of the summarized day and the days before it (see
- * SUMMARY_HISTORY_DAYS; later days are ignored), the adapters' declared projections, and the
- * provider lookup.
+ * SUMMARY_HISTORY_DAYS; later days and daily amounts are ignored), the adapters' declared
+ * projections, and the provider lookup.
  */
 export function buildDailySummary(input: {
   workspaceId: string;
@@ -140,13 +147,15 @@ export function buildDailySummary(input: {
   const providerOf = new Map(input.connections.map((connection) => [connection.id, connection.provider]));
   const byProvider = new Map<ProviderId, { day: SummarySnapshot[]; history: SummarySnapshot[] }>();
   for (const connection of input.connections) byProvider.set(connection.provider, { day: [], history: [] });
-  for (const row of input.snapshots) {
+  // Live readings only: see the header on daily amounts (#727).
+  const live = input.snapshots.filter((row) => !isDailyAmount(row));
+  for (const row of live) {
     const provider = providerOf.get(row.connection_id);
     if (provider === undefined || row.snapshot_date > input.date) continue;
     byProvider.get(provider)?.history.push(row);
   }
   for (const row of countedSnapshots(
-    input.snapshots.filter((candidate) => candidate.snapshot_date === input.date),
+    live.filter((candidate) => candidate.snapshot_date === input.date),
     input.projectedSpend,
   )) {
     const provider = providerOf.get(row.connection_id);

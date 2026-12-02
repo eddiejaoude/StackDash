@@ -13,8 +13,13 @@ import type { Database } from "@/lib/supabase/database.types";
  * and `cs` on an array column (`.contains(column, [values])`, which a null cell never matches),
  * the logic filters `or` and `and` over them (a keyset page's
  * `or=(occurred_at.gt."x",and(occurred_at.eq."x",id.gt.y))`), `order` (asc or desc per column),
- * `offset`, `limit`, `select` by column name, and an exact count (`count: "exact"`, with `head` or
- * without); any other query fails as PostgREST would rather than answer wrongly. One query PostgREST
+ * `offset`, `limit`, `select` by column name or as a many-to-one embed (`table(columns)`, the row
+ * of `table` whose `id` is this row's `<table less its final s>_id`, or null when there is none),
+ * and an exact count (`count: "exact"`, with `head` or
+ * without); any other query fails as PostgREST would rather than answer wrongly. That includes a
+ * `select` term of any other shape: an embed with a hint (`connections!inner(status)`,
+ * `workspaces!fk(id)`), an alias (`last_workspace:workspaces(id)`), or a cast is answered with 400,
+ * as the fake would otherwise ignore the join or the name it asks for. One query PostgREST
  * answers fails here too: a `cs` with more than one value inside an `or` or `and` list
  * (`or=(tags.cs.{a,b})`) is answered with 400, because the fake splits that list at every top level
  * comma, the value's own included. A `cs` with one value works there, and any `cs` works as a
@@ -196,6 +201,36 @@ function logicTest(operator: "and" | "or", list: string): RowTest | null {
   return operator === "and" ? (row) => tests.every((test) => test(row)) : (row) => tests.some((test) => test(row));
 }
 
+/**
+ * A `select` list as a projection of one row: `*`, column names, and many-to-one embeds
+ * (`external_accounts(display_name)` reads the `external_accounts` row whose `id` is the row's
+ * `external_account_id`). Null when a term is none of those, such as a hinted or aliased embed, or
+ * when an embed names a table the fake does not hold.
+ */
+function projection(select: string, tables: Readonly<Record<string, readonly Row[]>>): ((row: Row) => Readonly<Record<string, unknown>>) | null {
+  if (select === "*") return (row) => row;
+  const parts: ((row: Row) => [string, unknown])[] = [];
+  for (const column of logicTerms(select)) {
+    if (/^\w+$/.test(column)) {
+      parts.push((row) => [column, row[column] ?? null]);
+      continue;
+    }
+    const embed = /^(\w+)\((.*)\)$/.exec(column);
+    if (embed === null) return null;
+    const [, name = "", inner = ""] = embed;
+    const related = tables[name];
+    const embedded = projection(inner, tables);
+    if (related === undefined || embedded === null) return null;
+    const byId = new Map(related.map((candidate) => [candidate.id, candidate]));
+    const key = `${name.replace(/s$/, "")}_id`;
+    parts.push((row) => {
+      const match = byId.get(row[key] ?? null);
+      return [name, match === undefined ? null : embedded(match)];
+    });
+  }
+  return (row) => Object.fromEntries(parts.map((part) => part(row)));
+}
+
 function isRows(values: readonly Row[] | readonly Cell[]): values is readonly Row[] {
   return values.every((value) => typeof value === "object" && value !== null && !Array.isArray(value));
 }
@@ -260,15 +295,21 @@ export function fakeSupabase(
     }
     const matches = (row: Row) => filters.every((test) => test?.(row) === true);
     const prefer = new Headers(input instanceof Request ? input.headers : init?.headers).get("Prefer") ?? "";
-    const columns = (url.searchParams.get("select") ?? "*").split(",");
-    const project = (row: Row) => (columns[0] === "*" ? row : Object.fromEntries(columns.map((column) => [column, row[column] ?? null])));
+    const select = url.searchParams.get("select") ?? "*";
+    const columns = logicTerms(select);
+    const project = projection(select, live);
+    if (project === null) {
+      return new Response(JSON.stringify({ message: `The fake PostgREST cannot answer ${url.search} on ${table}` }), { status: 400 });
+    }
     if (method === "PATCH") {
       const changes = isCall ? null : updateValues(await jsonObjectBody(input, init));
       if (changes === null) {
         return new Response(JSON.stringify({ message: `The fake PostgREST cannot answer ${method} ${url.search} on ${table}` }), { status: 400 });
       }
       const updated: Row[] = [];
-      live[name] = source.map((row) => {
+      // The table as it is now, after the body was read: an update that ran meanwhile, such as one
+      // list of a chunked update beside this one, is kept rather than written over.
+      live[name] = (live[name] ?? source).map((row) => {
         if (!matches(row)) return row;
         const next = { ...row, ...changes };
         updated.push(next);
