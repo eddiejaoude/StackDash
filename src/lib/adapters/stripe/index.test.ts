@@ -1202,12 +1202,34 @@ describe("stripe fees and revenue past 1,000 balance transactions (#774)", () =>
     expect(amounts(second.result.metrics)).toEqual(usdFigures(transactions, later));
   });
 
-  it.each([
-    { at: "2026-11-10T00:59:59Z", lastKept: "2026-11-08" },
-    { at: "2026-11-10T01:00:00Z", lastKept: "2026-11-09" },
-  ])("keeps a day once it ended an hour before the sync, reading it again until then ($at)", async ({ at, lastKept }) => {
-    const { result } = await syncMoneyAt(new Date(at), []);
-    expect(Object.keys(keptDays(result.cursor)).at(-1)).toBe(lastKept);
+  it("counts a transaction Stripe lists late, reading its day again until the day ended an hour before the sync (boundary)", async () => {
+    const charges = tenMinuteCharges("2026-10-12T00:00:00Z", "2026-11-10T02:00:00Z");
+    // Created at 23:59 UTC on 2026-11-09, and listed only after 00:30 UTC.
+    const late = usdCharge("txn_late", seconds("2026-11-09T23:59:00Z"), 1);
+    const syncAt = async (iso: string, listed: boolean, cursor?: string) => {
+      const at = new Date(iso);
+      const history = [...charges, ...(listed ? [late] : [])].filter((transaction) => transaction.created * 1000 <= at.getTime());
+      return { ...(await syncMoneyAt(at, history, { cursor })), figures: usdFigures(history, at) };
+    };
+
+    // Yesterday ended less than an hour ago, so it is not kept yet.
+    const first = await syncAt("2026-11-10T00:30:00Z", false);
+    expect(Object.keys(keptDays(first.result.cursor)).at(-1)).toBe("2026-11-08");
+
+    // Now listed, and still within the hour: the sync reads all of yesterday again, back into the day
+    // before, and counts it.
+    const second = await syncAt("2026-11-10T00:59:59Z", true, first.result.cursor);
+    expect(second.readBackTo).toBe("2026-11-08");
+    expect(amounts(second.result.metrics)).toEqual(second.figures);
+    expect(Object.keys(keptDays(second.result.cursor)).at(-1)).toBe("2026-11-08");
+
+    // From 01:00 yesterday is kept, with the charge, and the sync after reads back only to the page
+    // that reaches it.
+    const third = await syncAt("2026-11-10T01:00:00Z", true, second.result.cursor);
+    expect(Object.keys(keptDays(third.result.cursor)).at(-1)).toBe("2026-11-09");
+    const fourth = await syncAt("2026-11-10T02:00:00Z", true, third.result.cursor);
+    expect(fourth.readBackTo).toBe("2026-11-09");
+    expect(amounts(fourth.result.metrics)).toEqual(fourth.figures);
   });
 
   it.each([
