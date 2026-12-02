@@ -39,6 +39,12 @@ export type SourceAccount = Readonly<{
   accountId: string;
   provider: ProviderId;
   connectionCreatedAt: Date;
+  /**
+   * 00:00 UTC on the first day from which every event of the account is stored
+   * (`external_accounts.events_covered_from`, #724): set once the 62 days its first sync reads have
+   * all been read, null until then and for an account first synced before that rule.
+   */
+  eventsCoveredFrom: Date | null;
   lastSyncedAt: Date | null;
   /** The connection was made by the provider simulator (#131), so its data is made up. */
   simulated: boolean;
@@ -309,13 +315,14 @@ function accountSyncTimes(accounts: readonly SourceAccount[], asOf: Date): Date[
 }
 
 /**
- * Where an event count's history starts: the oldest connection or the oldest stored event,
- * whichever is earlier (adapters backfill some history on the first sync).
+ * Where an event count's history starts: the earliest, over the accounts, of the day each one's
+ * events are all stored from (`eventsCoveredFrom`, #724) or, for one not covered yet, its
+ * connection's creation. Never the oldest stored event: a quiet account has none, and a first sync
+ * cut at a page cap stores its newest events without every list's oldest ones, which would make a
+ * 30 day count look complete.
  */
-async function eventHistoryStart(store: PublicMetricStore, accounts: readonly SourceAccount[], typeIds: readonly string[]): Promise<Date> {
-  const earliest = await store.earliestEvent({ accountIds: accounts.map((account) => account.accountId), typeIds });
-  const connected = minDate(accounts.map((account) => account.connectionCreatedAt));
-  return earliest === null ? connected : minDate([connected, earliest]);
+function eventHistoryStart(accounts: readonly SourceAccount[]): Date {
+  return minDate(accounts.map((account) => account.eventsCoveredFrom ?? account.connectionCreatedAt));
 }
 
 async function eventCount(ctx: Context, typeIds: readonly string[]): Promise<MetricValue> {
@@ -323,7 +330,7 @@ async function eventCount(ctx: Context, typeIds: readonly string[]): Promise<Met
   const syncTimes = accountSyncTimes(accounts, asOf);
   if (typeof syncTimes === "string") return unavailable(syncTimes);
 
-  if ((await eventHistoryStart(store, accounts, typeIds)).getTime() > from.getTime()) return unavailable("not_enough_history");
+  if (eventHistoryStart(accounts).getTime() > from.getTime()) return unavailable("not_enough_history");
 
   const count = await store.countEvents({ accountIds: accounts.map((account) => account.accountId), typeIds, from, to: asOf });
   return available(count, syncTimes, accounts);
@@ -403,7 +410,7 @@ export async function historyStart(store: PublicMetricStore, metricId: PublicMet
   const { source } = definition;
   switch (source.type) {
     case "event_count":
-      return eventHistoryStart(store, accounts, source.typeIds);
+      return eventHistoryStart(accounts);
     case "snapshot_change": {
       const day = await store.earliestSnapshotDate({ accountIds: accounts.map((account) => account.accountId), metricKey: source.metricKey });
       return day === null ? null : new Date(`${day}T00:00:00Z`);

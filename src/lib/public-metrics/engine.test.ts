@@ -22,6 +22,7 @@ function account(overrides: Partial<SourceAccount> = {}): SourceAccount {
     accountId: "acct-1",
     provider: "github",
     connectionCreatedAt: new Date(AS_OF.getTime() - 60 * DAY_MS),
+    eventsCoveredFrom: null,
     lastSyncedAt: new Date(AS_OF.getTime() - 10 * 60_000),
     simulated: false,
     ...overrides,
@@ -276,12 +277,39 @@ describe("computePublicMetrics: event counts (deployments, signups, customers, p
     expect(valueOf(await compute("vercel-deployments-7d", { accounts: [vercel], events }))).toBe(2);
   });
 
-  it("is not enough history when nothing stored reaches back to the window start", async () => {
+  it("is not enough history when nothing covers the window start, whatever old events are stored", async () => {
     const recent = account({ provider: "vercel", connectionCreatedAt: new Date(AS_OF.getTime() - 3 * DAY_MS) });
     expect(valueOf(await compute("vercel-deployments-30d", { accounts: [recent] }))).toBe("not_enough_history");
-    // A backfilled event older than the window start covers it.
-    const backfilled = [succeeded(new Date(AS_OF.getTime() - 31 * DAY_MS))];
-    expect(valueOf(await compute("vercel-deployments-30d", { accounts: [recent], events: backfilled }))).toBe(0);
+    // A first sync cut at a page cap stores an old event without the days after it (#724).
+    const cutOff = [succeeded(new Date(AS_OF.getTime() - 31 * DAY_MS))];
+    expect(valueOf(await compute("vercel-deployments-30d", { accounts: [recent], events: cutOff }))).toBe("not_enough_history");
+  });
+
+  it.each([
+    ["vercel-deployments-30d", "vercel", "vercel.deployment.succeeded"],
+    ["stripe-payments-30d", "stripe", "stripe.charge.succeeded"],
+  ] as const)("counts %s on the day an account connects once its events are covered from before the window (#724)", async (metricId, provider, typeId) => {
+    // Connected an hour ago; its first sync read every event back to 62 days before today.
+    const covered = account({ provider, connectionCreatedAt: new Date(AS_OF.getTime() - HOUR_MS), eventsCoveredFrom: new Date("2026-09-04T00:00:00Z") });
+    const events = [event(typeId, new Date(AS_OF.getTime() - 20 * DAY_MS)), event(typeId, new Date(AS_OF.getTime() - 40 * DAY_MS))];
+    expect(valueOf(await compute(metricId, { accounts: [covered], events }))).toBe(1);
+    // Not covered yet: the same events, and still waiting for history.
+    expect(valueOf(await compute(metricId, { accounts: [{ ...covered, eventsCoveredFrom: null }], events }))).toBe("not_enough_history");
+  });
+
+  it("needs coverage from the window's first day (boundary: covered from the day after it starts)", async () => {
+    // The 30 day window starts at 12:00 on 2026-10-06.
+    const coveredFrom = (day: string) =>
+      account({ provider: "vercel", connectionCreatedAt: new Date(AS_OF.getTime() - HOUR_MS), eventsCoveredFrom: new Date(`${day}T00:00:00Z`) });
+    expect(valueOf(await compute("vercel-deployments-30d", { accounts: [coveredFrom("2026-10-06")] }))).toBe(0);
+    expect(valueOf(await compute("vercel-deployments-30d", { accounts: [coveredFrom("2026-10-07")] }))).toBe("not_enough_history");
+  });
+
+  it("counts from the earliest covered account, so an account still catching up understates rather than blocks", async () => {
+    const covered = account({ provider: "vercel", connectionCreatedAt: new Date(AS_OF.getTime() - HOUR_MS), eventsCoveredFrom: new Date("2026-09-04T00:00:00Z") });
+    const catchingUp = account({ provider: "vercel", accountId: "acct-2", connectionCreatedAt: new Date(AS_OF.getTime() - HOUR_MS) });
+    const events = [succeeded(new Date(AS_OF.getTime() - 20 * DAY_MS)), succeeded(new Date(AS_OF.getTime() - 2 * DAY_MS), "acct-2")];
+    expect(valueOf(await compute("vercel-deployments-30d", { accounts: [covered, catchingUp], events }))).toBe(2);
   });
 
   it("is stale when an account never synced or the oldest sync is over two days old", async () => {
@@ -382,9 +410,15 @@ describe("computePublicMetrics: a request's own window start (the yearly card)",
 describe("historyStart (#151)", () => {
   const vercel = account({ provider: "vercel", connectionCreatedAt: new Date("2026-08-07T10:00:00Z") });
 
-  it("starts an event count at the oldest stored event when it is older than the connection (backfill)", async () => {
+  it("starts an event count on the day the account's events are covered from (#724), before the connection", async () => {
+    const covered = { ...vercel, eventsCoveredFrom: new Date("2026-06-06T00:00:00Z") };
+    const store = new MemoryMetricStore([covered], [], [event("vercel.deployment.succeeded", new Date("2026-07-01T09:00:00Z"))]);
+    expect(await historyStart(store, "vercel-deployments-30d")).toEqual(new Date("2026-06-06T00:00:00Z"));
+  });
+
+  it("starts an event count at the connection while it is not covered, even with an older stored event (boundary: a cut backfill)", async () => {
     const store = new MemoryMetricStore([vercel], [], [event("vercel.deployment.succeeded", new Date("2026-07-01T09:00:00Z"))]);
-    expect(await historyStart(store, "vercel-deployments-30d")).toEqual(new Date("2026-07-01T09:00:00Z"));
+    expect(await historyStart(store, "vercel-deployments-30d")).toEqual(new Date("2026-08-07T10:00:00Z"));
   });
 
   it("starts an event count at the connection when no event is older (boundary: no events at all)", async () => {

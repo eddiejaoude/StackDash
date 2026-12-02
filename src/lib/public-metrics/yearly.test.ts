@@ -41,6 +41,7 @@ function account(provider: SourceAccount["provider"], connectedAt: string, overr
     accountId: `${provider}-acct`,
     provider,
     connectionCreatedAt: new Date(connectedAt),
+    eventsCoveredFrom: null,
     lastSyncedAt: SYNCED,
     simulated: false,
     ...overrides,
@@ -65,17 +66,22 @@ const deploy = (at: string): StoredEvent => ({ typeId: "vercel.deployment.succee
 describe("computeYearSummary", () => {
   it("counts a past year from where its history starts, says since when, and ignores the next year", async () => {
     const store = new MemoryMetricStore(
-      [account("vercel", "2025-08-07T10:00:00Z"), account("github", "2025-03-09T12:00:00Z"), account("stripe", "2026-02-01T00:00:00Z")],
+      [
+        // Its first sync, on connecting in August, read every event back to 62 days before (#724).
+        account("vercel", "2025-08-07T10:00:00Z", { eventsCoveredFrom: new Date("2025-06-06T00:00:00Z") }),
+        account("github", "2025-03-09T12:00:00Z"),
+        account("stripe", "2026-02-01T00:00:00Z"),
+      ],
       [stars("2025-03-10T06:00:00Z", 20), stars("2025-12-31T23:00:00Z", 50), stars("2026-01-01T05:00:00Z", 90)],
-      // The June deployment is history the adapter backfilled on connecting in August.
-      [deploy("2025-06-01T09:00:00Z"), deploy("2025-09-01T09:00:00Z"), deploy("2026-01-05T09:00:00Z")],
+      // The June deployment is history that first sync read.
+      [deploy("2025-06-10T09:00:00Z"), deploy("2025-09-01T09:00:00Z"), deploy("2026-01-05T09:00:00Z")],
     );
 
     const summary = await computeYearSummary(store, 2025, NOW);
 
     expect(summary.asOf).toEqual(new Date("2026-01-01T00:00:00Z"));
     expect(summary.stats).toEqual([
-      { label: "Deployments shipped", status: "available", value: 2, since: new Date("2025-06-01T09:00:00Z"), countedUpTo: null, simulated: false },
+      { label: "Deployments shipped", status: "available", value: 2, since: new Date("2025-06-06T00:00:00Z"), countedUpTo: null, simulated: false },
       { label: "Stars gained", status: "available", value: 30, since: new Date("2025-03-10T00:00:00Z"), countedUpTo: null, simulated: false },
       { label: "Signups", status: "unavailable", text: "Not connected" },
     ]);

@@ -27,6 +27,7 @@ function account(overrides: Partial<SourceAccount> = {}): SourceAccount {
     accountId: "gh-1",
     provider: "github",
     connectionCreatedAt: new Date(AS_OF.getTime() - 200 * DAY_MS),
+    eventsCoveredFrom: null,
     lastSyncedAt: new Date(AS_OF.getTime() - 10 * 60_000),
     simulated: false,
     ...overrides,
@@ -132,7 +133,7 @@ describe("computeMetricHistories", () => {
       expect(histories[index], metricId).toEqual(await computedOneByOne(base, metricId, AS_OF));
     }
     expect(histories[0]?.at(-1)?.result).toMatchObject({ status: "available", value: 2000 });
-    // One accounts read, one snapshot read per key, one event page, one earliest event per type set.
+    // One accounts read, one snapshot read per key, one event page.
     expect(reads()).toBeLessThanOrEqual(5);
   });
 
@@ -234,7 +235,14 @@ describe("firstEventMilestones", () => {
   });
 
   it("dates the first deployment on any deployment provider the published count reads (boundary: Railway only)", async () => {
-    const railway = { accountId: "railway-1", provider: "railway" as const, connectionCreatedAt: new Date("2026-01-01T00:00:00Z"), lastSyncedAt: AS_OF, simulated: false };
+    const railway = {
+      accountId: "railway-1",
+      provider: "railway" as const,
+      connectionCreatedAt: new Date("2026-01-01T00:00:00Z"),
+      eventsCoveredFrom: null,
+      lastSyncedAt: AS_OF,
+      simulated: false,
+    };
     const store = new MemoryMetricStore([railway], [], [{ accountId: "railway-1", typeId: "railway.deployment.deployed", occurredAt: new Date(AS_OF.getTime() - 5 * DAY_MS) }]);
     expect(await firstEventMilestones(store, [{ metricId: "vercel-deployments-30d", asOf: AS_OF, roundingStep: 1 }])).toEqual([
       { id: "first-deployment", title: "First deployment recorded", at: new Date(AS_OF.getTime() - 5 * DAY_MS) },

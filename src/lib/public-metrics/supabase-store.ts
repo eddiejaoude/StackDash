@@ -87,7 +87,11 @@ export function createSupabaseMetricStore(
 ): HistoryStore & YearReviewStore {
   return {
     async accounts(): Promise<SourceAccount[]> {
-      const included = db.from("external_accounts").select("id, connection_id").eq("workspace_id", workspaceId).eq("included", true);
+      const included = db
+        .from("external_accounts")
+        .select("id, connection_id, events_covered_from")
+        .eq("workspace_id", workspaceId)
+        .eq("included", true);
       const scoped =
         scope.kind === "project"
           ? included.eq("project_id", scope.projectId)
@@ -130,6 +134,7 @@ export function createSupabaseMetricStore(
             accountId: account.id,
             provider: connection.provider,
             connectionCreatedAt: new Date(connection.created_at),
+            eventsCoveredFrom: account.events_covered_from === null ? null : new Date(`${account.events_covered_from}T00:00:00Z`),
             lastSyncedAt: connection.last_synced_at === null ? null : new Date(connection.last_synced_at),
             simulated: isSimulatedConnection(connection),
           },
