@@ -224,7 +224,7 @@ const AVATAR_SVG =
 async function openWorkspace(context: BrowserContext): Promise<Page> {
   const page = await context.newPage();
   await page.goto("/app");
-  await expect(page).toHaveURL(/\/w\/[a-z2-7]{10}\//);
+  await expect(page).toHaveURL(/\/w\/[a-z0-9-]+\//);
   await expect(page.getByRole("banner").getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
   return page;
 }

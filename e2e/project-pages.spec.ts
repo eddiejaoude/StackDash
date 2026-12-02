@@ -353,6 +353,9 @@ ownerTest.describe("project pages as the owner", () => {
 });
 
 ownerTest.describe("workspace handles as the owner", () => {
+  // The size the handle's keyboard and axe passes are recorded at (#703).
+  ownerTest.use({ viewport: { width: 1366, height: 900 } });
+
   ownerTest("claims a handle in settings with the keyboard, and explains a refused one", async ({ page }) => {
     const { workspace, projectId } = await createPublicPageWorkspace("Handle settings");
     const other = await createTestWorkspace("Handle taken");
@@ -364,12 +367,16 @@ ownerTest.describe("workspace handles as the owner", () => {
 
       await page.goto(`/w/${workspace.slug}/settings`);
       const section = page.getByRole("region", { name: "Public handle" });
-      await expect(section).toContainText(`No handle yet. Public project pages open at /@${workspace.slug}/ followed by the page address.`);
+      await expect(section).toContainText(
+        `No handle yet. This workspace opens at /w/${workspace.slug}/ and its public project pages at /@${workspace.slug}/.`,
+      );
       const field = section.getByRole("textbox", { name: "Handle" });
       const save = section.getByRole("button", { name: "Save handle" });
-      await expect(field).toHaveAccessibleDescription(/3 to 32 characters: lowercase letters, numbers, and single hyphens between words\./);
+      await expect(field).toHaveAccessibleDescription(
+        /3 to 32 characters: lowercase letters, numbers, and single hyphens between words\. Changing or removing it frees the old handle for any workspace\. Members' links to the app that use it lead to the new address; public links that use it stop working\./,
+      );
 
-      // Each refusal is tied to the field and moves focus back to it.
+      // Each refusal is tied to the field and moves focus back to it, on the same address.
       for (const [input, message] of [
         ["ab", "Use at least 3 characters."],
         ["docs", "This handle is reserved. Choose another one."],
@@ -381,67 +388,85 @@ ownerTest.describe("workspace handles as the owner", () => {
         await expect(field).toHaveAccessibleDescription(new RegExp(message.replaceAll(".", "\\.")));
         await expect(field).toBeFocused();
         await expect(page.getByRole("alert").filter({ hasText: `The handle was not saved. ${message}` })).toBeVisible();
+        await expect(page).toHaveURL(`/w/${workspace.slug}/settings`);
       }
 
       // Keyboard only: the field, then Save handle. Capitals and spaces are tidied, not refused.
+      // Saving moves the workspace to the handle address, and Settings opens there with focus in
+      // the field, whose description says what changed.
       await field.fill(`  ${handle.toUpperCase()} `);
       await page.keyboard.press("Tab");
       await expect(save).toBeFocused();
       await page.keyboard.press("Enter");
-      await expect(page.getByRole("status").filter({ hasText: `Saved. Public project pages now open at /@${handle}/ followed by the page address.` })).toBeVisible();
+      await expect(page).toHaveURL(`/w/${handle}/settings?handle=saved`);
+      const saved = `Saved. This workspace now opens at /w/${handle}/ and its public project pages at /@${handle}/.`;
+      await expect(page.getByRole("status").filter({ hasText: saved })).toBeVisible();
+      await expect(field).toBeFocused();
+      await expect(field).toHaveAccessibleDescription(new RegExp(saved.replaceAll(".", "\\.")));
       await expect(field).toHaveValue(handle);
       await expect(field).not.toHaveAttribute("aria-invalid", "true");
-      await expect(section).toContainText(`Public project pages open at /@${handle}/ followed by the page address. Addresses with the workspace ID lead there too.`);
+      await expect(section).toContainText(
+        `This workspace opens at /w/${handle}/ and its public project pages at /@${handle}/. Addresses with the workspace ID lead there too.`,
+      );
+      await page.keyboard.press("Tab");
+      await expect(save).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(section.getByRole("button", { name: "Remove handle" })).toBeFocused();
       await expectNoAxeViolations(page);
 
       // The publishing page links to the handle address.
-      await page.goto(settingsPath(workspace, projectId));
+      await page.goto(`/w/${handle}/projects/${projectId}/public-metrics`);
       const pageSettings = page.getByRole("region", { name: "Project page" });
       await expect(pageSettings.getByRole("link", { name: `/@${handle}/acme-web` })).toHaveAttribute("href", `/@${handle}/acme-web`);
       await expect(pageSettings).toContainText(`The page opens at /@${handle}/ followed by this.`);
 
       // Changing it asks first. Escape keeps the handle and returns focus to Save handle.
       const renamed = `acme-two-${workspace.slug}`;
-      await page.goto(`/w/${workspace.slug}/settings`);
+      await page.goto(`/w/${handle}/settings`);
       await field.fill(renamed);
       await field.press("Enter");
       const change = page.getByRole("dialog", { name: `Change the handle to ${renamed}?` });
       await expect(change).toBeVisible();
       await expect(change).toHaveAccessibleDescription(
-        `Links that use /@${handle}/ stop working at once, and any workspace can claim ${handle}. Public project pages will open at /@${renamed}/ instead.`,
+        `Public links that use /@${handle}/ stop working at once, and any workspace can claim ${handle}. Members' links to /w/${handle}/ lead to the new address. This workspace will open at /w/${renamed}/ and its public project pages at /@${renamed}/ instead.`,
       );
       await expect(change.getByRole("button", { name: "Cancel" })).toBeFocused();
       await expectNoAxeViolations(page);
       await page.keyboard.press("Escape");
       await expect(change).toBeHidden();
       await expect(save).toBeFocused();
-      await expect(section).toContainText(`Public project pages open at /@${handle}/ followed by the page address.`);
+      await expect(section).toContainText(`This workspace opens at /w/${handle}/ and its public project pages at /@${handle}/.`);
       await save.click();
       await change.getByRole("button", { name: "Change handle" }).click();
-      await expect(page.getByRole("status").filter({ hasText: `Saved. Public project pages now open at /@${renamed}/ followed by the page address.` })).toBeVisible();
-      await expect(section).toContainText(`Public project pages open at /@${renamed}/ followed by the page address.`);
+      await expect(page).toHaveURL(`/w/${renamed}/settings?handle=saved`);
+      await expect(
+        page.getByRole("status").filter({ hasText: `Saved. This workspace now opens at /w/${renamed}/ and its public project pages at /@${renamed}/.` }),
+      ).toBeVisible();
+      await expect(section).toContainText(`This workspace opens at /w/${renamed}/ and its public project pages at /@${renamed}/.`);
 
-      // Removing it asks too. Cancel returns focus to the button; after removing, focus stays in the
-      // section and the workspace ID address is back.
+      // Removing it asks too. Cancel returns focus to the button; after removing, Settings opens at
+      // the workspace ID address with focus in the field.
       const removeButton = section.getByRole("button", { name: "Remove handle" });
       await removeButton.click();
       const remove = page.getByRole("dialog", { name: `Remove the handle ${renamed}?` });
       await expect(remove).toHaveAccessibleDescription(
-        `Links that use /@${renamed}/ stop working at once, and any workspace can claim ${renamed}. Public project pages go back to the workspace ID address, /@${workspace.slug}/.`,
+        `Public links that use /@${renamed}/ stop working at once, and any workspace can claim ${renamed}. Members' links to /w/${renamed}/ lead to the new address. This workspace and its public project pages go back to the workspace ID address, /w/${workspace.slug}/ and /@${workspace.slug}/.`,
       );
       await remove.getByRole("button", { name: "Cancel" }).click();
       await expect(remove).toBeHidden();
       await expect(removeButton).toBeFocused();
       await removeButton.click();
       await remove.getByRole("button", { name: "Remove handle" }).click();
+      await expect(page).toHaveURL(`/w/${workspace.slug}/settings?handle=removed`);
       await expect(
-        page.getByRole("status").filter({ hasText: `Removed the handle. Public project pages open at /@${workspace.slug}/ followed by the page address again.` }),
+        page
+          .getByRole("status")
+          .filter({ hasText: `Removed the handle. This workspace opens at /w/${workspace.slug}/ and its public project pages at /@${workspace.slug}/ again.` }),
       ).toBeVisible();
       await expect(field).toBeFocused();
       await expect(field).toHaveValue("");
       await expect(removeButton).toHaveCount(0);
+      await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
       await deleteTestWorkspace(other);
@@ -527,9 +552,9 @@ viewerTest.describe("project pages as a viewer", () => {
       const handle = `acme-${workspace.slug}`;
       await claimHandle(workspace, handle);
 
-      await page.goto(`/w/${workspace.slug}/settings`);
+      await page.goto(`/w/${handle}/settings`);
       const section = page.getByRole("region", { name: "Public handle" });
-      await expect(section).toContainText(`Public project pages open at /@${handle}/ followed by the page address.`);
+      await expect(section).toContainText(`This workspace opens at /w/${handle}/ and its public project pages at /@${handle}/.`);
       await expect(section).toContainText("Only owners and admins can change this workspace's handle.");
       await expect(section.getByRole("textbox")).toHaveCount(0);
       await expect(section.getByRole("button")).toHaveCount(0);

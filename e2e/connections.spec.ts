@@ -548,7 +548,7 @@ ownerTest.describe("connecting a provider as the owner", () => {
       const location = new URL(replay.headers().location ?? "", callback);
       expect(location.pathname).not.toMatch(CONNECTION_URL);
       if (location.pathname !== "/app") {
-        expect(location.pathname).toMatch(/^\/w\/[a-z0-9]+\/connections$/);
+        expect(location.pathname).toMatch(/^\/w\/[a-z0-9-]+\/connections$/);
         expect(location.searchParams.get("error")).toBe("invalid");
         expect(location.searchParams.get("provider")).toBe("fake");
       }
