@@ -295,14 +295,14 @@ isOneToOne: false
                   ]
                 },"external_accounts": {
                   Row: {
-                    "connection_id": string,"created_at": string,"display_name": string,"events_covered_from": string | null,"events_history_legacy": boolean,"external_id": string,"first_synced_at": string | null,"id": string,"included": boolean,"kind": string,"last_synced_at": string | null,"project_id": string | null,"sync_cursor": string | null,"updated_at": string,"workspace_id": string
+                    "connection_id": string,"created_at": string,"display_name": string,"events_covered_from": string | null,"events_history_legacy": boolean,"external_id": string,"first_synced_at": string | null,"id": string,"included": boolean,"kind": string,"last_sync_started_at": string | null,"last_synced_at": string | null,"project_id": string | null,"sync_cursor": string | null,"updated_at": string,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "connection_id": string,"created_at"?: string,"display_name": string,"events_covered_from"?: string | null,"events_history_legacy"?: boolean,"external_id": string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind": string,"last_synced_at"?: string | null,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id": string
+                    "connection_id": string,"created_at"?: string,"display_name": string,"events_covered_from"?: string | null,"events_history_legacy"?: boolean,"external_id": string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind": string,"last_sync_started_at"?: string | null,"last_synced_at"?: string | null,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id": string
                   }
                   Update: {
-                    "connection_id"?: string,"created_at"?: string,"display_name"?: string,"events_covered_from"?: string | null,"events_history_legacy"?: boolean,"external_id"?: string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind"?: string,"last_synced_at"?: string | null,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id"?: string
+                    "connection_id"?: string,"created_at"?: string,"display_name"?: string,"events_covered_from"?: string | null,"events_history_legacy"?: boolean,"external_id"?: string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind"?: string,"last_sync_started_at"?: string | null,"last_synced_at"?: string | null,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id"?: string
                   }
                   Relationships: [
                     {
