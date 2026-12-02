@@ -49,13 +49,11 @@ export function createSupabaseTickRecorder(): TickRecorder {
 
 /**
  * The heartbeat, or null when no tick has recorded itself yet. Throws when the database does not
- * answer, which GET /api/health reports as the database being unavailable.
+ * answer, or `signal` aborts first, which GET /api/health reports as the database being unavailable.
  */
-export async function loadTickHeartbeat(): Promise<TickHeartbeat | null> {
-  const { data, error } = await createAdminClient()
-    .from("scheduler_heartbeat")
-    .select("last_tick_started_at, last_tick_finished_at")
-    .maybeSingle();
+export async function loadTickHeartbeat(signal?: AbortSignal): Promise<TickHeartbeat | null> {
+  const query = createAdminClient().from("scheduler_heartbeat").select("last_tick_started_at, last_tick_finished_at");
+  const { data, error } = await (signal === undefined ? query : query.abortSignal(signal)).maybeSingle();
   if (error) throw new Error(`Loading the scheduler heartbeat failed (code ${error.code}).`, { cause: error });
   if (data === null) return null;
   return {
