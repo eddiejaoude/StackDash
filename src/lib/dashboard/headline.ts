@@ -19,8 +19,12 @@
  *   amount smaller. A change that spans a window edge cannot be split, so it makes its connection
  *   unavailable for that window instead of counting a part.
  *   A total read after its period ended (an invoice) is not a running total and does not count,
- *   and neither does an estimate its adapter declares a projection of the whole period
- *   (`isDeclaredProjection`, the rule every reading of spend shares), on any day it is read.
+ *   unless it is a finished month (`isFinishedMonth`): a running total's final reading, stated on
+ *   its month's last day once the month ended (GitHub's previous month, read again for late
+ *   usage). It is that day's reading of the same total, so the day's amount is what the month
+ *   gained since the previous reading, late usage included. Nor does an estimate its adapter
+ *   declares a projection of the whole period count (`isDeclaredProjection`, the rule every
+ *   reading of spend shares), on any day it is read.
  * - A connection is available for a figure in a window only when every series it reports covers
  *   every day of the window up to the last required day (yesterday for the current window, since
  *   today is still running). Otherwise it is named unavailable and none of its amounts count.
@@ -63,6 +67,7 @@ import {
   isDailyAmount,
   isDeclaredProjection,
   isEstimated,
+  isFinishedMonth,
   type ConnectionInput,
   type SnapshotInput,
 } from "./aggregate";
@@ -275,14 +280,19 @@ function moneyMeasure(kind: SnapshotInput["kind"]): MoneyMeasure | null {
 
 /**
  * A row of a running total over a period that starts on a UTC day boundary and was still open
- * when it was read, as `isCurrentPeriod` decides for the dashboard's current values, or a daily
- * amount (`isDailyAmount`): one day of such a total, stated on the account's first sync.
+ * when it was read, as `isCurrentPeriod` decides for the dashboard's current values, a daily
+ * amount (`isDailyAmount`): one day of such a total, stated on the account's first sync, or a
+ * finished month (`isFinishedMonth`): such a total's final reading, stated on its month's last day.
  */
 function isRunningTotal(row: SnapshotInput): boolean {
   if (moneyMeasure(row.kind) === null || row.currency === null || row.amount_minor === null) return false;
   if (row.period_start === null || row.period_end === null) return false;
   // Its period ended before it was read, but it is the day's amount, not a final total.
   if (isDailyAmount(row)) return true;
+  // Read once its month had ended, but it is the month's last reading of the same running total,
+  // corrected by what the provider added late (GitHub's previous month), in place of the reading
+  // the month's last sync stored on that day.
+  if (isFinishedMonth(row)) return true;
   // A period that had ended when it was read is a final total, such as DigitalOcean's last
   // invoice or one day's estimated spend read the next day, not a total still running.
   if (Date.parse(row.period_end) < Date.parse(row.retrieved_at)) return false;

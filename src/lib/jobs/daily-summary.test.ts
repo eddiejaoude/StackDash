@@ -440,6 +440,35 @@ describe("daily summary (#64)", () => {
     );
   });
 
+  it("counts a month's last day once when a sync restated it before the summary ran (#732)", async () => {
+    // The summary for 2026-10-31 runs at 00:05 on the 1st. A GitHub sync at 00:02 read October again
+    // for late usage and stored its final total on the 31st, in place of the day's last live reading.
+    const { store, deps } = setup("2026-11-01T00:05:00.000Z");
+    const github = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "github", status: "needs_attention" });
+    const account = { connection_id: github.id, external_account_id: crypto.randomUUID(), kind: "verified_spend", currency: "USD", point_at: null, snapshot_date: "2026-10-31" } as const;
+    const octoberFinal = { period_start: "2026-10-01T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z", retrieved_at: "2026-11-01T00:02:00.000Z" };
+    store.snapshots.push(
+      snapshot({ ...account, metric_key: "github.spend.actions", amount_minor: 5_400, ...octoberFinal }),
+      snapshot({ ...account, metric_key: "github.spend.actions.actions_linux", amount_minor: 5_400, ...octoberFinal }),
+      // The 30th's daily spend, stored on the 31st: a day inside the month.
+      snapshot({
+        ...account,
+        metric_key: "github.daily_spend.actions",
+        amount_minor: 300,
+        period_start: "2026-10-30T00:00:00.000Z",
+        period_end: "2026-10-31T00:00:00.000Z",
+        retrieved_at: "2026-10-31T23:00:00.000Z",
+      }),
+    );
+
+    await runTick(deps);
+    expect(summaries(store)[0]?.body?.split("\n")).toEqual([
+      "GitHub: Spending $54.00 (verified)",
+      "GitHub: Usage unavailable",
+      "GitHub: Spending projection in USD unavailable (fewer than 3 days of data)",
+    ]);
+  });
+
   describe("spend the dashboard counts for the current period, and nothing else (#215, #176)", () => {
     const cents = (minor: number): Decimal => ({ coefficient: BigInt(minor), scale: 2 });
     const OCTOBER_INVOICE_MINOR = 12_710;

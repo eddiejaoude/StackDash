@@ -244,7 +244,10 @@ const DAY_MS = 86_400_000;
  * current by definition. A period counts when it has started, was still open when it was read
  * (month to date windows end at the retrieval time), and starts on a UTC day boundary: billing
  * periods do, while rolling windows such as "last 30 days" start at an arbitrary instant and
- * would count the same spend twice.
+ * would count the same spend twice. A finished month (`isFinishedMonth`) was read after its month
+ * ended, as the month's final total, so it counts only as of an instant inside that month (the
+ * daily summary of the month's last day, where it stands in for that day's last live reading),
+ * never once the month is over.
  */
 export function isCurrentPeriod(row: SnapshotInput, now: Date): boolean {
   if (row.point_at !== null) return true;
@@ -252,6 +255,7 @@ export function isCurrentPeriod(row: SnapshotInput, now: Date): boolean {
   const start = Date.parse(row.period_start);
   const end = Date.parse(row.period_end);
   if (start > now.getTime()) return false;
+  if (isFinishedMonth(row)) return now.getTime() < end;
   if (end < Date.parse(row.retrieved_at)) return false;
   return start % DAY_MS === 0;
 }
@@ -271,6 +275,30 @@ export function isDailyAmount(
   if (row.period_start === null || row.period_end === null) return false;
   const start = Date.parse(`${row.snapshot_date}T00:00:00.000Z`);
   if (Date.parse(row.period_start) !== start || Date.parse(row.period_end) !== start + DAY_MS) return false;
+  return new Date(row.retrieved_at).toISOString().slice(0, 10) > row.snapshot_date;
+}
+
+/**
+ * Whether a row is a finished month: a running total's final reading once its UTC month has ended,
+ * stated on the month's last day (`AdapterMetric.forDate`), such as GitHub's previous month read
+ * again in a month's first 3 days for late usage. A money or usage row whose period is the whole
+ * UTC month its snapshot date ends, read on a later UTC day, which no live reading is: a live row's
+ * snapshot date is the day it was read. It replaces the month to date the month's last live
+ * reading stored on that day, so the history readers (the headline strip, the trends, and anomaly
+ * detection) read it as that running total's last reading, and it counts toward the current
+ * billing period only as of an instant inside its month (`isCurrentPeriod`).
+ */
+export function isFinishedMonth(
+  row: Pick<SnapshotInput, "kind" | "snapshot_date" | "period_start" | "period_end" | "retrieved_at">,
+): boolean {
+  if (row.kind === "included_allowance" || row.kind === "remaining_allowance") return false;
+  if (row.period_start === null || row.period_end === null) return false;
+  const day = new Date(`${row.snapshot_date}T00:00:00.000Z`);
+  const monthStart = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), 1);
+  const nextMonthStart = Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + 1, 1);
+  // The snapshot date is the month's last day, and the period is that whole month.
+  if (nextMonthStart !== day.getTime() + DAY_MS) return false;
+  if (Date.parse(row.period_start) !== monthStart || Date.parse(row.period_end) !== nextMonthStart) return false;
   return new Date(row.retrieved_at).toISOString().slice(0, 10) > row.snapshot_date;
 }
 

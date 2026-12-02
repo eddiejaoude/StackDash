@@ -25,6 +25,13 @@
  *   fee lands, so a backfilled fee day is never flagged. The first running total reading after
  *   daily amounts is unavailable: it can carry corrections to earlier days. So a first sync's own
  *   day has no amount, and the next day is checked against the backfilled days before it.
+ * - A month's final total, restated on its last day once the month ended (`isFinishedMonth`, #732:
+ *   GitHub's previous month, read again for late usage), is the running total's reading of that
+ *   day, in place of the day's last live reading. So the day's amount also holds what was billed
+ *   late for earlier days of the month, and in place of a daily amount it has none, as the first
+ *   running total reading after daily amounts has none. It lies on the month's last day, never
+ *   beside the next month's first day, so the month's last day of a one day series stored on the
+ *   1st is still read on its own.
  * - The checked day depends on when its amount exists. The daily summary job for day D runs in
  *   the first minute after D ends. A running total's reading for D is the last sync of D, so it is
  *   checked on D. A provider reports a finished one day period the day after (Supabase daily

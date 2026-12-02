@@ -25,6 +25,7 @@ import {
   hasSimulatedSource,
   isCurrentPeriod,
   isDailyAmount,
+  isFinishedMonth,
   isStale,
   laterCompleteFrom,
   latestSnapshots,
@@ -1187,5 +1188,62 @@ describe("a first sync's past days (#706)", () => {
     // Five live days are enough to project both, so the comparison is not of two empty results.
     expect(projections.totals).toEqual([expect.objectContaining({ projection: expect.objectContaining({ status: "projected" }) })]);
     expect(projectDashboard(input([...past, ...live]))).toEqual(projections);
+  });
+});
+
+describe("a month's final total, restated on its last day (#732)", () => {
+  // September's final total, read on 2026-10-02 for the usage billed late, stated on its last day.
+  const finishedSeptember = (overrides: Partial<SnapshotInput> = {}) =>
+    money({
+      metric_key: "fake.spend.month",
+      amount_minor: 3_250,
+      currency: "USD",
+      snapshot_date: "2026-09-30",
+      period_start: "2026-09-01T00:00:00.000Z",
+      period_end: "2026-10-01T00:00:00.000Z",
+      retrieved_at: "2026-10-02T08:00:00.000Z",
+      ...overrides,
+    });
+  const leapFebruary = {
+    snapshot_date: "2028-02-29",
+    period_start: "2028-02-01T00:00:00.000Z",
+    period_end: "2028-03-01T00:00:00.000Z",
+    retrieved_at: "2028-03-02T08:00:00.000Z",
+  };
+
+  it.each<[string, SnapshotInput, boolean]>([
+    ["a month's total read after it ended, stated on its last day", finishedSeptember(), true],
+    ["a usage total", { ...finishedSeptember(), kind: "usage", amount_minor: null, currency: null, value: 4, unit: "minutes" }, true],
+    ["read at the first instant of the next month (boundary)", finishedSeptember({ retrieved_at: "2026-10-01T00:00:00.000Z" }), true],
+    ["the month's last live reading, read on its last day (boundary: 23:59:59.999)", finishedSeptember({ retrieved_at: "2026-09-30T23:59:59.999Z" }), false],
+    ["stored on the day before the month's last (boundary)", finishedSeptember({ snapshot_date: "2026-09-29" }), false],
+    ["a period from the month's 2nd day (boundary)", finishedSeptember({ period_start: "2026-09-02T00:00:00.000Z" }), false],
+    ["a period that runs past the month's end", finishedSeptember({ period_end: "2026-10-02T00:00:00.000Z" }), false],
+    ["a daily amount of the month's last day", finishedSeptember({ period_start: "2026-09-30T00:00:00.000Z" }), false],
+    ["a leap February, stated on the 29th (boundary: month length)", finishedSeptember(leapFebruary), true],
+    ["a leap February, stated on the 28th (boundary: month length)", finishedSeptember({ ...leapFebruary, snapshot_date: "2028-02-28" }), false],
+    ["an allowance", { ...finishedSeptember(), kind: "included_allowance", amount_minor: null, currency: null, value: 4, unit: "minutes" }, false],
+  ])("isFinishedMonth: %s", (_case, row, expected) => {
+    expect(isFinishedMonth(row)).toBe(expected);
+  });
+
+  it("counts toward the current billing period only as of an instant inside its month", () => {
+    // The daily summary of 2026-09-30 reads the day as of its last instant.
+    expect(isCurrentPeriod(finishedSeptember(), new Date("2026-09-30T23:59:59.999Z"))).toBe(true);
+    // From the next month's first instant, it is a final total (boundary: 00:00).
+    expect(isCurrentPeriod(finishedSeptember(), new Date("2026-10-01T00:00:00.000Z"))).toBe(false);
+    expect(isCurrentPeriod(finishedSeptember(), new Date("2026-10-02T09:00:00.000Z"))).toBe(false);
+  });
+
+  it("leaves the spend totals to the new month's live reading, also for a key the new month has not read yet", () => {
+    const now = new Date("2026-10-02T09:00:00.000Z");
+    const october = money({ metric_key: "fake.spend.month", amount_minor: 200, currency: "USD", snapshot_date: "2026-10-02", retrieved_at: "2026-10-02T08:00:00.000Z" });
+    // Its latest row is September's final total.
+    const septemberOnly = finishedSeptember({ metric_key: "fake.spend.other", amount_minor: 900 });
+    const rows = [finishedSeptember(), october, septemberOnly];
+    expect(aggregateDashboard(input(rows, { now })).totals).toEqual([
+      { currency: "USD", verified: expect.objectContaining({ amountMinor: 200 }), estimated: null },
+    ]);
+    expect(spendToCount(countedSnapshots(rows, declaredProjectedSpend), now)).toEqual([october]);
   });
 });

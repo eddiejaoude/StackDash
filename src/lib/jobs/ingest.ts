@@ -13,12 +13,15 @@ import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncCo
  * - Snapshots upsert on (external_account_id, metric_key, snapshot_date). The latest row per
  *   (external_account_id, metric_key) is the current value; older rows are the daily history.
  * - A snapshot's date is the UTC day it was read, or the past day it states (`forDate`, #706): any
- *   past day on an account's first sync, and a finished day on every sync. A re-sync of a past day
- *   upserts on the same key and replaces its row, as a second sync of today replaces today's row.
- *   A finished day restated on a later sync replaces the row of that day with a newer reading of
- *   the same day (GitHub's daily spend per product, which late usage changes). Only a retried
- *   first sync can restate a daily amount or a point, and one on a later UTC day may replace the
- *   first attempt's live row of a day with that day's past value.
+ *   past day on an account's first sync, and a finished day or a finished month on every sync. A
+ *   re-sync of a past day upserts on the same key and replaces its row, as a second sync of today
+ *   replaces today's row. A finished day restated on a later sync replaces the row of that day with
+ *   a newer reading of the same day (GitHub's daily spend per product, which late usage changes).
+ *   A finished month replaces the row of its month's last day, the month to date the month's last
+ *   sync stored there or a first sync's daily amount of that day, with the month's final reading
+ *   (GitHub's previous month, which late usage changes, #732). Only a retried first sync can
+ *   restate a daily amount or a point, and one on a later UTC day may replace the first attempt's
+ *   live row of a day with that day's past value.
  *   A daily amount or a point is never the latest row: its key has a live reading in the same batch.
  *   The batch is stored newest `snapshot_date` first (newestFirst), in requests that commit on their
  *   own, so a failed request leaves only the newest rows stored: the live rows, then past days back
