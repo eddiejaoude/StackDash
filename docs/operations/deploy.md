@@ -382,15 +382,21 @@ Run every check against the production address, not a deployment's own URL or a 
   - **Sign In / Providers**: **Email** is off, **GitHub** is on, **Allow new users to sign up** is on, and **Allow anonymous sign-ins** and **Allow manual linking** are off.
   - **Auth Hooks**: **Before User Created** is enabled, as a Postgres function, `public.hook_before_user_created` (`pg-functions://postgres/public/hook_before_user_created`).
   - **Emails, SMTP Settings**: custom SMTP off, unless you turned on a Supabase Auth feature that emails people ([Custom SMTP sender](#custom-smtp-sender)).
-- [ ] **An invited address cannot sign up with a password.** Ask Supabase Auth for a password sign-up with an address that is in the invite list, so only the email provider setting can refuse it:
+  - **Audit Logs**: **Write audit logs to the database** is off ([Audit logs](#audit-logs)).
+- [ ] **An invited address cannot sign up with a password.** Ask Supabase Auth for a password sign-up with an address that is invited but has no account, so only the email provider setting can refuse it. Never use a tester's address: when the address already has an account, the sign-up creates nothing, and the only user under it is that person's real account. Invite a check address nobody signs in with first, with the production variables as in step 4:
 
   ```bash
+  npm run invite -- signup-check@example.com
   curl -s -w '\n%{http_code}\n' -X POST https://<project-ref>.supabase.co/auth/v1/signup \
     -H 'apikey: <publishable key>' -H 'Content-Type: application/json' \
-    -d '{"email":"<an invited address>","password":"<a long random value>"}'
+    -d '{"email":"signup-check@example.com","password":"<a long random value>"}'
+  npm run invite -- signup-check@example.com --remove
   ```
 
-  It must print `email_provider_disabled` and `400`. Anything else means the email provider is on and anyone who knows an invited address can take that account without owning the address: turn it off ([Disable the email provider](#disable-the-email-provider)), then delete the user the check created under **Authentication, Users**.
+  It must print `email_provider_disabled` and `400`.
+
+  - `200`, `422` with `user_already_exists`, or `403` with the invite hook's "has not been invited" message mean the email provider is on: someone who does not own an invited address can register it with a password, and with **Confirm email** off that account can sign in at once. Turn the provider off ([Disable the email provider](#disable-the-email-provider)), then under **Authentication, Users** delete the user whose email is `signup-check@example.com` and whose only provider is **Email**. If there is none, the check created nothing.
+  - Any other answer, such as `422` with `weak_password`, `401` for a wrong `apikey`, or `429` for a rate limit, means the request never reached the provider setting and the check did not run: fix the request and run it again.
 - [ ] **Invited tester signs in.** Invite a tester (step 4), open `https://<production-host>/sign-in` in a private window, choose GitHub, and land on the timeline of their personal workspace. Then try a GitHub account that is not invited: sign-in must be refused with the "not been invited" message.
 - [ ] **No secret in the client bundle.** Download every script the sign-in page loads and search it:
 

@@ -34,7 +34,7 @@ The hosted instance has one registration per app ([OAuth apps](../operations/oau
 
 ## Check the staging Auth settings (Eddie)
 
-The staging Supabase project that previews use is a second way in, with its own invite list, so it gets the same two checks as production after any change to its Auth settings: [Deploy, verify the production deployment](../operations/deploy.md#8-verify-the-production-deployment), **Auth settings match step 3** and **An invited address cannot sign up with a password**. Run them with the staging project ref, the staging publishable key, and an address in the staging invite list. One difference: the staging redirect list also holds the preview wildcard, `https://*-<vercel-team-slug>.vercel.app/**`.
+The staging Supabase project that previews use is a second way in, with its own invite list, so it gets the same two checks as production after any change to its Auth settings: [Deploy, verify the production deployment](../operations/deploy.md#8-verify-the-production-deployment), **Auth settings match step 3** and **An invited address cannot sign up with a password**. Run them with the staging project ref, the staging publishable key, and the staging variables for `npm run invite`, so the check address is invited to and removed from the staging list. Never use a tester's address for the second check. One difference: the staging redirect list also holds the preview wildcard, `https://*-<vercel-team-slug>.vercel.app/**`.
 
 ## What stays Eddie's
 
