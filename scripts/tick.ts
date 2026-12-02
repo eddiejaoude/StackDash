@@ -17,15 +17,18 @@
  * otherwise, before any tick runs. Metrics, real providers, the cadence, and the claim limit stay
  * as they are.
  *
- * Calls the runner directly, so no dev server or CRON_SECRET is needed. Reads `.env.local` when
- * present (NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, STACKDASH_ENCRYPTION_KEY, provider
- * OAuth settings). Prints the counts only. See docs/operations/jobs.md.
+ * Calls the runner directly, so no dev server or CRON_SECRET is needed. Each tick records its start
+ * and finish in the scheduler's heartbeat, as the route's do (#762), so the instance overview shows
+ * the scheduler running while a watch runs. Reads `.env.local` when present
+ * (NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, STACKDASH_ENCRYPTION_KEY, provider OAuth
+ * settings). Prints the counts only. See docs/operations/jobs.md.
  */
 import { existsSync } from "node:fs";
 
 import { isProviderSimulationEnabled } from "@/lib/adapters/simulated";
+import { createSupabaseTickRecorder } from "@/lib/jobs/heartbeat";
 import { createJobDeps } from "@/lib/jobs/queue";
-import { runTick } from "@/lib/jobs/runner";
+import { runRecordedTick } from "@/lib/jobs/runner";
 import { liveWatchDeps, parseTickArgs, watchUntilStopped, withSimulatedEventVolume } from "@/lib/jobs/watch";
 
 async function main(): Promise<void> {
@@ -38,13 +41,13 @@ async function main(): Promise<void> {
     return;
   }
   if (args.kind === "once") {
-    const result = await runTick(createJobDeps());
+    const result = await runRecordedTick(createJobDeps(), createSupabaseTickRecorder());
     console.log(JSON.stringify(result));
     return;
   }
 
   await watchUntilStopped(
-    liveWatchDeps(withSimulatedEventVolume(createJobDeps(), args.volume), (line) => console.log(line)),
+    liveWatchDeps(withSimulatedEventVolume(createJobDeps(), args.volume), createSupabaseTickRecorder(), (line) => console.log(line)),
     { intervalSeconds: args.intervalSeconds, volume: args.volume },
   );
 }

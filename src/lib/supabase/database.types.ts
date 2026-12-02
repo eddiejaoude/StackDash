@@ -673,6 +673,20 @@ isOneToOne: true
       referencedColumns: ["id"]
     }
                   ]
+                },"scheduler_heartbeat": {
+                  Row: {
+                    "id": boolean,"last_tick_finished_at": string | null,"last_tick_started_at": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "id"?: boolean,"last_tick_finished_at"?: string | null,"last_tick_started_at": string
+                  }
+                  Update: {
+                    "id"?: boolean,"last_tick_finished_at"?: string | null,"last_tick_started_at"?: string
+                  }
+                  Relationships: [
+                    
+                  ]
                 },"super_admins": {
                   Row: {
                     "created_at": string,"email": string,"user_id": string
@@ -1399,6 +1413,9 @@ isOneToOne: false
                            },
 "record_published_metric_view":
 { Args: { "p_metric_id": Database["public"]['Enums']["public_metric_id"],"p_project_id": string,"p_surface": Database["public"]['Enums']["share_surface"] }; Returns: undefined
+                           },
+"record_scheduler_tick":
+{ Args: { "p_finished_at"?: string,"p_started_at": string }; Returns: undefined
                            },
 "record_webhook_delivery":
 { Args: { "p_delivery_id": string,"p_endpoint_id"?: string,"p_outcome": Json,"p_provider": Database["public"]['Enums']["provider_id"] }; Returns: boolean

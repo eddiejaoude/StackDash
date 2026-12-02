@@ -15,7 +15,7 @@ Related pages:
 
 | Piece | Where it runs |
 |---|---|
-| Next.js app (pages, Server Actions, `/api/connections/*`, `/api/jobs/tick`) | One Vercel project, built from this repository |
+| Next.js app (pages, Server Actions, `/api/connections/*`, `/api/jobs/tick`, `/api/health`) | One Vercel project, built from this repository |
 | Postgres, Auth, the invite hook, `pg_cron`, `pg_net` | One production Supabase project |
 | Scheduler | `pg_cron` in the Supabase project calls `POST /api/jobs/tick` every minute through `pg_net`. No Vercel Cron, no separate worker |
 | Auth email | None in this setup. A custom SMTP sender in Supabase Auth only if you turn on a feature that emails people |
@@ -436,12 +436,18 @@ Run every check against the production address, not a deployment's own URL or a 
   ```
 
   Both must print `401`.
-- [ ] **The scheduler runs.** In the Supabase SQL editor, recent `pg_cron` runs succeed and ticks get `200` responses; [Jobs](jobs.md) lists the queries.
+- [ ] **The scheduler runs.** In the Supabase SQL editor, recent `pg_cron` runs succeed and ticks get `200` responses; [Jobs](jobs.md) lists the queries. Then the health route answers for it:
+
+  ```bash
+  curl -s -w '\n%{http_code}\n' https://<production-host>/api/health
+  ```
+
+  It must print `{"database":"ok","scheduler":"running"}` and `200`: a tick started in the last 5 minutes, and ticks finish. `"scheduler":"stopped"` with `503` means no tick has started in that time, so check the cron job again; `"scheduler":"failing"` with `503` means ticks start but none finished in the 5 minutes before the last one started, so search the server logs for `jobs.tick.failed` ([Jobs, health check](jobs.md#health-check)). This is the address an uptime monitor checks: it answers `503` whenever the database does not answer, ticks stop arriving, or ticks stop finishing.
 - [ ] **A sync runs.** Connect one provider in a test workspace (needs that provider's app from [OAuth apps](oauth-apps.md)), then select **Sync now** or wait for the schedule. The connection shows a recent "last synced" time and `public.sync_jobs` has a `succeeded` row for it.
 - [ ] **Live updates are sent.** After that sync, in the Supabase SQL editor, `select count(*) from realtime.messages where topic like 'workspace-live:%' and inserted_at > now() - interval '1 hour';` returns more than `0`. If it returns `0`, look for a `realtime.send` warning in the database logs: a failed send is only a warning there, so open pages stop updating live and nothing in the app reports it.
 - [ ] **Realtime is private only.** The check in [Turn off public Realtime channels](#turn-off-public-realtime-channels) prints `true` (anything else means public channels are still allowed), and a timeline open in a second tab updates without a reload when a **Sync now** finishes.
 - [ ] **Fake and simulated providers are off.** The provider catalog shows no fake provider and no "Simulated" label, and `https://<production-host>/api/dev/fake-provider/authorize` and `https://<production-host>/api/dev/fake-provider/authorize?provider=vercel` both answer `404`.
-- [ ] **Instance overview.** Sign in as an address in `STACKDASH_SUPER_ADMIN_EMAILS` and open `https://<production-host>/app/admin`: it says nothing needs attention, the scheduler is running, and the database migrations are up to date. Signed in as anyone else, the same address answers page not found.
+- [ ] **Instance overview.** Sign in as an address in `STACKDASH_SUPER_ADMIN_EMAILS` and open `https://<production-host>/app/admin`: it says nothing needs attention, the **Scheduler** is running (its last tick started less than 5 minutes ago, and ticks finish), the **Job queue** is keeping up, and the database migrations are up to date. Signed in as anyone else, the same address answers page not found.
 - [ ] **Preview deployments.** A pull request gets a preview URL from Vercel.
 - [ ] **Page views are counted.** In a normal browser window, open the home page and a workspace timeline, then **Analytics** in the Vercel project: both views arrive, the timeline is listed under **Routes** as `/w/[workspace]/timeline`, and no address under **Pages** has a query string. An automated or headless browser shows nothing there: the script sends no views when the browser reports itself as automated. On both pages the browser console shows no Content Security Policy error, and the site's cookies in the developer tools are only the `sb-` ones, as the privacy policy says.
 - [ ] **Sessions are verified without Auth.** The **JWT signing keys** page lists the ECC (P-256) key as the current key. Checking the JWKS endpoint is not enough: it also lists a key that is only on standby.
@@ -461,7 +467,7 @@ Until launch, the hosted instance at www.stackda.sh shows a coming soon page at 
 
 ## Instance overview
 
-`/app/admin` shows a super admin how this server is configured and used: whether each variable in [Environment variables](#environment-variables) is set (never its value) and what that means, which provider OAuth apps are registered and how many workspaces use each provider, the background job queue and its failures in the last 24 hours, users, activation, workspaces with their members and timeline events, and whether the database has this build's migrations. Super admins are the addresses in `STACKDASH_SUPER_ADMIN_EMAILS`; anyone else gets page not found.
+`/app/admin` shows a super admin how this server is configured and used: whether each variable in [Environment variables](#environment-variables) is set (never its value) and what that means, which provider OAuth apps are registered and how many workspaces use each provider, whether the scheduler's ticks arrive and finish (from the heartbeat every tick records, by the rule in [Jobs, health check](jobs.md#health-check)), the background job queue and its failures in the last 24 hours, users, activation, workspaces with their members and timeline events, and whether the database has this build's migrations. Super admins are the addresses in `STACKDASH_SUPER_ADMIN_EMAILS`; anyone else gets page not found.
 
 **Activation** covers the people who signed up in the last 7, 30, or 90 days (30 by default): how many reached a first connection and a first alert rule, how many did within 24 hours, and the median, 75th, and 90th percentile time it took. It reads rows the database already holds, so nothing is recorded for it and nothing leaves the instance, and it shows counts and times with no email, name, or user id. Signing up is the first sign-in. A first connection is the first one the person made that is neither pending nor a simulated provider's, so sample data does not count, and a disconnected one still does. A first alert rule is the first moment the person was a member of a workspace with both an alert rule and such a connection, so an invited member counts from the day they joined. Super admins and the local demo account are left out. A connection or rule deleted since leaves no trace and is not counted, a super admin who has not opened an admin page since `public.super_admins` was added (see [Super admins in the database](#super-admins-in-the-database)) is counted until they do, and someone who signed up recently may still get there, so a short period reads low. With one person reached, each percentile is that person's own time, and the Workspaces panel on the same page lists personal workspaces newest first, so you can tell whose time it is; with two, the 75th and 90th percentiles lie between their two times. Nothing is held back below a minimum number of people.
 

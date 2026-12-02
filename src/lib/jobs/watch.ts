@@ -1,7 +1,8 @@
 import { isProviderSimulationEnabled, isSimulatedAdapter, SIMULATE_PROVIDERS_ENV, simulatedAdaptersAtVolume } from "@/lib/adapters/simulated";
 import { DEFAULT_EVENT_VOLUME, MAX_EVENT_VOLUME } from "@/lib/adapters/simulated/simulation";
 
-import { runTick, type TickResult } from "./runner";
+import type { TickRecorder } from "./heartbeat";
+import { runRecordedTick, type TickResult } from "./runner";
 import type { JobStore } from "./store";
 import type { SyncDeps } from "./sync-connection";
 
@@ -126,11 +127,13 @@ export type WatchTick = Readonly<{ result: TickResult; eventsWritten: number }>;
 
 /**
  * One normal tick claiming up to WATCH_CLAIM_LIMIT jobs of every kind but `webhook` (whose claim
- * stays at WEBHOOK_TICK_CLAIM_LIMIT), with the number of new timeline events it wrote.
+ * stays at WEBHOOK_TICK_CLAIM_LIMIT), with the number of new timeline events it wrote. Recorded in
+ * the scheduler's heartbeat like the route's ticks (#762), so the instance overview shows the
+ * scheduler running while a watch runs.
  */
-export async function runWatchTick(deps: SyncDeps): Promise<WatchTick> {
+export async function runWatchTick(deps: SyncDeps, recorder: TickRecorder): Promise<WatchTick> {
   const counter = { written: 0 };
-  const result = await runTick({ ...deps, store: countingEventWrites(deps.store, counter) }, { claimLimit: WATCH_CLAIM_LIMIT });
+  const result = await runRecordedTick({ ...deps, store: countingEventWrites(deps.store, counter) }, recorder, { claimLimit: WATCH_CLAIM_LIMIT });
   return { result, eventsWritten: counter.written };
 }
 
@@ -194,10 +197,10 @@ export async function runWatch(deps: WatchDeps, options: WatchOptions): Promise<
   deps.print("Stopped.");
 }
 
-/** The live wiring for `runWatch` around the job deps a script made, printing through `print`. */
-export function liveWatchDeps(deps: SyncDeps, print: (line: string) => void): Omit<WatchDeps, "signal"> {
+/** The live wiring for `runWatch` around the job deps and tick recorder a script made, printing through `print`. */
+export function liveWatchDeps(deps: SyncDeps, recorder: TickRecorder, print: (line: string) => void): Omit<WatchDeps, "signal"> {
   return {
-    tick: () => runWatchTick(deps),
+    tick: () => runWatchTick(deps, recorder),
     simulationEnabled: isProviderSimulationEnabled,
     // Only connections the simulator made (by their granted scope), never a real connection,
     // whatever its provider: the simulated adapters refuse real credentials. A parked one is left
