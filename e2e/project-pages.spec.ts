@@ -1,13 +1,13 @@
 import { randomBytes } from "node:crypto";
 
 import AxeBuilder from "@axe-core/playwright";
-import { request as playwrightRequest, type Browser, type Page } from "@playwright/test";
+import { request as playwrightRequest, test, type Browser, type Page } from "@playwright/test";
 
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { adminClient, createTestWorkspace, deleteTestWorkspace, type TestWorkspace } from "./fixtures/db";
 import { expectHydrated } from "./fixtures/hydration";
-import { claimHandle, publishStars, seedIncludedAccounts, seedProjectWithHistory, STARS_TODAY, turnOnPage } from "./fixtures/public-pages";
+import { claimHandle, publishStars, seedIncludedAccounts, seedProjectWithHistory, STAR_HISTORY_DAYS, starHistoryReadings, STARS_TODAY, turnOnPage } from "./fixtures/public-pages";
 import { watchLiveRefresh } from "./fixtures/realtime";
 
 // Public project pages (#150). Each test creates its own workspace and seeds only inside it, so
@@ -68,6 +68,17 @@ async function createPublicPageWorkspace(label: string): Promise<{ workspace: Te
   await turnOnPage(workspace, projectId, "acme-web", false);
   return { workspace, projectId };
 }
+
+// A seed with history run at 00:02 UTC dated today's reading yesterday and failed on the unique
+// (account, metric, day) key (#739). One reading per day, whatever the time.
+test("seeded star history has one reading per day at 00:02 UTC", () => {
+  const readings = starHistoryReadings(new Date("2026-12-02T00:02:00Z"));
+  const days = readings.map((reading) => reading.snapshotDate);
+  expect(new Set(days).size).toBe(STAR_HISTORY_DAYS);
+  expect(readings[0]).toEqual({ snapshotDate: "2026-12-02", retrievedAt: "2026-12-02T00:00:00.000Z" });
+  expect(readings[1]).toEqual({ snapshotDate: "2026-12-01", retrievedAt: "2026-12-01T23:00:00.000Z" });
+  for (const reading of readings) expect(reading.retrievedAt.slice(0, 10)).toBe(reading.snapshotDate);
+});
 
 ownerTest.describe("project pages as the owner", () => {
   ownerTest("turns a page on, shows only what is published, and turns it off", async ({ page, browser, baseURL }) => {
