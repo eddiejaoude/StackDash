@@ -452,12 +452,15 @@ describe("exchangeCode", () => {
   });
 
   it("refuses an organization installation when GitHub forbids the membership read, and logs it (boundary: 403)", async () => {
-    // An organization that blocks the app answers 403, and so does an installation without Members read.
-    const { ctx, warnings } = harness(
+    // An organization that blocks the app answers 403, and so does an installation without Members read,
+    // which the fixture installation lacks: the log tells the two apart.
+    const { ctx } = harness(
       membershipAnswer(json({ message: "Resource not accessible by integration" }, { status: 403 })),
     );
-    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
-    expect(warnings).toEqual(["github.owner_check_forbidden"]);
+    const logged: { event: string; fields: unknown }[] = [];
+    const loggingCtx: OAuthContext = { ...ctx, logger: { ...ctx.logger, warn: (event, fields) => logged.push({ event, fields }) } };
+    await expect(githubAdapter.exchangeCode(exchangeInput, loggingCtx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    expect(logged).toEqual([{ event: "github.owner_check_forbidden", fields: { status: 403, membersRead: false } }]);
   });
 
   it.each<{ name: string; answer: Handler; error: typeof RateLimitedError | typeof ProviderUnavailableError }>([

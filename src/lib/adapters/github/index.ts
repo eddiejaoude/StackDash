@@ -19,6 +19,7 @@ import {
   assertNotSuspended,
   getInstallation,
   getJson,
+  grantsRead,
   installationIdOf,
   metadataKeys,
   mintInstallationToken,
@@ -166,20 +167,21 @@ async function findUserInstallation(
  * `GET /user/memberships/orgs/{org}` with the user token: the authorizing user's own membership in
  * one organization. It needs Organization Members read. GitHub answers `404` when the user "is not
  * affiliated with the organization" and `403` when the organization blocks the app; neither is a
- * membership, so both return undefined and the owner check fails closed. A `403` is logged, because
- * it can also mean the installation has not accepted Members read, which refuses its owners too.
+ * membership, so both return undefined and the owner check fails closed. A `403` is logged with
+ * `membersRead`, whether the installation holds Members read: without it, its owners are refused too.
  */
 async function findOrganizationMembership(
   ctx: OAuthContext,
   userToken: Secret,
-  organizationLogin: string,
+  installation: Installation,
 ): Promise<OrgMembership | undefined> {
+  const organizationLogin = installation.account.login;
   try {
     return await getJson(ctx, `/user/memberships/orgs/${encodeURIComponent(organizationLogin)}`, userToken, OrgMembershipSchema);
   } catch (error) {
     if (error instanceof InvalidResponseError && error.status === 404) return undefined;
     if (error instanceof PermissionMissingError && error.status === 403) {
-      ctx.logger.warn("github.owner_check_forbidden", { status: error.status });
+      ctx.logger.warn("github.owner_check_forbidden", { status: error.status, membersRead: grantsRead(installation, "members") });
       return undefined;
     }
     throw error;
@@ -196,7 +198,7 @@ async function findOrganizationMembership(
 async function assertOwnsAccount(ctx: OAuthContext, userToken: Secret, installation: Installation): Promise<void> {
   const { account } = installation;
   if (account.type === "Organization") {
-    const membership = await findOrganizationMembership(ctx, userToken, account.login);
+    const membership = await findOrganizationMembership(ctx, userToken, installation);
     // Asked by login, matched by id: the answer must be about this organization, whatever the login names now.
     if (membership?.organization.id === account.id && membership.state === "active" && membership.role === "admin") return;
   } else {
