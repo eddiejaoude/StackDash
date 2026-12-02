@@ -2,7 +2,7 @@ import { z } from "zod";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
 import { backfillFrom } from "../backfill";
-import { InvalidResponseError, PermissionMissingError, fetchJson } from "../errors";
+import { AccountNotCoveredError, InvalidResponseError, PermissionMissingError, fetchJson } from "../errors";
 import type { ActivityEvent, EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
 import {
@@ -362,6 +362,27 @@ type PlanFacts = Readonly<{
   metrics: AdapterMetric[];
   partialErrors: PermissionMissingError[];
 }>;
+
+/**
+ * The project, read first on every sync. The credential records no projects, so the read itself is
+ * how a sync learns the grant does not cover one: a project deleted in Supabase, or one in an
+ * organization a reconnect did not grant, answers 404 and has nothing to read. That is reported as
+ * not covered (#820), so the sync job skips the project until a reconnect lists it again, rather
+ * than recording it as a failed read on every sync. A 404 on any later read stays an invalid
+ * response: the project was there a moment before.
+ */
+async function readProject(http: HttpContext, credential: OAuthCredential, ref: string): Promise<z.infer<typeof ProjectSchema>> {
+  try {
+    return await getJson(http, credential, apiUrl(`/v1/projects/${encodeURIComponent(ref)}`), ProjectSchema);
+  } catch (error) {
+    if (!(error instanceof InvalidResponseError && error.status === 404)) throw error;
+    throw new AccountNotCoveredError("Supabase sync was handed a project the credential cannot find", {
+      cause: error,
+      status: error.status,
+      ...(error.endpoint === undefined ? {} : { endpoint: error.endpoint }),
+    });
+  }
+}
 
 /** A 403 on an organization read becomes a partial error; the rest of the sync continues. */
 async function readOrPartial<T>(
@@ -880,12 +901,7 @@ export const supabaseAdapter: ProviderAdapter = {
   async sync({ credential, externalAccountId: ref, cursor: rawCursor }, ctx) {
     const http = httpContext(ctx);
     const now = ctx.now();
-    const project = await getJson(
-      http,
-      credential,
-      apiUrl(`/v1/projects/${encodeURIComponent(ref)}`),
-      ProjectSchema,
-    );
+    const project = await readProject(http, credential, ref);
     const plan = await readPlan(http, credential, project.organization_slug, ref, now);
     const metrics: AdapterMetric[] = [...plan.metrics];
     const events: ActivityEvent[] = [];
