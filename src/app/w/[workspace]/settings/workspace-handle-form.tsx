@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useActionState, useId, useRef, useState, type ReactNode } from "react";
+import { startTransition, useActionState, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { GuardedButton } from "@/components/guarded-button";
 import { buttonClass } from "@/components/ui/button";
@@ -13,23 +13,67 @@ import {
   type ModalDialogHandle,
 } from "@/components/ui/modal-dialog";
 import { HANDLE_MAX, HANDLE_MIN, handleSchema } from "@/lib/workspaces/handles";
+import type { HandleChange } from "@/lib/workspaces/paths";
 
 import { removeWorkspaceHandle, setWorkspaceHandle, type WorkspaceHandleResult } from "./actions";
+
+/**
+ * Where the workspace answers: the app at `/w/<address>/`, public project pages at `/@<address>/`.
+ * The address is the handle while there is one, the workspace ID otherwise (#703).
+ */
+export function HandleAddresses({ address, hasHandle }: { address: string; hasHandle: boolean }) {
+  return (
+    <>
+      {hasHandle ? null : "No handle yet. "}
+      This workspace opens at <span className="font-mono break-words">/w/{address}/</span> and its public project pages
+      at <span className="font-mono break-words">/@{address}/</span>.
+      {hasHandle ? " Addresses with the workspace ID lead there too." : null}
+    </>
+  );
+}
+
+/** What Settings says on arrival after a handle change, or null when the page shows no such change. */
+function arrivalMessage(arrival: HandleChange | null, currentHandle: string | null, workspaceSlug: string): string | null {
+  // A reloaded or shared URL can name a change the page no longer shows; it says nothing then.
+  if (arrival === "saved" && currentHandle !== null) {
+    return `Saved. This workspace now opens at /w/${currentHandle}/ and its public project pages at /@${currentHandle}/.`;
+  }
+  if (arrival === "removed" && currentHandle === null) {
+    return `Removed the handle. This workspace opens at /w/${workspaceSlug}/ and its public project pages at /@${workspaceSlug}/ again.`;
+  }
+  return null;
+}
 
 /**
  * Claims, changes, or removes the workspace's handle, for owners and admins. Controlled, so a
  * refused handle stays in the field to be corrected; the rules are checked by the server, not by
  * `pattern` or `maxLength`, so the field error explains the rule.
  *
- * Changing or removing a handle frees the old one at once for any workspace and breaks every link
- * that uses it, so both ask first in a `ModalDialog`, as the app's other irreversible
+ * Changing or removing a handle frees the old one at once for any workspace and breaks every public
+ * link that uses it, so both ask first in a `ModalDialog`, as the app's other irreversible
  * actions do. A first claim needs no confirmation, and neither does a value the rules refuse: it
  * goes straight to the server, which explains the rule beside the field. One status region serves
  * both forms, because the remove button unmounts once the handle is gone.
+ *
+ * A saved or removed handle moves the workspace to a new address, so the action ends on Settings
+ * there and this form mounts afresh with `arrival` saying what changed. It starts in the field, as
+ * the user left it, and the field's description carries the result, because a status region that
+ * mounts with its text is not announced by every screen reader.
  */
-export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspaceSlug: string; currentHandle: string | null }) {
+export function WorkspaceHandleForm({
+  workspaceSlug,
+  currentHandle,
+  arrival,
+}: {
+  workspaceSlug: string;
+  currentHandle: string | null;
+  arrival: HandleChange | null;
+}) {
+  const arrived = arrivalMessage(arrival, currentHandle, workspaceSlug);
   const [handle, setHandle] = useState(currentHandle ?? "");
-  const [last, setLast] = useState<WorkspaceHandleResult | null>(null);
+  const [last, setLast] = useState<WorkspaceHandleResult | null>(arrived === null ? null : { ok: true, message: arrived });
+  // True until the first action here, while the status still shows the arrival message.
+  const [showingArrival, setShowingArrival] = useState(arrived !== null);
   const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const saveRef = useRef<HTMLButtonElement>(null);
@@ -41,8 +85,16 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
   const inputId = useId();
   const hintId = useId();
   const errorId = useId();
+  const outcomeId = useId();
+
+  useEffect(() => {
+    if (arrived !== null) inputRef.current?.focus();
+  }, [arrived]);
 
   const [, saveAction, saving] = useActionState<WorkspaceHandleResult | null, FormData>(async (previous, formData) => {
+    setShowingArrival(false);
+    // A saved handle redirects to Settings at the new address, so only a refusal or an unchanged
+    // handle comes back here.
     const result = await setWorkspaceHandle(previous, formData);
     setLast(result);
     if (!result.ok) {
@@ -55,6 +107,8 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
     return result;
   }, null);
   const [, removeAction, removing] = useActionState<WorkspaceHandleResult | null, FormData>(async (previous, formData) => {
+    setShowingArrival(false);
+    // A removed handle redirects like a saved one; "no handle" and failures come back here.
     const result = await removeWorkspaceHandle(previous, formData);
     setLast(result);
     if (result.ok) {
@@ -72,14 +126,14 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
   // The handle a save would store, when the rules accept it; null for a value the server refuses.
   const parsed = handleSchema.safeParse(handle);
   const nextHandle = parsed.success ? parsed.data : null;
+  const describedBy = [hintId, fieldError === undefined ? null : errorId, showingArrival ? outcomeId : null]
+    .filter((id) => id !== null)
+    .join(" ");
 
   return (
     <div className="px-6 py-5">
       <p className="text-sm">
-        {currentHandle === null ? "No handle yet. " : null}
-        Public project pages open at{" "}
-        <span className="font-mono break-words">/@{currentHandle ?? workspaceSlug}/</span> followed by the page address.
-        {currentHandle === null ? null : " Addresses with the workspace ID lead there too."}
+        <HandleAddresses address={currentHandle ?? workspaceSlug} hasHandle={currentHandle !== null} />
       </p>
       <form
         ref={formRef}
@@ -103,7 +157,8 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
         </label>
         <p id={hintId} className="mt-1 text-sm text-muted">
           {HANDLE_MIN} to {HANDLE_MAX} characters: lowercase letters, numbers, and single hyphens between words. Changing
-          or removing it frees the old handle for any workspace, and links that use it stop working.
+          or removing it frees the old handle for any workspace. Members&apos; links to the app that use it lead to the new
+          address; public links that use it stop working.
         </p>
         <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
@@ -117,7 +172,7 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
               value={handle}
               onChange={(event) => setHandle(event.target.value)}
               aria-invalid={fieldError === undefined ? undefined : true}
-              aria-describedby={fieldError === undefined ? hintId : `${hintId} ${errorId}`}
+              aria-describedby={describedBy}
               className={`block min-h-10 w-full rounded-md border bg-panel-raised px-3 py-2 font-mono text-sm text-foreground ${
                 fieldError === undefined ? "border-line-strong" : "border-danger"
               }`}
@@ -160,7 +215,8 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
             }}
           >
             <ReleaseWarning handle={currentHandle} />
-            Public project pages will open at <span className="font-mono break-words">/@{nextHandle}/</span> instead.
+            This workspace will open at <span className="font-mono break-words">/w/{nextHandle}/</span> and its public
+            project pages at <span className="font-mono break-words">/@{nextHandle}/</span> instead.
           </ConfirmHandleDialog>
           <ConfirmHandleDialog
             dialog={removeDialog}
@@ -173,17 +229,20 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
             }}
           >
             <ReleaseWarning handle={currentHandle} />
-            Public project pages go back to the workspace ID address,{" "}
+            This workspace and its public project pages go back to the workspace ID address,{" "}
+            <span className="font-mono break-words">/w/{workspaceSlug}/</span> and{" "}
             <span className="font-mono break-words">/@{workspaceSlug}/</span>.
           </ConfirmHandleDialog>
         </>
       )}
 
       {/* Always mounted so screen readers announce changes to it. */}
-      <OutcomeAnnouncement
-        outcome={outcomeOf(pending ? null : last, last !== null && last.ok ? last.message : null)}
-        className="mt-3 text-sm"
-      />
+      <div id={outcomeId}>
+        <OutcomeAnnouncement
+          outcome={outcomeOf(pending ? null : last, last !== null && last.ok ? last.message : null)}
+          className="mt-3 text-sm"
+        />
+      </div>
     </div>
   );
 }
@@ -191,8 +250,9 @@ export function WorkspaceHandleForm({ workspaceSlug, currentHandle }: { workspac
 function ReleaseWarning({ handle }: { handle: string }) {
   return (
     <>
-      Links that use <span className="font-mono break-words">/@{handle}/</span> stop working at once, and any workspace can
-      claim {handle}.{" "}
+      Public links that use <span className="font-mono break-words">/@{handle}/</span> stop working at once, and any
+      workspace can claim {handle}. Members&apos; links to <span className="font-mono break-words">/w/{handle}/</span> lead
+      to the new address.{" "}
     </>
   );
 }

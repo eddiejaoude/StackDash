@@ -10,14 +10,14 @@ import { requestPublicOrigin } from "@/lib/connections/oauth-state";
 import { API_KEYS_LIST_LIMIT, listApiKeys, MAX_ACTIVE_API_KEYS } from "@/lib/data/api-keys";
 import { formatDateTime } from "@/lib/format";
 import { mcpEndpointUrl } from "@/lib/mcp/setup";
-import { workspaceAddress } from "@/lib/public-metrics/project-page";
 import { requireWorkspace } from "@/lib/workspaces/access";
+import { HANDLE_CHANGE_PARAM, type HandleChange } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform, roleLabel } from "@/lib/workspaces/permissions";
 
 import { ApiKeysManager, type ApiKeyItem } from "./api-keys";
 import { AssistantSetup } from "./assistant-setup";
 import { RenameWorkspaceForm } from "./rename-workspace-form";
-import { WorkspaceHandleForm } from "./workspace-handle-form";
+import { HandleAddresses, WorkspaceHandleForm } from "./workspace-handle-form";
 
 export const metadata: Metadata = { title: "Settings" };
 
@@ -31,9 +31,14 @@ export default function SettingsPage(props: PageProps<"/w/[workspace]/settings">
   );
 }
 
-async function SettingsContent({ params }: PageProps<"/w/[workspace]/settings">) {
-  const { workspace: slug } = await params;
-  const { user, workspace, role } = await requireWorkspace(slug, "viewer");
+/** The handle change Settings arrived from (`handleChangedPath`), or null for any other visit. */
+function handleChangeOf(value: string | string[] | undefined): HandleChange | null {
+  return value === "saved" || value === "removed" ? value : null;
+}
+
+async function SettingsContent({ params, searchParams }: PageProps<"/w/[workspace]/settings">) {
+  const [{ workspace: address }, query] = await Promise.all([params, searchParams]);
+  const { user, workspace, role } = await requireWorkspace(address, "viewer");
   const canRename = canPerform(role, "rename_workspace");
   const canSetHandle = canPerform(role, "set_workspace_handle");
   const canManageKeys = canPerform(role, "manage_api_keys");
@@ -80,13 +85,15 @@ async function SettingsContent({ params }: PageProps<"/w/[workspace]/settings">)
           Public handle
         </h2>
         {canSetHandle ? (
-          <WorkspaceHandleForm workspaceSlug={workspace.slug} currentHandle={workspace.handle} />
+          <WorkspaceHandleForm
+            workspaceSlug={workspace.slug}
+            currentHandle={workspace.handle}
+            arrival={handleChangeOf(query[HANDLE_CHANGE_PARAM])}
+          />
         ) : (
           <div className="px-6 py-5 text-sm">
             <p>
-              {workspace.handle === null ? "No handle yet. " : null}
-              Public project pages open at{" "}
-              <span className="font-mono break-words">/@{workspaceAddress(workspace)}/</span> followed by the page address.
+              <HandleAddresses address={workspace.address} hasHandle={workspace.handle !== null} />
             </p>
             <p className="mt-3 flex items-center gap-2 text-muted">
               <LockIcon className="shrink-0" />

@@ -7,8 +7,8 @@ import { SignOutButton } from "@/components/app/sign-out-button";
 import { LiveRegion } from "@/components/ui/live-region";
 import { Wordmark } from "@/components/wordmark";
 import { requireUser } from "@/lib/auth/session";
-import { getLastWorkspaceSlug, listMyWorkspaces } from "@/lib/data/workspaces";
-import { isWorkspaceSlug, workspaceHome } from "@/lib/workspaces/paths";
+import { getLastWorkspaceAddress, listMyWorkspaces } from "@/lib/data/workspaces";
+import { workspaceHome } from "@/lib/workspaces/paths";
 
 export const metadata: Metadata = { title: "Your workspace" };
 
@@ -39,11 +39,11 @@ async function OpenWorkspace() {
   await connection();
   await requireUser("/app");
 
-  const [lastSlug, workspaces] = await Promise.all([getLastWorkspaceSlug(), listMyWorkspaces()]);
-  if (lastSlug !== null && isWorkspaceSlug(lastSlug)) redirect(workspaceHome(lastSlug));
+  const [lastAddress, workspaces] = await Promise.all([getLastWorkspaceAddress(), listMyWorkspaces()]);
+  if (lastAddress !== null) redirect(workspaceHome(lastAddress));
 
   const target = workspaces.find((workspace) => workspace.is_personal) ?? workspaces[0];
-  if (target !== undefined && isWorkspaceSlug(target.slug)) redirect(workspaceHome(target.slug));
+  if (target !== undefined) redirect(workspaceHome(target.address));
 
   return <NoWorkspace />;
 }

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { createJobDeps } from "@/lib/jobs/queue";
 import { providerName } from "@/lib/providers";
 import type { Database } from "@/lib/supabase/database.types";
-import { workspacePath } from "@/lib/workspaces/paths";
+import { workspaceAddress, workspacePath } from "@/lib/workspaces/paths";
 
 import { DEMO_HISTORY_DAYS, DEMO_SEED_TEXT, historySteps, replayClock, replayHistory } from "./history";
 import {
@@ -121,14 +121,16 @@ export async function seedDemoWorkspace(
 /** What both demo commands print once the workspace is built: what it holds, its links, and who can open it. */
 export function demoSummaryLines(seeded: SeededDemo, input: Readonly<{ origin: string; signInLink: string }>): string[] {
   const { workspace, connections, members, pagePath } = seeded;
+  // The seed builds a fresh workspace, which has no handle.
+  const address = workspaceAddress({ slug: workspace.slug, handle: null });
   const providers = new Intl.ListFormat("en-US", { type: "conjunction" }).format(
     connections.map((connection) => providerName(connection.provider)),
   );
   return [
     "",
     `Demo workspace ready: ${DEMO_HISTORY_DAYS} days of simulated ${providers}.`,
-    `  Dashboard: ${input.origin}${workspacePath(workspace.slug, "dashboard")}`,
-    `  Timeline:  ${input.origin}${workspacePath(workspace.slug, "timeline")}`,
+    `  Dashboard: ${input.origin}${workspacePath(address, "dashboard")}`,
+    `  Timeline:  ${input.origin}${workspacePath(address, "timeline")}`,
     `  Public:    ${input.origin}${pagePath} (anyone can open it)`,
     `  Owner:     ${DEMO_USER_EMAIL}`,
     ...(members.length > 0 ? [`  Admins:    ${members.map((member) => member.email).join(", ")}`] : []),
@@ -172,7 +174,7 @@ export async function runDemoCommand(argv: readonly string[], command: DemoComma
     return 2;
   }
   const seeded = await command.seed({ memberEmails: args.memberEmails, seed: args.seed });
-  const signInLink = await command.signInLink(workspacePath(seeded.workspace.slug, "dashboard"));
+  const signInLink = await command.signInLink(workspacePath(workspaceAddress({ slug: seeded.workspace.slug, handle: null }), "dashboard"));
   for (const line of demoSummaryLines(seeded, { origin: command.origin, signInLink })) command.print(line);
   await command.afterSummary();
   return 0;

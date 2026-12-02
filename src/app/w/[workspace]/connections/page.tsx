@@ -45,7 +45,7 @@ async function ConnectionsContent({ params, searchParams }: PageProps<"/w/[works
   const [{ workspace: slug }, query] = await Promise.all([params, searchParams]);
   const { workspace, role } = await requireWorkspace(slug, "viewer");
   const canConnect = canPerform(role, "manage_connections");
-  const connectionsPath = workspacePath(workspace.slug, "connections");
+  const connectionsPath = workspacePath(workspace.address, "connections");
 
   const { startHere, others } = catalogGroups();
 

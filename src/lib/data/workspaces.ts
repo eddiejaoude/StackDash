@@ -8,13 +8,16 @@ import { getCurrentUser } from "@/lib/auth/session";
 import { log, logError } from "@/lib/log/logger";
 import type { Database } from "@/lib/supabase/database.types";
 import { createClient } from "@/lib/supabase/server";
-import type { WorkspaceRole } from "@/lib/workspaces/permissions";
+import { workspaceAddress, type WorkspaceAddress } from "@/lib/workspaces/paths";
+import { WORKSPACE_ROLES, type WorkspaceRole } from "@/lib/workspaces/permissions";
 
 type WorkspaceRow = Database["public"]["Tables"]["workspaces"]["Row"];
 
-export type WorkspaceRef = Pick<WorkspaceRow, "id" | "slug" | "name" | "handle">;
+/** A workspace, and the address it answers at now (`workspaceAddress`): every link in the app uses it. */
+export type WorkspaceRef = Pick<WorkspaceRow, "id" | "slug" | "name" | "handle"> & { address: WorkspaceAddress };
 
 export type WorkspaceSummary = Pick<WorkspaceRow, "id" | "slug" | "name" | "is_personal"> & {
+  address: WorkspaceAddress;
   role: WorkspaceRole;
 };
 
@@ -26,25 +29,36 @@ export type WorkspaceMembership = {
 // The switcher is a plain list; nobody belongs to more than a handful of workspaces in the MVP.
 const MY_WORKSPACES_LIMIT = 50;
 
+// Generated types call every column a function returns non-null; the handle is null until claimed.
+const ResolvedAddressSchema = z.object({
+  workspace_id: z.string(),
+  slug: z.string(),
+  handle: z.string().nullable(),
+  name: z.string(),
+  role: z.enum(WORKSPACE_ROLES),
+});
+
 /**
- * The signed-in user's membership of the workspace with `slug`, or null when the workspace does
- * not exist or the user is not a member. The two cases are deliberately indistinguishable so a
- * slug cannot be probed. Row level security already hides other workspaces; the explicit
- * `user_id` filter keeps the query correct even for a user who could see more.
+ * The signed-in user's membership of the workspace `address` names (#703): its current handle, its
+ * slug, or a handle it released, matched among the user's own workspaces only by
+ * resolve_workspace_address() (20261202100000_workspace_handle_addresses.sql). Null when no
+ * workspace of the user's answers to it, so an address nobody holds and another workspace's
+ * address are deliberately indistinguishable and cannot be probed. The function runs as the user,
+ * so row level security hides other workspaces as well as the explicit `user_id` join.
  */
 export const getWorkspaceMembership = cache(
-  async (userId: string, slug: string): Promise<WorkspaceMembership | null> => {
+  async (userId: string, address: WorkspaceAddress): Promise<WorkspaceMembership | null> => {
     const supabase = await createClient();
     const { data, error } = await supabase
-      .from("workspaces")
-      .select("id, slug, name, handle, workspace_members!inner(role)")
-      .eq("slug", slug)
-      .eq("workspace_members.user_id", userId)
+      .rpc("resolve_workspace_address", { p_user_id: userId, p_address: address })
       .maybeSingle();
     if (error) throw new Error("Failed to load workspace membership", { cause: error });
-    const role = data?.workspace_members[0]?.role;
-    if (!data || role === undefined) return null;
-    return { workspace: { id: data.id, slug: data.slug, name: data.name, handle: data.handle }, role };
+    if (data === null) return null;
+    const row = ResolvedAddressSchema.parse(data);
+    return {
+      workspace: { id: row.workspace_id, slug: row.slug, name: row.name, handle: row.handle, address: workspaceAddress(row) },
+      role: row.role,
+    };
   },
 );
 
@@ -55,7 +69,7 @@ export const listMyWorkspaces = cache(async (): Promise<WorkspaceSummary[]> => {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("workspaces")
-    .select("id, slug, name, is_personal, workspace_members!inner(role)")
+    .select("id, slug, name, handle, is_personal, workspace_members!inner(role)")
     .eq("workspace_members.user_id", user.id)
     .order("name", { ascending: true })
     .order("id", { ascending: true })
@@ -64,27 +78,28 @@ export const listMyWorkspaces = cache(async (): Promise<WorkspaceSummary[]> => {
   return data.flatMap((row) => {
     const role = row.workspace_members[0]?.role;
     if (role === undefined) return [];
-    return [{ id: row.id, slug: row.slug, name: row.name, is_personal: row.is_personal, role }];
+    return [{ id: row.id, slug: row.slug, name: row.name, is_personal: row.is_personal, address: workspaceAddress(row), role }];
   });
 });
 
 /**
- * Slug of the workspace the user last opened, or null when none is recorded or they have since
- * lost access to it. One read: the profile with its last workspace embedded only while the user
- * is still a member, so it never waits on a second request (#346).
+ * Current address of the workspace the user last opened, or null when none is recorded or they
+ * have since lost access to it. One read: the profile with its last workspace embedded only while
+ * the user is still a member, so it never waits on a second request (#346).
  */
-export const getLastWorkspaceSlug = cache(async (): Promise<string | null> => {
+export const getLastWorkspaceAddress = cache(async (): Promise<WorkspaceAddress | null> => {
   const user = await getCurrentUser();
   if (!user) return null;
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("profiles")
-    .select("last_workspace:workspaces!profiles_last_workspace_id_fkey(slug, workspace_members!inner(user_id))")
+    .select("last_workspace:workspaces!profiles_last_workspace_id_fkey(slug, handle, workspace_members!inner(user_id))")
     .eq("user_id", user.id)
     .eq("last_workspace.workspace_members.user_id", user.id)
     .maybeSingle();
   if (error) throw new Error("Failed to load last workspace", { cause: error });
-  return data?.last_workspace?.slug ?? null;
+  const workspace = data?.last_workspace;
+  return workspace === null || workspace === undefined ? null : workspaceAddress(workspace);
 });
 
 /**

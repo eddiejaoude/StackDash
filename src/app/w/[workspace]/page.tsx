@@ -2,10 +2,10 @@ import { notFound, redirect } from "next/navigation";
 import { Suspense } from "react";
 
 import { PageSkeleton } from "@/components/app/page-skeleton";
-import { isWorkspaceSlug, workspaceHome } from "@/lib/workspaces/paths";
+import { isWorkspaceAddress, workspaceHome } from "@/lib/workspaces/paths";
 
 // The workspace root has no content of its own; the timeline is its home. Access is checked
-// there, so this only refuses slugs that could never be valid. Params are read inside Suspense,
+// there, so this only refuses addresses that could never be valid. Params are read inside Suspense,
 // like every page in this segment, so the navigation has an instant shell.
 export default function WorkspaceIndexPage(props: PageProps<"/w/[workspace]">) {
   return (
@@ -18,6 +18,6 @@ export default function WorkspaceIndexPage(props: PageProps<"/w/[workspace]">) {
 // Always redirects or 404s, so it never resolves to markup.
 async function WorkspaceIndexContent({ params }: PageProps<"/w/[workspace]">): Promise<never> {
   const { workspace } = await params;
-  if (!isWorkspaceSlug(workspace)) notFound();
+  if (!isWorkspaceAddress(workspace)) notFound();
   redirect(workspaceHome(workspace));
 }

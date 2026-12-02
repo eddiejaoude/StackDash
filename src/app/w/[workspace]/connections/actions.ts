@@ -369,7 +369,7 @@ export async function deleteConnection(
       .select("id");
     if (error) throw new Error("Connection delete failed", { cause: error });
     if (data.length === 0) throw new ForbiddenError("admin", actionDeniedReason("manage_connections"));
-    connectionsPath = workspacePath(access.workspace.slug, "connections");
+    connectionsPath = workspacePath(access.workspace.address, "connections");
   } catch (error) {
     return failure("connections.delete_failed", error, "The connection could not be deleted. Try again in a moment.");
   }
@@ -418,7 +418,7 @@ export async function exploreWithSampleData(
       connections: sampleData.connections.length,
       historyQueued: sampleData.historyQueued,
     });
-    timelinePath = workspacePath(access.workspace.slug, "timeline");
+    timelinePath = workspacePath(access.workspace.address, "timeline");
   } catch (error) {
     return failure(
       "connections.sample_data_failed",
@@ -528,7 +528,7 @@ export async function setUpWebhook(_previous: WebhookActionResult | null, formDa
         next = asResult(refused.kind);
       } else {
         const query = new URLSearchParams({ connection: connection.id, webhook: "automatic" });
-        next = { kind: "consent", path: `${workspacePath(access.workspace.slug, "connections")}/new/${connection.provider}?${query.toString()}` };
+        next = { kind: "consent", path: `${workspacePath(access.workspace.address, "connections")}/new/${connection.provider}?${query.toString()}` };
       }
     } else {
       const outcome = await setUpWebhookAutomatically({

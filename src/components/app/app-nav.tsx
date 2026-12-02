@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 
+import { parseWorkspacePath, workspacePath, type WorkspaceAddress } from "@/lib/workspaces/paths";
+
 const SECTIONS = [
   { segment: "timeline", label: "Timeline" },
   { segment: "dashboard", label: "Dashboard" },
@@ -18,17 +20,18 @@ const SECTIONS = [
  * the current section. Below the md breakpoint the links collapse behind a disclosure button;
  * it is not a modal, so there is no focus trap and the page stays reachable. The layout owns the
  * row's divider, because the row also holds the command palette button.
+ *
+ * The links use the workspace's current address. The current section is read from the path after
+ * the workspace segment, so it is marked on any address the page answers at, an old one included.
  */
-export function AppNav({ workspaceSlug }: { workspaceSlug: string }) {
+export function AppNav({ workspaceAddress }: { workspaceAddress: WorkspaceAddress }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const listId = useId();
   const buttonRef = useRef<HTMLButtonElement>(null);
 
-  const base = `/w/${workspaceSlug}`;
-  const current = SECTIONS.find(
-    (section) => pathname === `${base}/${section.segment}` || pathname.startsWith(`${base}/${section.segment}/`),
-  );
+  const rest = parseWorkspacePath(pathname)?.rest ?? "";
+  const current = SECTIONS.find((section) => rest === `/${section.segment}` || rest.startsWith(`/${section.segment}/`));
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.key === "Escape" && open) {
@@ -76,7 +79,7 @@ export function AppNav({ workspaceSlug }: { workspaceSlug: string }) {
           return (
             <li key={section.segment}>
               <Link
-                href={`${base}/${section.segment}`}
+                href={workspacePath(workspaceAddress, section.segment)}
                 aria-current={isCurrent ? "page" : undefined}
                 onClick={() => setOpen(false)}
                 className={`flex min-h-10 items-center rounded-md px-3 text-sm transition-colors md:min-h-11 md:rounded-none md:border-b-2 md:px-3 ${

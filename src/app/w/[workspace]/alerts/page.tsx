@@ -39,12 +39,12 @@ async function AlertsContent({ params, searchParams }: PageProps<"/w/[workspace]
 
   return (
     <>
-      <MovedSettingsRedirect workspaceSlug={workspace.slug} />
+      <MovedSettingsRedirect workspaceAddress={workspace.address} />
       <PageHeader
         title="Alerts"
         description="Alerts raised by your rules and budgets, newest first. Rules, budgets, unusual spend and usage, and where alerts go are in alert settings."
         actions={
-          <Link href={alertSettingsPath(workspace.slug)} className={buttonClass("raised")}>
+          <Link href={alertSettingsPath(workspace.address)} className={buttonClass("raised")}>
             Alert settings
           </Link>
         }

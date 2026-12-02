@@ -1,7 +1,6 @@
 import { z } from "zod";
 
-import { isHandleFormat } from "@/lib/workspaces/handles";
-import { isWorkspaceSlug } from "@/lib/workspaces/paths";
+import { isWorkspaceAddress, workspaceAddress, type PublicAddressOwner } from "@/lib/workspaces/paths";
 
 /*
  * Public project pages (#150): the address and the slug rules, shared by the settings form (limits
@@ -10,7 +9,9 @@ import { isWorkspaceSlug } from "@/lib/workspaces/paths";
  * (20261105120500_project_pages.sql).
  *
  * The first segment of an address is the workspace's handle while it has one, and its slug (the
- * workspace ID) otherwise (#258). The proxy sends a slug address to the handle address.
+ * workspace ID) otherwise (#258), as in the app's own addresses (workspaceAddress, #703). The proxy
+ * sends a slug address to the handle address. A handle the workspace released answers nothing here,
+ * unlike in the app.
  */
 
 export const PAGE_SLUG_MAX = 40;
@@ -42,22 +43,9 @@ export function suggestPageSlug(projectName: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-/** Whose page it is: the workspace's slug, and its handle when it has claimed one. */
-export type PublicAddressOwner = Readonly<{ slug: string; handle: string | null }>;
-
-/** The first segment of the workspace's public addresses: its handle when set, otherwise its slug. */
-export function workspaceAddress(owner: PublicAddressOwner): string {
-  return owner.handle ?? owner.slug;
-}
-
 /** The public address of a page: `/@<handle or workspace slug>/<page slug>`. */
 export function projectPagePath(owner: PublicAddressOwner, pageSlug: string): string {
   return `/@${workspaceAddress(owner)}/${pageSlug}`;
-}
-
-/** Whether a segment could name a workspace in an address: a workspace slug or a handle. */
-export function isWorkspaceAddress(value: string): boolean {
-  return isWorkspaceSlug(value) || isHandleFormat(value);
 }
 
 const PROJECT_PAGE_PATH = /^\/@([^/]+)\/([^/]+)$/;

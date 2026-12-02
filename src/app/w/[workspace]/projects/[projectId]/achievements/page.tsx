@@ -66,13 +66,13 @@ async function AchievementsContent({ params }: PageProps<"/w/[workspace]/project
   const canPublish = canPerform(role, "publish_metrics");
   const sharePage: ShareProjectPage | null =
     pageSettings?.enabled === true ? { path: projectPagePath(workspace, pageSettings.slug), projectName: name } : null;
-  const connectionsPath = workspacePath(workspace.slug, "connections");
+  const connectionsPath = workspacePath(workspace.address, "connections");
 
   return (
     <>
       <p className="mb-4 text-sm">
         <Link
-          href={workspacePath(workspace.slug, "projects")}
+          href={workspacePath(workspace.address, "projects")}
           className="text-muted underline-offset-4 hover:text-foreground hover:underline"
         >
           All projects

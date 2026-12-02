@@ -24,7 +24,7 @@ import {
   yearToDateNote,
 } from "@/lib/public-metrics/yearly";
 import { requireWorkspace } from "@/lib/workspaces/access";
-import { workspacePath, yearInReviewPath } from "@/lib/workspaces/paths";
+import { workspacePath, yearInReviewPath, type WorkspaceAddress } from "@/lib/workspaces/paths";
 
 export const metadata: Metadata = { title: "Year in review" };
 
@@ -63,21 +63,21 @@ async function YearInReviewContent({ params }: PageProps<"/w/[workspace]/year/[y
         description={`What your connected providers did ${complete ? `in ${year}` : "this year up to today"}, counted from the data StackDash stored. Only members of this workspace can see it.`}
       />
       <nav aria-label="Years" className="mt-4 flex flex-wrap gap-4 text-sm">
-        <Link href={yearInReviewPath(workspace.slug, year - 1)} className="text-muted underline underline-offset-4 hover:text-foreground">
+        <Link href={yearInReviewPath(workspace.address, year - 1)} className="text-muted underline underline-offset-4 hover:text-foreground">
           {year - 1}
         </Link>
         {year + 1 <= latestCardYear(now) ? (
-          <Link href={yearInReviewPath(workspace.slug, year + 1)} className="text-muted underline underline-offset-4 hover:text-foreground">
+          <Link href={yearInReviewPath(workspace.address, year + 1)} className="text-muted underline underline-offset-4 hover:text-foreground">
             {year + 1}
           </Link>
         ) : null}
       </nav>
-      <YearReviewSection workspaceId={workspace.id} slug={workspace.slug} year={year} now={now} />
+      <YearReviewSection workspaceId={workspace.id} address={workspace.address} year={year} now={now} />
     </>
   );
 }
 
-async function YearReviewSection({ workspaceId, slug, year, now }: { workspaceId: string; slug: string; year: number; now: Date }) {
+async function YearReviewSection({ workspaceId, address, year, now }: { workspaceId: string; address: WorkspaceAddress; year: number; now: Date }) {
   const review = await loadYearReview(workspaceId, year, now);
   const { summary } = review;
   const complete = isYearComplete(year, now);
@@ -85,7 +85,7 @@ async function YearReviewSection({ workspaceId, slug, year, now }: { workspaceId
   const slides: YearSlideView[] = yearSlides(review).map((slide) => ({
     slide,
     image: {
-      src: `${yearInReviewPath(slug, year)}/${yearSlideFile(slide.id)}`,
+      src: `${yearInReviewPath(address, year)}/${yearSlideFile(slide.id)}`,
       alt: yearSlideAltText(review, slide),
       downloadName: yearSlideDownloadName(summary, slide.id),
     },
@@ -104,7 +104,7 @@ async function YearReviewSection({ workspaceId, slug, year, now }: { workspaceId
             No provider was connected in {yearLabel(year, now)}.{" "}
             {complete ? null : (
               <>
-                <Link href={workspacePath(slug, "connections")} className="text-foreground underline underline-offset-4">
+                <Link href={workspacePath(address, "connections")} className="text-foreground underline underline-offset-4">
                   Connect a provider
                 </Link>{" "}
                 to start counting.

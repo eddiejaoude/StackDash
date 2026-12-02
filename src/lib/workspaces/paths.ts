@@ -1,6 +1,8 @@
+import { isHandleFormat } from "@/lib/workspaces/handles";
+
 /*
- * Workspace slugs and the paths built from them. No Next.js or request imports, so scripts such as
- * `npm run demo:seed` print the same links the app routes to; `access.ts` adds the request checks.
+ * Workspace addresses and the paths built from them. No Next.js or request imports, so scripts such
+ * as `npm run demo:seed` print the same links the app routes to; `access.ts` adds the request checks.
  */
 
 export const WORKSPACE_SECTIONS = [
@@ -22,52 +24,108 @@ export function isWorkspaceSlug(slug: string): boolean {
   return SLUG_PATTERN.test(slug);
 }
 
-/** Path to a section of a workspace. Only call with a slug that passed `isWorkspaceSlug`. */
-export function workspacePath(slug: string, section: WorkspaceSection): string {
-  return `/w/${slug}/${section}`;
+declare const workspaceAddressBrand: unique symbol;
+
+/**
+ * The segment that names a workspace in an address: its handle while it has one, its slug (the
+ * workspace ID) otherwise (#258, #703). Branded, so a path is never built from a bare slug by
+ * mistake: only `workspaceAddress` and the `isWorkspaceAddress` guard produce one, and every path
+ * builder below takes one.
+ */
+export type WorkspaceAddress = string & { readonly [workspaceAddressBrand]: true };
+
+/** Whose address it is: the workspace's slug, and its handle when it has claimed one. */
+export type PublicAddressOwner = Readonly<{ slug: string; handle: string | null }>;
+
+/**
+ * The current address of a workspace read from the database, whose checks (workspaces_slug_format,
+ * workspaces_handle_format) already hold both to the address rules. Pass `handle: null` to keep the
+ * workspace ID on purpose: links in sent messages do, because the ID never changes and the app
+ * redirects it to the current address.
+ */
+export function workspaceAddress(owner: PublicAddressOwner): WorkspaceAddress {
+  return (owner.handle ?? owner.slug) as WorkspaceAddress;
+}
+
+/** Whether a segment could name a workspace in an address: a workspace slug or a handle. */
+export function isWorkspaceAddress(value: string): value is WorkspaceAddress {
+  return isWorkspaceSlug(value) || isHandleFormat(value);
+}
+
+const WORKSPACE_PATH = /^\/w\/([^/]+)(\/.*)?$/;
+
+/**
+ * The workspace segment of a `/w/` path and everything after it, or null when the path is not
+ * under `/w/` or the segment could never name a workspace, so it never reaches a query.
+ */
+export function parseWorkspacePath(pathname: string): { address: WorkspaceAddress; rest: string } | null {
+  const [, segment, rest = ""] = WORKSPACE_PATH.exec(pathname) ?? [];
+  if (segment === undefined || !isWorkspaceAddress(segment)) return null;
+  return { address: segment, rest };
+}
+
+/** A `/w/` path at `address` with the rest of another one (`parseWorkspacePath`), to move it there. */
+export function workspacePathAt(address: WorkspaceAddress, rest: string): string {
+  return `/w/${address}${rest}`;
+}
+
+/** Path to a section of a workspace. */
+export function workspacePath(address: WorkspaceAddress, section: WorkspaceSection): string {
+  return workspacePathAt(address, `/${section}`);
 }
 
 /**
- * Where a workspace opens: `/app`, `/w/<slug>`, the switcher, and the return after sign-in all
+ * Where a workspace opens: `/app`, `/w/<address>`, the switcher, and the return after sign-in all
  * land here. The timeline, because it is the live pulse of the project (deploys, payments,
  * alerts as they happen); the dashboard's totals are one click away (#135).
  */
-export function workspaceHome(slug: string): string {
-  return workspacePath(slug, "timeline");
+export function workspaceHome(address: WorkspaceAddress): string {
+  return workspacePath(address, "timeline");
 }
 
 /** The yearly stack summary of one calendar year (#151). */
-export function yearInReviewPath(slug: string, year: number): string {
-  return `/w/${slug}/year/${year}`;
+export function yearInReviewPath(address: WorkspaceAddress, year: number): string {
+  return workspacePathAt(address, `/year/${year}`);
 }
 
 /** The id of the settings page's key name field, which the create API key link targets (#265). */
 export const CREATE_API_KEY_FIELD_ID = "create-api-key";
 
 /** Settings, scrolled to the create API key form; the form focuses its name field when it opens here. */
-export function createApiKeyPath(slug: string): string {
-  return `${workspacePath(slug, "settings")}#${CREATE_API_KEY_FIELD_ID}`;
+export function createApiKeyPath(address: WorkspaceAddress): string {
+  return `${workspacePath(address, "settings")}#${CREATE_API_KEY_FIELD_ID}`;
 }
 
 /** The id of the settings page's AI assistants heading (#163), which the setup checklist links to (#674). */
 export const ASSISTANT_SETUP_ID = "assistants-title";
 
 /** Settings, scrolled to the AI assistants section, where owners and admins create the assistant's key. */
-export function assistantSetupPath(slug: string): string {
-  return `${workspacePath(slug, "settings")}#${ASSISTANT_SETUP_ID}`;
+export function assistantSetupPath(address: WorkspaceAddress): string {
+  return `${workspacePath(address, "settings")}#${ASSISTANT_SETUP_ID}`;
+}
+
+/** What the last handle change did, which Settings says on arrival at the new address (#703). */
+export type HandleChange = "saved" | "removed";
+
+/** The query parameter that carries a `HandleChange` to Settings. */
+export const HANDLE_CHANGE_PARAM = "handle";
+
+/** Settings at the workspace's new address after its handle changed, saying what changed. */
+export function handleChangedPath(address: WorkspaceAddress, change: HandleChange): string {
+  return `${workspacePath(address, "settings")}?${HANDLE_CHANGE_PARAM}=${change}`;
 }
 
 /** The id of the heading of the alerts offer on a connection page (#702), which the setup checklist links to. */
 export const ALERTS_OFFER_ID = "alerts-offer";
 
 /** A connection's page, scrolled to the alerts offered once it connected: which rule, and where alerts go. */
-export function connectionAlertsOfferPath(slug: string, connectionId: string): string {
-  return `${workspacePath(slug, "connections")}/${connectionId}#${ALERTS_OFFER_ID}`;
+export function connectionAlertsOfferPath(address: WorkspaceAddress, connectionId: string): string {
+  return `${workspacePath(address, "connections")}/${connectionId}#${ALERTS_OFFER_ID}`;
 }
 
 /** The one-step README badge page (#705), which the setup checklist's badge step opens. */
-export function readmeBadgePath(slug: string): string {
-  return `${workspacePath(slug, "projects")}/readme-badge`;
+export function readmeBadgePath(address: WorkspaceAddress): string {
+  return `${workspacePath(address, "projects")}/readme-badge`;
 }
 
 /**
@@ -114,8 +172,8 @@ export function pathWithQuery(path: string, query: Readonly<Record<string, strin
 }
 
 /** Alert settings: rules, budgets, unusual spend and usage, alert emails, and channels (#343). */
-export function alertSettingsPath(slug: string, id?: AlertSettingsId): string {
-  const path = `${workspacePath(slug, "alerts")}/settings`;
+export function alertSettingsPath(address: WorkspaceAddress, id?: AlertSettingsId): string {
+  const path = `${workspacePath(address, "alerts")}/settings`;
   return id === undefined ? path : `${path}#${id}`;
 }
 
@@ -125,10 +183,10 @@ export function alertSettingsPath(slug: string, id?: AlertSettingsId): string {
  * and the same fragment, when the fragment names a settings section. Null for any other fragment,
  * which stays on the inbox. Alert emails sent before the move link to `/alerts#alert-emails`.
  */
-export function movedAlertSettingsHref(slug: string, search: string, hash: string): string | null {
+export function movedAlertSettingsHref(address: WorkspaceAddress, search: string, hash: string): string | null {
   const id = hash.startsWith("#") ? hash.slice(1) : "";
   if (!ALERT_SETTINGS_ID_SET.has(id)) return null;
   const from = new URLSearchParams(search);
   const query: AlertSettingsQuery = { rulesAfter: from.get("rulesAfter"), budgetsAfter: from.get("budgetsAfter") };
-  return pathWithQuery(alertSettingsPath(slug), query, id);
+  return pathWithQuery(alertSettingsPath(address), query, id);
 }

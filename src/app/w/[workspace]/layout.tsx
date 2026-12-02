@@ -31,7 +31,7 @@ import { buildPaletteCommands, type PaletteScope } from "@/lib/palette/commands"
 import { latestCardYear } from "@/lib/public-metrics/yearly";
 import { summarizeLiveConnections, type LiveConnectionsRead } from "@/lib/realtime/arrivals";
 import { SUPPORT_MESSAGES_PATH } from "@/lib/support/paths";
-import { isWorkspaceSlug, workspaceHome } from "@/lib/workspaces/paths";
+import { isWorkspaceAddress, workspaceHome, type WorkspaceAddress } from "@/lib/workspaces/paths";
 import { roleLabel } from "@/lib/workspaces/permissions";
 
 type WorkspaceParams = LayoutProps<"/w/[workspace]">["params"];
@@ -93,13 +93,17 @@ export default async function WorkspaceLayout({ children, params }: LayoutProps<
   );
 }
 
-/** The signed-in user, and their membership for the slug in the URL (null for an invalid slug or a non-member). */
-async function loadMembership(slug: string): Promise<{ user: SessionUser; membership: WorkspaceMembership | null }> {
+/**
+ * The signed-in user, and their membership of the workspace the URL's address names (null for an
+ * invalid address or a non-member).
+ */
+async function loadMembership(address: string): Promise<{ user: SessionUser; membership: WorkspaceMembership | null }> {
   // Session verification reads the clock; see requireWorkspace.
   await connection();
-  const user = await requireUser(isWorkspaceSlug(slug) ? workspaceHome(slug) : "/app");
-  if (!isWorkspaceSlug(slug)) return { user, membership: null };
-  return { user, membership: await getWorkspaceMembership(user.id, slug) };
+  const validAddress = isWorkspaceAddress(address);
+  const user = await requireUser(validAddress ? workspaceHome(address) : "/app");
+  if (!validAddress) return { user, membership: null };
+  return { user, membership: await getWorkspaceMembership(user.id, address) };
 }
 
 async function HeaderControls({ params }: { params: WorkspaceParams }) {
@@ -116,9 +120,7 @@ async function HeaderControls({ params }: { params: WorkspaceParams }) {
       {/* Only for a member: the channel is scoped to a workspace the user can read. */}
       {membership ? <LiveRefresh workspaceId={membership.workspace.id} /> : null}
       <WorkspaceSwitcher
-        workspaces={workspaces
-          .filter(({ slug: workspaceSlug }) => isWorkspaceSlug(workspaceSlug))
-          .map(({ slug: workspaceSlug, name }) => ({ slug: workspaceSlug, name, href: workspaceHome(workspaceSlug) }))}
+        workspaces={workspaces.map(({ slug: workspaceSlug, name, address }) => ({ slug: workspaceSlug, name, href: workspaceHome(address) }))}
         currentSlug={membership ? membership.workspace.slug : null}
       />
       <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-3">
@@ -191,9 +193,9 @@ async function HeaderPalette({ membership, superAdmin }: { membership: Workspace
     missing.push("Providers, projects, and accounts could not be loaded, so they are not listed.");
     references.push(logError("palette.scope_load_failed", scopeRead.reason, { workspaceId: workspace.id }));
   }
-  let workspaces: { slug: string; name: string }[] = [];
+  let workspaces: { slug: string; name: string; address: WorkspaceAddress }[] = [];
   if (workspacesRead.status === "fulfilled") {
-    workspaces = workspacesRead.value.filter((item) => isWorkspaceSlug(item.slug)).map(({ slug, name }) => ({ slug, name }));
+    workspaces = workspacesRead.value.map(({ slug, name, address }) => ({ slug, name, address }));
   } else {
     unstable_rethrow(workspacesRead.reason);
     missing.push("Your other workspaces could not be loaded, so they are not listed.");
@@ -208,6 +210,7 @@ async function HeaderPalette({ membership, superAdmin }: { membership: Workspace
   const connected = new Set(scope?.connections.map((connection) => connection.provider));
   const commands = buildPaletteCommands({
     workspaceSlug: workspace.slug,
+    workspaceAddress: workspace.address,
     role,
     scope,
     eventTypeIds: catalog
@@ -235,7 +238,7 @@ async function HeaderNav({ params }: { params: WorkspaceParams }) {
   // Messages entry (#680) sits beside it for the same reason: the top row has no room left (#198).
   return (
     <div className="flex items-start gap-2 border-t border-line md:border-t-0">
-      <AppNav workspaceSlug={membership.workspace.slug} />
+      <AppNav workspaceAddress={membership.workspace.address} />
       <div className="flex min-h-11 shrink-0 items-center gap-1">
         <MessagesLink href={SUPPORT_MESSAGES_PATH} compact />
         <Suspense fallback={<PaletteSkeleton />}>

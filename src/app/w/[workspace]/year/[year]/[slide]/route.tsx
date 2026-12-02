@@ -6,7 +6,7 @@ import { getWorkspaceMembership } from "@/lib/data/workspaces";
 import { logError } from "@/lib/log/logger";
 import { cardImageResponse, NoticeCard, YearCard, YearSlideCard } from "@/lib/public-metrics/card-image";
 import { parseCardYear, parseYearSlideFile, yearSlides } from "@/lib/public-metrics/yearly";
-import { isWorkspaceSlug } from "@/lib/workspaces/paths";
+import { isWorkspaceAddress } from "@/lib/workspaces/paths";
 
 /*
  * GET /w/<workspace>/year/<year>/<slide>.png: one slide of the year in review (#262) as a 1200 by
@@ -26,16 +26,16 @@ function notFound(): Response {
 
 export async function GET(_request: Request, ctx: RouteContext<"/w/[workspace]/year/[year]/[slide]">) {
   await connection();
-  const { workspace: slug, year: yearParam, slide: slideParam } = await ctx.params;
+  const { workspace: address, year: yearParam, slide: slideParam } = await ctx.params;
   const now = new Date();
   const year = parseCardYear(yearParam, now);
   const slideId = parseYearSlideFile(slideParam);
-  if (!isWorkspaceSlug(slug) || year === null || slideId === null) return notFound();
+  if (!isWorkspaceAddress(address) || year === null || slideId === null) return notFound();
 
   try {
     const user = await getCurrentUser();
     if (user === null) return notFound();
-    const membership = await getWorkspaceMembership(user.id, slug);
+    const membership = await getWorkspaceMembership(user.id, address);
     if (membership === null) return notFound();
     // Only this slide's reads: the totals image never runs the year's event counts.
     const review = await loadYearReview(membership.workspace.id, year, now, [slideId]);

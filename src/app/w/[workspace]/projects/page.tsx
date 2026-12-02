@@ -33,6 +33,7 @@ async function ProjectsContent({ params }: PageProps<"/w/[workspace]/projects">)
       />
       <ProjectsManager
         workspaceSlug={workspace.slug}
+        workspaceAddress={workspace.address}
         projects={projects}
         hasMore={hasMore}
         limit={PROJECTS_LIMIT}

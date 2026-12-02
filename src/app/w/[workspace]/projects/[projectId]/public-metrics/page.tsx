@@ -26,7 +26,7 @@ import { countLivePublications, loadProjectPublications, VIEW_WINDOW_DAYS, type 
 import { formatDateTime } from "@/lib/format";
 import { allowedRoundings, FORMULAS_DOC_PATH, PROVENANCE_LABELS, ROUNDING_LABELS } from "@/lib/public-metrics/definitions";
 import { DELAY_CHOICES, publicationSummary } from "@/lib/public-metrics/display";
-import { projectPagePath, suggestPageSlug, workspaceAddress } from "@/lib/public-metrics/project-page";
+import { projectPagePath, suggestPageSlug } from "@/lib/public-metrics/project-page";
 import type { PublishedValue } from "@/lib/public-metrics/published";
 import {
   badgeAltText,
@@ -102,7 +102,7 @@ async function PublicMetricsContent({ params }: PageProps<"/w/[workspace]/projec
     <>
       <p className="mb-4 text-sm">
         <Link
-          href={workspacePath(workspace.slug, "projects")}
+          href={workspacePath(workspace.address, "projects")}
           className="text-muted underline-offset-4 hover:text-foreground hover:underline"
         >
           All projects
@@ -146,7 +146,7 @@ async function PublicMetricsContent({ params }: PageProps<"/w/[workspace]/projec
           </p>
           <p className="mt-2 leading-6 text-muted">
             Achievements this project has earned are published one at a time on its{" "}
-            <Link href={achievementsPath(workspace.slug, project.id)} className="font-medium text-foreground underline underline-offset-4">
+            <Link href={achievementsPath(workspace.address, project.id)} className="font-medium text-foreground underline underline-offset-4">
               Achievements page
             </Link>
             .
@@ -196,7 +196,7 @@ async function PublicMetricsContent({ params }: PageProps<"/w/[workspace]/projec
             <div className="mt-4 space-y-4 border-t border-line pt-4">
               <ProjectPageForm
                 workspaceSlug={workspace.slug}
-                workspaceAddress={workspaceAddress(workspace)}
+                workspaceAddress={workspace.address}
                 projectId={project.id}
                 initialSlug={pageSettings?.slug ?? suggestPageSlug(project.name)}
                 initialIndexable={pageSettings?.indexable ?? false}
@@ -223,7 +223,7 @@ async function PublicMetricsContent({ params }: PageProps<"/w/[workspace]/projec
                 wherever it is published. To fix it, exclude the accounts this project does not need on their
                 connection&apos;s page in{" "}
                 <Link
-                  href={workspacePath(workspace.slug, "connections")}
+                  href={workspacePath(workspace.address, "connections")}
                   className="underline underline-offset-4 hover:text-foreground"
                 >
                   Connections

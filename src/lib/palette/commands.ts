@@ -13,6 +13,7 @@ import {
   workspaceHome,
   workspacePath,
   yearInReviewPath,
+  type WorkspaceAddress,
   type WorkspaceSection,
 } from "@/lib/workspaces/paths";
 import { canPerform, type WorkspaceRole } from "@/lib/workspaces/permissions";
@@ -50,6 +51,8 @@ export type PaletteScope = Readonly<{
 
 export type PaletteSources = Readonly<{
   workspaceSlug: string;
+  /** The workspace's current address (`workspaceAddress`), which every link here uses. */
+  workspaceAddress: WorkspaceAddress;
   /** The member's role in this workspace; actions it cannot run are not listed. */
   role: WorkspaceRole;
   /** Connections, included accounts, and projects; null when they could not be loaded. */
@@ -61,7 +64,7 @@ export type PaletteSources = Readonly<{
   /** Providers this instance offers (`offeredProviderIds`); a connection to any other cannot sync. */
   offeredProviders: ReadonlySet<ProviderId>;
   /** Every workspace the member belongs to, this one included. */
-  workspaces: readonly Readonly<{ slug: string; name: string }>[];
+  workspaces: readonly Readonly<{ slug: string; name: string; address: WorkspaceAddress }>[];
   /** True for a super admin only (`showsAdminLink`); nobody else's list holds the admin page or its path. */
   superAdmin: boolean;
   /** The newest year with a yearly card (`latestCardYear`). */
@@ -90,8 +93,8 @@ function distinctLabels<T>(items: readonly T[], short: (item: T) => string, long
 
 /** Dashboard and timeline results for the workspace's providers, projects, and accounts, and its sync actions. */
 function scopeCommands(sources: PaletteSources, scope: PaletteScope) {
-  const dashboardPath = workspacePath(sources.workspaceSlug, "dashboard");
-  const timelinePath = workspacePath(sources.workspaceSlug, "timeline");
+  const dashboardPath = workspacePath(sources.workspaceAddress, "dashboard");
+  const timelinePath = workspacePath(sources.workspaceAddress, "timeline");
   // The filter's own choices, so the palette offers the same providers and projects (Unassigned too).
   const { providers, projects } = buildScopeOptions(scope, EMPTY_SCOPE);
   const connections = new Map(scope.connections.map((connection) => [connection.id, connection]));
@@ -185,13 +188,13 @@ function scopeCommands(sources: PaletteSources, scope: PaletteScope) {
  * and the shortcut list.
  */
 export function buildPaletteCommands(sources: PaletteSources): PaletteCommand[] {
-  const { workspaceSlug, role } = sources;
+  const { workspaceSlug, workspaceAddress, role } = sources;
 
   const pages: PaletteCommand[] = WORKSPACE_SECTIONS.map((section) => ({
     id: `page:${section}`,
     ...SECTION_COMMANDS[section],
     kind: "Page",
-    action: { kind: "navigate", href: workspacePath(workspaceSlug, section) },
+    action: { kind: "navigate", href: workspacePath(workspaceAddress, section) },
   }));
   pages.push(
     {
@@ -200,14 +203,14 @@ export function buildPaletteCommands(sources: PaletteSources): PaletteCommand[] 
       label: "Alert settings",
       kind: "Page",
       keywords: "rules budgets thresholds channels webhooks digest emails unusual anomaly mute",
-      action: { kind: "navigate", href: alertSettingsPath(workspaceSlug) },
+      action: { kind: "navigate", href: alertSettingsPath(workspaceAddress) },
     },
     {
       id: "page:year",
       label: "Year in review",
       kind: "Page",
       keywords: `${sources.reviewYear} yearly card stack share`,
-      action: { kind: "navigate", href: yearInReviewPath(workspaceSlug, sources.reviewYear) },
+      action: { kind: "navigate", href: yearInReviewPath(workspaceAddress, sources.reviewYear) },
     },
     {
       id: "page:account",
@@ -264,7 +267,7 @@ export function buildPaletteCommands(sources: PaletteSources): PaletteCommand[] 
       label: "Create API key",
       kind: "Action",
       keywords: "new token rest assistant mcp settings",
-      action: { kind: "navigate", href: createApiKeyPath(workspaceSlug) },
+      action: { kind: "navigate", href: createApiKeyPath(workspaceAddress) },
     });
   }
 
@@ -275,7 +278,7 @@ export function buildPaletteCommands(sources: PaletteSources): PaletteCommand[] 
       label: workspace.name,
       kind: "Workspace",
       keywords: "switch change open",
-      action: { kind: "navigate", href: workspaceHome(workspace.slug) },
+      action: { kind: "navigate", href: workspaceHome(workspace.address) },
     }));
 
   const connect = canPerform(role, "manage_connections")
@@ -284,7 +287,7 @@ export function buildPaletteCommands(sources: PaletteSources): PaletteCommand[] 
         label: `Connect ${provider.displayName}`,
         kind: "Action",
         keywords: `${provider.id} add provider integration`,
-        action: { kind: "navigate", href: `${workspacePath(workspaceSlug, "connections")}/new/${provider.id}` },
+        action: { kind: "navigate", href: `${workspacePath(workspaceAddress, "connections")}/new/${provider.id}` },
       }))
     : [];
 

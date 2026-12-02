@@ -38,7 +38,7 @@ export function AlertsSummary({
   const { count, newest } = summary;
   const allAlertsLink = (
     <Link
-      href={workspacePath(workspace.slug, "alerts")}
+      href={workspacePath(workspace.address, "alerts")}
       className="ml-auto inline-flex min-h-6 items-center text-accent underline underline-offset-2"
     >
       View all alerts
@@ -105,7 +105,7 @@ function UnusualDays({ workspace, anomalies }: { workspace: WorkspaceRef; anomal
   // is what keeps the sentence true beside it, and matches the timeline's day headings: keep it.
   const events = anomalies.count === 1 ? "1 unusual spend or usage event" : `${anomalies.count} unusual spend or usage events`;
   const href = timelineHref(
-    workspacePath(workspace.slug, "timeline"),
+    workspacePath(workspace.address, "timeline"),
     { types: [ANOMALY_TYPE_ID], severities: [], from: anomalies.from, to: null, timeRange: null, search: null, cursor: null, scope: EMPTY_SCOPE },
     null,
   );

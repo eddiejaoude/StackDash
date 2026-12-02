@@ -24,11 +24,11 @@ import {
 } from "@/lib/connections/oauth-state";
 import type { WebhookSetupResult } from "@/lib/connections/webhook-copy";
 import { connectionWebhookSetup, setUpWebhookAutomatically } from "@/lib/connections/webhook-setup";
-import { getLastWorkspaceSlug } from "@/lib/data/workspaces";
+import { getLastWorkspaceAddress } from "@/lib/data/workspaces";
 import { logError } from "@/lib/log/logger";
 import { createClient } from "@/lib/supabase/server";
 import { requireWorkspaceAction } from "@/lib/workspaces/access";
-import { workspacePath } from "@/lib/workspaces/paths";
+import { workspaceAddress, workspacePath } from "@/lib/workspaces/paths";
 import { ForbiddenError } from "@/lib/workspaces/permissions";
 
 // The code exchange and account listing (up to 15 s each, the adapter timeout), then automatic
@@ -87,8 +87,8 @@ export async function GET(request: NextRequest, ctx: RouteContext<"/api/connecti
 
   // Without a usable state there is no workspace to return to; use the last one the user opened.
   const fallback = async (feedback: ConnectFeedback) => {
-    const lastSlug = await getLastWorkspaceSlug();
-    return lastSlug === null ? redirectTo("/app") : withFeedback(workspacePath(lastSlug, "connections"), feedback);
+    const lastAddress = await getLastWorkspaceAddress();
+    return lastAddress === null ? redirectTo("/app") : withFeedback(workspacePath(lastAddress, "connections"), feedback);
   };
 
   const state = params.state;
@@ -112,11 +112,11 @@ export async function GET(request: NextRequest, ctx: RouteContext<"/api/connecti
   const supabase = await createClient();
   const { data: workspaceRow, error: workspaceError } = await supabase
     .from("workspaces")
-    .select("slug")
+    .select("slug, handle")
     .eq("id", consumed.workspaceId)
     .maybeSingle();
   if (workspaceError || workspaceRow === null) return fallback({ error: "invalid", provider });
-  const connectionsPath = workspacePath(workspaceRow.slug, "connections");
+  const connectionsPath = workspacePath(workspaceAddress(workspaceRow), "connections");
 
   // Request data is all read above, so the clock is safe to read now.
   const now = new Date();

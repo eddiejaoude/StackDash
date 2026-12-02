@@ -32,7 +32,7 @@ export async function AnomalySettings({ workspace, role }: { workspace: Workspac
   const options = metrics
     .filter((metric) => !muted.has(`${metric.provider} ${metric.metricKey}`))
     .map((metric) => ({ value: `${metric.provider} ${metric.metricKey}`, label: metricName(metric) }));
-  const timelineHref = `${workspacePath(workspace.slug, "timeline")}?type=${ANOMALY_TYPE_ID}`;
+  const timelineHref = `${workspacePath(workspace.address, "timeline")}?type=${ANOMALY_TYPE_ID}`;
 
   return (
     <section aria-labelledby={ANOMALY_HEADING_ID} className="mt-8 rounded-xl border border-line bg-panel">

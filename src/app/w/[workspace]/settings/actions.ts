@@ -1,7 +1,7 @@
 "use server";
 
 import { refresh } from "next/cache";
-import { unstable_rethrow } from "next/navigation";
+import { RedirectType, redirect, unstable_rethrow } from "next/navigation";
 import { z } from "zod";
 
 import { generateApiKey } from "@/lib/api/keys";
@@ -12,6 +12,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { requireWorkspaceAction } from "@/lib/workspaces/access";
 import { handleSchema } from "@/lib/workspaces/handles";
+import { handleChangedPath, workspaceAddress } from "@/lib/workspaces/paths";
 import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions";
 
 export type RenameWorkspaceResult =
@@ -36,8 +37,9 @@ const renameSchema = z
   .strict();
 
 /**
- * Renames a workspace. Only the name changes: the slug in every URL is immutable, so links keep
- * working. Authorized here with the role matrix, and again by row level security on the update.
+ * Renames a workspace. Only the name changes: addresses use the slug or the handle, never the
+ * name, so links keep working. Authorized here with the role matrix, and again by row level
+ * security on the update.
  */
 export async function renameWorkspace(
   _previous: RenameWorkspaceResult | null,
@@ -112,11 +114,16 @@ function handleRpcError(error: { code: string }, operation: string): never {
 }
 
 /**
- * Claims or changes the workspace's handle (#258), the name its public project page addresses use.
- * The old handle stops working at once and any workspace may claim it. Owners and admins only:
- * checked here with the role matrix, then set_workspace_handle() checks the member again and
- * decides uniqueness (20261111090000_workspace_handles.sql). The reserved words are checked here
- * only, by handleSchema.
+ * Claims or changes the workspace's handle (#258): the name in its app addresses (#703) and its
+ * public project page addresses. Members' app links with an old handle redirect; public links with
+ * it stop working at once, and any workspace may claim it. Owners and admins only: checked here
+ * with the role matrix, then set_workspace_handle() checks the member again and decides uniqueness
+ * (20261111090000_workspace_handles.sql). The reserved words are checked here only, by
+ * handleSchema.
+ *
+ * A saved handle moves the workspace's address, so the action ends on Settings at the new address
+ * rather than refreshing the old one: the address bar and every link move with it, and the page
+ * says what changed (`handleChangedPath`). The form posts the slug, which never changes.
  */
 export async function setWorkspaceHandle(
   _previous: WorkspaceHandleResult | null,
@@ -131,8 +138,10 @@ export async function setWorkspaceHandle(
     return { ok: false, fieldErrors: { handle: handleIssue.message }, message: `The handle was not saved. ${handleIssue.message}` };
   }
 
+  let slug: string;
   try {
     const { workspace, user } = await requireWorkspaceAction(parsed.data.workspace, "set_workspace_handle");
+    slug = workspace.slug;
     const { data, error } = await createAdminClient().rpc("set_workspace_handle", {
       p_workspace_id: workspace.id,
       p_actor_id: user.id,
@@ -147,13 +156,15 @@ export async function setWorkspaceHandle(
     return handleFailure(error, "workspaces.handle_failed", "The handle could not be saved. Try again in a moment.");
   }
 
-  refresh();
-  return { ok: true, message: `Saved. Public project pages now open at /@${parsed.data.handle}/ followed by the page address.` };
+  // Replace: the old address now only redirects here, so Back should not land on it.
+  redirect(handleChangedPath(workspaceAddress({ slug, handle: parsed.data.handle }), "saved"), RedirectType.replace);
 }
 
 /**
- * Removes the workspace's handle: public project pages answer at the workspace ID address again,
- * and links that use the handle stop working at once. Same checks as setWorkspaceHandle.
+ * Removes the workspace's handle: the app and public project pages answer at the workspace ID
+ * address again, members' app links with the handle redirect there, and public links with it stop
+ * working at once. Same checks, and the same end on Settings at the new address, as
+ * setWorkspaceHandle.
  */
 export async function removeWorkspaceHandle(
   _previous: WorkspaceHandleResult | null,
@@ -162,10 +173,10 @@ export async function removeWorkspaceHandle(
   const parsed = removeHandleSchema.safeParse({ workspace: formData.get("workspace") });
   if (!parsed.success) return { ok: false, message: OUT_OF_DATE };
 
-  let workspaceSlug: string;
+  let slug: string;
   try {
     const { workspace, user } = await requireWorkspaceAction(parsed.data.workspace, "set_workspace_handle");
-    workspaceSlug = workspace.slug;
+    slug = workspace.slug;
     const { data, error } = await createAdminClient().rpc("remove_workspace_handle", {
       p_workspace_id: workspace.id,
       p_actor_id: user.id,
@@ -176,8 +187,7 @@ export async function removeWorkspaceHandle(
     return handleFailure(error, "workspaces.handle_remove_failed", "The handle could not be removed. Try again in a moment.");
   }
 
-  refresh();
-  return { ok: true, message: `Removed the handle. Public project pages open at /@${workspaceSlug}/ followed by the page address again.` };
+  redirect(handleChangedPath(workspaceAddress({ slug, handle: null }), "removed"), RedirectType.replace);
 }
 
 export type ApiKeyActionFailure = {

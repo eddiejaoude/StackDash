@@ -85,7 +85,7 @@ async function TimelineContent({ params, searchParams }: PageProps<"/w/[workspac
   const rawQuery = await searchParams;
   const query = parseTimelineSearchParams(rawQuery);
   const selectedEventId = parseTimelineEventId(rawQuery.event);
-  const basePath = workspacePath(workspace.slug, "timeline");
+  const basePath = workspacePath(workspace.address, "timeline");
 
   const filters = { ...query, hiddenTypeIds: HIDDEN_TYPE_IDS };
   const [page, connectionCounts, typeIds, workspaceScope, linkedEvent, activity, origin, checklistState] = await Promise.all([
@@ -121,6 +121,7 @@ async function TimelineContent({ params, searchParams }: PageProps<"/w/[workspac
   const checklist = checklistState.dismissed ? null : (
     <OnboardingChecklist
       workspaceSlug={workspace.slug}
+      workspaceAddress={workspace.address}
       role={role}
       steps={checklistState.steps}
       afterDismissFocusId={HEADING_ID}
@@ -135,7 +136,7 @@ async function TimelineContent({ params, searchParams }: PageProps<"/w/[workspac
     // Every role can read the Connections page, so neither control is ever denied.
     const emptyKind = timelineEmptyKind(workspaceScope.connections);
     if (emptyKind !== "no_connections") {
-      const connectionsPath = workspacePath(workspace.slug, "connections");
+      const connectionsPath = workspacePath(workspace.address, "connections");
       return (
         <EventInspector {...inspectorProps}>
           <PageHeader id={HEADING_ID} title="Timeline" description={DESCRIPTION} />
@@ -178,7 +179,7 @@ async function TimelineContent({ params, searchParams }: PageProps<"/w/[workspac
               ? "Events appear here after you connect a provider and its first sync finishes. To look around first, explore with sample data: made-up activity from simulated providers, labeled Simulated."
               : "Events appear here after you connect a provider and its first sync finishes."
           }
-          action={{ href: workspacePath(workspace.slug, "connections"), label: "Connect a provider" }}
+          action={{ href: workspacePath(workspace.address, "connections"), label: "Connect a provider" }}
           deniedReason={canConnect ? undefined : actionDeniedReason("manage_connections")}
           secondaryAction={offerSampleData ? <SampleDataForm workspaceSlug={workspace.slug} /> : undefined}
         />
@@ -221,7 +222,7 @@ async function TimelineContent({ params, searchParams }: PageProps<"/w/[workspac
             Every simulated provider is connected to this workspace. Their data is made up, and everything it shows is
             labeled Simulated. Delete the simulated connections on the{" "}
             <Link
-              href={workspacePath(workspace.slug, "connections")}
+              href={workspacePath(workspace.address, "connections")}
               className="font-medium text-foreground underline underline-offset-4"
             >
               Connections page

@@ -1,5 +1,5 @@
 import { connectOrigin } from "@/lib/connections/oauth-state";
-import { ALERT_SETTINGS_IDS, alertSettingsPath } from "@/lib/workspaces/paths";
+import { ALERT_SETTINGS_IDS, alertSettingsPath, workspaceAddress, workspacePath, type WorkspaceAddress } from "@/lib/workspaces/paths";
 
 import type { WorkspaceLinks } from "./notice";
 
@@ -20,17 +20,27 @@ export function messageOrigin(env: Readonly<Record<string, string | undefined>> 
   return connectOrigin(LOCAL_ORIGIN, site);
 }
 
+/**
+ * Links in a sent message use the workspace ID, never its handle (#703): an email or a channel
+ * message outlives any handle change, the ID never changes, and the app redirects it to the
+ * workspace's current address. So these take the slug and nothing that could carry a handle.
+ */
+function messageAddress(slug: string): WorkspaceAddress {
+  return workspaceAddress({ slug, handle: null });
+}
+
 export function workspaceLinks(origin: string, slug: string): WorkspaceLinks {
+  const address = messageAddress(slug);
   return {
-    alerts: new URL(`/w/${slug}/alerts`, origin).href,
-    connections: new URL(`/w/${slug}/connections`, origin).href,
-    timeline: new URL(`/w/${slug}/timeline`, origin).href,
+    alerts: new URL(workspacePath(address, "alerts"), origin).href,
+    connections: new URL(workspacePath(address, "connections"), origin).href,
+    timeline: new URL(workspacePath(address, "timeline"), origin).href,
   };
 }
 
 /** The member's email setting, on alert settings. The fragment is the section's heading id. */
 export function emailPreferenceUrl(origin: string, slug: string): string {
-  return new URL(alertSettingsPath(slug, ALERT_SETTINGS_IDS.emails), origin).href;
+  return new URL(alertSettingsPath(messageAddress(slug), ALERT_SETTINGS_IDS.emails), origin).href;
 }
 
 export const UNSUBSCRIBE_PAGE_PATH = "/unsubscribe";

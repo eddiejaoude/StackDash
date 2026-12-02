@@ -177,7 +177,7 @@ async function DashboardPageContent({ params, searchParams }: PageProps<"/w/[wor
             <Suspense fallback={null}>
               <YearReviewLink
                 workspaceId={access.workspace.id}
-                href={yearInReviewPath(access.workspace.slug, reviewYear)}
+                href={yearInReviewPath(access.workspace.address, reviewYear)}
                 year={reviewYear}
                 label={isYearComplete(reviewYear, now) ? `Your ${reviewYear} in review` : `Your ${yearLabel(reviewYear, now)}`}
               />
@@ -271,7 +271,7 @@ async function DashboardContent({
           icon={<GaugeIcon width={20} height={20} />}
           title="Connect your first provider"
           description="Connect a provider to see what you have spent, how much allowance is left, and when it resets."
-          action={{ href: workspacePath(workspace.slug, "connections"), label: "Connect a provider" }}
+          action={{ href: workspacePath(workspace.address, "connections"), label: "Connect a provider" }}
           deniedReason={canConnect ? undefined : actionDeniedReason("manage_connections")}
         />
         {alerts}
@@ -279,8 +279,8 @@ async function DashboardContent({
     );
   }
 
-  const dashboardPath = workspacePath(workspace.slug, "dashboard");
-  const timelinePath = workspacePath(workspace.slug, "timeline");
+  const dashboardPath = workspacePath(workspace.address, "dashboard");
+  const timelinePath = workspacePath(workspace.address, "timeline");
   const scopeOptions = buildScopeOptions(workspaceScope, scope);
   const input = { ...data, projectedSpend: declaredProjectedSpend, now };
   // One notice for the page when most connections are stale, instead of a line on every value (#267),

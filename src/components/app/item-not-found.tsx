@@ -4,7 +4,7 @@ import { useParams, useSearchParams } from "next/navigation";
 import { createContext, use, type ReactNode } from "react";
 
 import { NotFoundPanel, WorkspaceNotFoundPanel } from "@/components/app/not-found-panel";
-import { workspacePath, yearInReviewPath, type WorkspaceSection } from "@/lib/workspaces/paths";
+import { isWorkspaceAddress, workspacePath, yearInReviewPath, type WorkspaceSection } from "@/lib/workspaces/paths";
 
 type ItemCopy = { title: string; description: string; label: string };
 
@@ -81,7 +81,8 @@ export function ItemNotFound(props: ItemNotFoundProps) {
   const membership = use(MembershipContext);
   // Without the layout's answer, confirm nothing.
   const isMember = membership === null ? false : use(membership);
-  if (!isMember) return <WorkspaceNotFoundPanel />;
+  // A member's address always passes; the check only narrows the segment to an address for the links.
+  if (!isMember || !isWorkspaceAddress(workspace)) return <WorkspaceNotFoundPanel />;
 
   if (props.item === "year") {
     const { title, description, label } = YEAR;
