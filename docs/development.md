@@ -619,6 +619,7 @@ src/
     unsubscribe/               signed-out page behind the unsubscribe link in alert emails
     api/connections/[provider]/  provider OAuth start and callback routes
     api/jobs/tick/             scheduler entry point, protected by CRON_SECRET
+    api/health/                uptime check for monitors: whether the database answers and ticks arrive
     api/v1/                    the read-only REST API, one GET route per resource, API key auth
     api/mcp/                   the read-only MCP server (Streamable HTTP), on the same API keys
     api/notifications/unsubscribe/  RFC 8058 one-click unsubscribe for mail clients
