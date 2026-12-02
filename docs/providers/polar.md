@@ -117,7 +117,7 @@ The customer list has no date filter, so it is read newest first (`sorting=-crea
 
 ### Timeline events (by polling)
 
-The first sync reads the last 30 days. Each later sync reads from one day before the previous sync, so an order paid late or a refund confirmed late is still seen; dedupe keys absorb the overlap. Each stream reads at most 10 pages of 100 per sync and logs `polar.events.truncated` past that.
+An organization's first sync reads events from 00:00 UTC 62 days back (see [Events](../adapters.md#events)). Each later sync reads from one day before the previous sync, so an order paid late or a refund confirmed late is still seen; dedupe keys absorb the overlap. Each stream reads at most 10 pages of 100 per sync and logs `polar.events.truncated` past that. When a first sync's stream stops there, the cursor keeps the page it stopped at, and each later sync reads that page again and the ones after it with the pages the stream's new events leave, so a busy organization catches up over several syncs; new events that fill a stream's pages send it back to its first page. Once every stream reaches that day, the organization's events count from it, and until then from its first day.
 
 | Event type | Source | Rule | Title |
 |---|---|---|---|
@@ -225,12 +225,12 @@ To remove it: in Polar, open the organization's Settings, then Webhooks, open th
 
 ### Mapping
 
-Each delivery goes through the same event builder the sync uses, for the organization the delivery names, so a change seen by webhook and by polling has one type, title, time, and dedupe key, and is stored once. The sync's 30 day floor applies too: an event dated more than 30 days before the delivery arrives is ignored, as the sync ignores it.
+Each delivery goes through the same event builder the sync uses, for the organization the delivery names, so a change seen by webhook and by polling has one type, title, time, and dedupe key, and is stored once. The sync's floor applies too: an event dated before 00:00 UTC 62 days before the delivery arrives is ignored, as the sync ignores it.
 
 | Delivery | Organization | Timeline |
 |---|---|---|
 | `order.paid` | `data.customer.organization_id` | `polar.order.paid`, dedupe key `order:<id>`, when the order's status is paid, refunded, or partially refunded |
-| `subscription.created`, `subscription.active` | `data.customer.organization_id` | `polar.subscription.started`, dedupe key `subscription_started:<id>`, once `started_at` is set. A subscription created before its first payment has none yet, so its start arrives with `subscription.active`. Polar also sends `subscription.active` when a past-due subscription's payment is recovered: that names the original start, which the dedupe key absorbs, or the 30 day floor drops when it is older |
+| `subscription.created`, `subscription.active` | `data.customer.organization_id` | `polar.subscription.started`, dedupe key `subscription_started:<id>`, once `started_at` is set. A subscription created before its first payment has none yet, so its start arrives with `subscription.active`. Polar also sends `subscription.active` when a past-due subscription's payment is recovered: that names the original start, which the dedupe key absorbs, or the 62 day floor drops when it is older |
 | `subscription.canceled`, `subscription.revoked` | `data.customer.organization_id` | `polar.subscription.canceled`, dedupe key `subscription_canceled:<id>`, when `canceled_at` is set. A subscription revoked for unpaid renewals has none and is ignored, as polling ignores it. One revoked at the end of a canceled subscription's paid period names the original cancellation, absorbed or dropped the same way |
 | `refund.created`, `refund.updated` | `data.organization_id` | `polar.refund.succeeded`, dedupe key `refund:<id>`, once the refund's status is `succeeded`. A refund created pending arrives with `refund.updated` when it succeeds |
 | Any other event type | | Ignored |
@@ -256,7 +256,7 @@ Disclose these on the connect screen before redirecting:
 - Money is in USD only, from Polar's analytics. Per-currency revenue would mean summing orders, which the adapter does not do.
 - The sandbox environment is not supported: it has its own URLs and OAuth clients, and the adapter calls production only. Test with a real organization in a test workspace, or with the simulated provider.
 - One connection covers every organization the grant reaches; each organization is an external account that can be excluded.
-- Refunds, customers, and new orders are read newest first with a cap of 10 pages of 100 per sync. A larger month leaves new customers unreported and logs a warning.
+- Refunds, customers, and new orders are read newest first with a cap of 10 pages of 100 per sync. A larger month leaves new customers unreported and logs a warning. A first sync's events past the cap are read by later syncs (see [Timeline events](#timeline-events-by-polling)).
 - Without a webhook, a pending order that is paid more than a day after it was created, and a refund that succeeds more than a day after it was created, never reach the timeline. A webhook delivers both.
 - A webhook covers one organization. A connection that includes several keeps the others polled, and automatic setup needs a connection that includes exactly one.
 - A connection's URL answers `429` after 50 verified deliveries in one minute (the shared webhook route's limit), and Polar counts any answer other than `2xx` as a failed delivery and disables an endpoint after 10 in a row, emailing the organization's members. About 20 new subscriptions in one minute (each sends `order.paid`, `subscription.created`, and `subscription.active`) can therefore get the endpoint disabled, as can 10 deliveries between creating the endpoint by hand and pasting its secret. Nothing is lost, because polling continues, but the panel shows only an old "Last delivery" time. To recover, enable the endpoint again in the organization's webhook settings in Polar.

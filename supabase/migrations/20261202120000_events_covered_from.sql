@@ -8,7 +8,8 @@
 --   src/lib/jobs/ingest.ts), in the same update as the account's sync cursor, from the first sync
 --   whose adapter reports that its event read reached its start without stopping at a page cap: the
 --   first sync's backfillFrom, or the day a later sync caught up from. Supabase is covered from the
---   day its auth log retention let the first sync start on, and Stripe from the first whole day its
+--   day of its first sync only when that sync's read starts at 00:00 UTC, as auth log retention
+--   allows on Pro and above, and Stripe from the first whole day its
 --   30 days of events reach back to. Null until then, and for an account first synced before this
 --   change: such an account counts from its first live day, as before. Never the oldest stored
 --   event: a quiet project has no early events, and a read cut at a page cap stores the newest

@@ -86,7 +86,7 @@ Fields: `month_to_date_usage`, `account_balance`, `month_to_date_balance` (the d
 Invoices are generated on the 1st of each month. The list has `invoice_uuid`, `amount`, and `invoice_period` (`YYYY-MM`), plus an `invoice_preview` for the current month, which StackDash does not read (the balance has the same figure). Line items have `product`, `amount`, `description`, `resource_id`, `project_name`, and more; StackDash reads only `product` and `amount`.
 
 - `digitalocean.invoice.latest`: verified spend, the latest invoice's total, for its billing month. That month has ended by the time it is read, so the invoice is never counted as current spend: spend totals, alerts, projections, and the daily summary (`isCurrentPeriod` in `src/lib/dashboard/aggregate.ts`) and the headline strip count the month to date usage instead.
-- `digitalocean.invoice.issued` event for each new invoice, dated the 1st of the following month, with the five largest products in the body. A first sync announces only the latest invoice. A later sync announces at most the 3 newest unannounced invoices and moves the cursor past the rest, so after a long outage the older ones never appear; it logs `digitalocean.invoices.new_cap_reached` with the number skipped.
+- `digitalocean.invoice.issued` event for each new invoice, dated the 1st of the following month, with the five largest products in the body. A first sync announces the invoices dated from 00:00 UTC 62 days back, the day it reads events from: at most 3, as no more months begin in 62 days. A later sync announces at most the 3 newest unannounced invoices and moves the cursor past the rest, so after a long outage the older ones never appear; it logs `digitalocean.invoices.new_cap_reached` with the number skipped.
 
 ### Daily spend by SKU: `GET /v2/billing/{account_urn}/insights/{start_date}/{end_date}`
 
@@ -137,7 +137,7 @@ Only apps whose `last_deployment_created_at` falls in the sync window are read, 
 
 ### Polling windows and the cursor
 
-The first sync looks back 7 days for actions and deployments, and 62 days for Billing Insights (above). Later syncs start an hour before the latest `started_at` and `created_at` seen, so an action or deployment still running at the last poll is seen again once it finishes; dedupe keys make the overlap harmless. The cursor also stores the latest invoice month seen. A part of the sync the grant cannot reach keeps its old cursor value.
+A team's first sync reads actions and deployments from 00:00 UTC 62 days back (see [Events](../adapters.md#events)), as far as Billing Insights (above). Later syncs start an hour before the latest `started_at` and `created_at` seen, so an action or deployment still running at the last poll is seen again once it finishes; dedupe keys make the overlap harmless. When the page caps below stop a first sync's read before 62 days back, the cursor keeps the page it stopped at, in the action list and in each app's deployments, and each later sync goes on from there with the pages its new actions and deployments leave, so a busy team catches up over several syncs. Once both reads reach that day, the team's deploys count from it, and until then from its first day. The cursor also stores the latest invoice month seen. A part of the sync the grant cannot reach keeps its old cursor value, and the team is not counted from that day until the part is read.
 
 ### Units, freshness, retention
 
@@ -179,7 +179,7 @@ The deployment ladder is the same on Vercel, Railway, and GitLab. It counts `dig
 
 Per OAuth token: 5,000 requests an hour and 250 a minute. Each request counts for one hour after it is made. Headers: `ratelimit-limit`, `ratelimit-remaining`, `ratelimit-reset`; a rate limited response adds `retry-after`, which the shared fetch helper honors.
 
-Budget per hourly sync, worst case: 1 balance, 1 invoice list, up to 15 invoice item pages (3 new invoices), up to 5 Billing Insights pages, up to 5 action pages, up to 5 Droplet pages, up to 5 app pages, and up to 25 deployment lists: about 60 requests. A typical sync is 6 or 7. A team's first sync reads up to 10 Billing Insights pages instead (two ranges, also when the sync crosses 00:00 UTC), or up to 15 when the newest range stops at the cap or answers `404` and the last three days are read again: about 70 requests at most. Requests run one after another.
+Budget per hourly sync, worst case: 1 balance, 1 invoice list, up to 15 invoice item pages (3 new invoices), up to 5 Billing Insights pages, up to 5 action pages, up to 5 Droplet pages, up to 5 app pages, and up to 25 deployment lists: about 60 requests. A first sync's catch up uses the same action pages and deployment lists, never more. A typical sync is 6 or 7. A team's first sync reads up to 10 Billing Insights pages instead (two ranges, also when the sync crosses 00:00 UTC), or up to 15 when the newest range stops at the cap or answers `404` and the last three days are read again: about 70 requests at most. Requests run one after another.
 
 ## Webhooks
 

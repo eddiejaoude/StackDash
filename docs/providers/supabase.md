@@ -285,7 +285,7 @@ The signup ladder is the same on PostHog. It counts `supabase.auth.signup` event
   3. After a UTC day's last window: the full-day daily active users query (Pro and above).
 - Projects are listed only at connect time, so a project created later appears after reconnecting.
 - Windows are non-overlapping, from the previous window's end to now minus a settle lag of 5 minutes, and never cross UTC midnight. A 15 minute interval with a 5 minute lag keeps every window well inside the 1 hour Free retention, and leaves room for one missed cycle. On Free, a window never starts more than about 45 minutes before the settle point: when a project falls further behind, StackDash starts at the oldest retained minute and marks that day's summary as a partial day rather than claiming zero events.
-- The first sync starts at the start of the current UTC day, or at the oldest retained minute if that is later, and marks the day partial when it starts late. One sync covers at most 8 windows; the rest wait for the next sync.
+- The first sync starts at the start of the current UTC day, or at the oldest retained minute if that is later, and marks the day partial when it starts late. Signups from before that day are never read, so a project's signup cards compare from the day it connects, not from 62 days back like providers that read their events back (see [Events](../adapters.md#events)); a first sync that starts at 00:00 UTC (Pro and above, or Free in a day's first 50 minutes) counts the project's signups from that day's start. One sync covers at most 8 windows; the rest wait for the next sync.
 - The interval is 15 minutes on every plan, including Pro and above, where `security.audit_logs_days` would allow longer.
 
 ### Rate limits

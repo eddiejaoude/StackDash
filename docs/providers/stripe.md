@@ -19,7 +19,7 @@ All facts below come from Stripe's documentation, checked 2026-10-31. Anything n
 | Permissions | `event_read`, `charge_read`, `customer_read`, `subscription_read`, `balance_read`. All read-only |
 | API base | `https://api.stripe.com/v1` |
 | Units | Integer amounts in the smallest currency unit, lowercase ISO 4217 currency, Unix timestamps in seconds (UTC) |
-| Events history | `GET /v1/events` goes back up to 30 days |
+| Events history | `GET /v1/events` goes back up to 30 days, so an account's payments count from the first whole UTC day of those 30 days, not from 62 days back like its revenue and fees |
 | Rate limits | 100 requests per second per account in live mode, 25 in sandboxes, 25 per endpoint by default |
 | Before review | Up to 25 external testers per app |
 | Webhooks | Received for live mode and test mode installs at `/api/webhooks/stripe`, each delivery reaching only connections of its mode, with polling as the backfill (see [Webhooks](#webhooks)) |
@@ -286,7 +286,7 @@ The adapter polls `charge.succeeded`, `charge.failed`, and `charge.refunded` for
 
 Polling algorithm:
 
-1. First sync: `created[gte]` = now minus 30 days, `limit=100`, page with `starting_after` = last id of the previous page until `has_more` is `false`. A sync reads at most 10 pages (1,000 events); past that, the oldest events of its window are skipped and the sync logs it.
+1. First sync: `created[gte]` = now minus 30 days, `limit=100`, page with `starting_after` = last id of the previous page until `has_more` is `false`. A sync reads at most 10 pages (1,000 events) and logs it when it stops there. Then the cursor keeps the oldest event's time, and each later sync reads on from it (`created[lte]`) with the pages its new events leave, down to the first sync's start or 30 days back, whichever is later, so a busy account catches up over several syncs. Once that read is done, the account's payments count from the first whole UTC day it covers (see [Events](../adapters.md#events)), and until then from its first day.
 2. Later syncs: `created[gte]` = the `created` of the newest event seen. Timestamps are whole seconds, so overlap at the boundary is expected. StackDash dedupes on the Stripe event id: a workspace stores each event id once.
 3. `/v1/events` only goes back 30 days. If a connection has not synced for more than 30 days, events in the gap are gone. StackDash logs the gap and reads from 30 days back. On an instance that receives webhooks for the connection's mode, an event delivered by webhook is stored when it happens, so the gap only loses what a delivery also missed.
 4. Each event's `data` is rendered in the API version that was current when the event was created (`api_version`), not the pinned `Stripe-Version`. The schemas accept only the few fields above and ignore everything else, so older shapes still parse.

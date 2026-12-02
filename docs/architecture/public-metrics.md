@@ -35,6 +35,8 @@ A metric that cannot be computed honestly says why instead of showing a number:
 
 Partial data always understates, never overstates: an account added in the middle of a window adds only what it saw, and a missing start-of-window reading is replaced by the next day's (a shorter window), never an earlier one.
 
+An event count's history starts on the earliest day an included account's events are all stored from: the day its first sync read every event back to, once that read has caught up (62 days back for most providers, the first whole day of Stripe's 30 days of events), or when the account was connected, whichever is earlier. So a 30 day count has a value on the day a provider connects once its first sync's read is complete, and says "Not enough history yet" while a busy account is still catching up. The oldest stored event never decides it: a quiet project has none, and a read cut at a page cap stores newer events without the oldest ones.
+
 A number rests on every included account behind it, so it is never computed from part of them. The metric store (`src/lib/public-metrics/supabase-store.ts`) reads at most 200 included accounts of a project, or of the workspace for the [year in review](#year-in-review), and asks for one more: when that one comes back it throws `AccountBoundError` rather than publish a smaller number. What each surface shows then:
 
 - The public route, badges, and cards answer `503` like any failed read, and the error is logged.
