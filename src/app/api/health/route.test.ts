@@ -36,11 +36,11 @@ afterEach(() => {
 
 describe("GET /api/health", () => {
   it.each([
-    ["a tick that started just now", startedAgo(0), 200, "running"],
-    ["a tick that started exactly 5 minutes ago (boundary: running)", startedAgo(SCHEDULER_STOPPED_AFTER_MS), 200, "running"],
-    ["a tick that started 5 minutes and 1 ms ago (boundary: stopped)", startedAgo(SCHEDULER_STOPPED_AFTER_MS + 1), 503, "stopped"],
-    ["no tick ever", null, 503, "stopped"],
-  ])("answers %s with %i, saying only that the database answers and whether ticks arrive", async (_title, heartbeat, status, scheduler) => {
+    ["a tick that started just now", 200, "running", startedAgo(0)],
+    ["a tick that started exactly 5 minutes ago (boundary: running)", 200, "running", startedAgo(SCHEDULER_STOPPED_AFTER_MS)],
+    ["a tick that started 5 minutes and 1 ms ago (boundary: stopped)", 503, "stopped", startedAgo(SCHEDULER_STOPPED_AFTER_MS + 1)],
+    ["no tick ever", 503, "stopped", null],
+  ])("answers %s with %i and the scheduler %s, saying nothing else", async (_title, status, scheduler, heartbeat) => {
     loadTickHeartbeat.mockResolvedValue(heartbeat);
 
     const response = await GET();

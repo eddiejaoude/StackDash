@@ -52,12 +52,12 @@ describe("the instance overview's background job checks", () => {
 
 describe("schedulerCheck", () => {
   it.each([
-    ["just now", 0, "Running"],
-    ["exactly 5 minutes ago (boundary: still running)", SCHEDULER_STOPPED_AFTER_MS, "Running"],
-    ["5 minutes and 1 ms ago (boundary: stopped)", SCHEDULER_STOPPED_AFTER_MS + 1, "Stopped"],
-    ["a day ago", 86_400_000, "Stopped"],
-    ["30 seconds from now, by a clock running ahead of this server's", -30_000, "Running"],
-  ])("reads a last tick that started %s as %s", (_title, startedMsAgo, summary) => {
+    ["just now", "Running", 0],
+    ["exactly 5 minutes ago (boundary: still running)", "Running", SCHEDULER_STOPPED_AFTER_MS],
+    ["5 minutes and 1 ms ago (boundary: stopped)", "Stopped", SCHEDULER_STOPPED_AFTER_MS + 1],
+    ["a day ago", "Stopped", 86_400_000],
+    ["30 seconds from now, by a clock running ahead of this server's", "Running", -30_000],
+  ])("reads a last tick that started %s as %s", (_title, summary, startedMsAgo) => {
     expect(schedulerCheck(heartbeat(startedMsAgo), NOW).summary).toBe(summary);
   });
 
@@ -84,9 +84,9 @@ describe("schedulerCheck", () => {
 
 describe("queueCheck", () => {
   it.each([
-    ["exactly 10 minutes (boundary: keeping up)", QUEUE_LAG_WARNING_MS, "Keeping up"],
-    ["10 minutes and 1 ms (boundary: falling behind)", QUEUE_LAG_WARNING_MS + 1, "Falling behind"],
-  ])("reads a runnable job waiting %s as %s", (_title, waitingMs, summary) => {
+    ["exactly 10 minutes (boundary: keeping up)", "Keeping up", QUEUE_LAG_WARNING_MS],
+    ["10 minutes and 1 ms (boundary: falling behind)", "Falling behind", QUEUE_LAG_WARNING_MS + 1],
+  ])("reads a runnable job waiting %s as %s", (_title, summary, waitingMs) => {
     expect(queueCheck([jobRow({ queued: 1, due: 1, oldest_due_at: ago(waitingMs).toISOString() })], true, NOW).summary).toBe(summary);
   });
 
