@@ -1076,12 +1076,13 @@ describe("SKU names", () => {
       "Daily spend on SKU 1-DO-DROP-0109",
     ],
     [
-      "an empty description beside a named one, which alone names it",
+      "blank descriptions beside a named one, counted together as one more, as their amount is in the SKU's",
       [
         { amount: "0.90", description: "" },
+        { amount: "0.05", description: null },
         { amount: "0.10", description: "web-1" },
       ],
-      "Daily spend on web-1, SKU 1-DO-DROP-0109",
+      "Daily spend on web-1 and 1 more, SKU 1-DO-DROP-0109",
     ],
     [
       "the invoice item group before the description",

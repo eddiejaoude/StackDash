@@ -621,17 +621,19 @@ function resourceName(point: SkuPoint): string | undefined {
 /**
  * A SKU's label: "Daily spend on web-1 (s-1vcpu-1gb) and 2 more, SKU 1-DO-DROP-0109". `resources`
  * holds what each resource the SKU billed cost on the day, by name: the label names the costliest
- * (ties by name), counts the rest, and ends with the SKU id, where `skuLabelParts` finds it. A SKU
+ * (ties by name), counts the rest, and ends with the SKU id, where `skuLabelParts` finds it. The
+ * data points with no name (`unnamed`) count as one more, since the amount includes them. A SKU
  * with no names keeps the label every SKU had before they were named, "Daily spend on SKU <id>".
  */
-function skuSpendLabel(sku: string, resources: ReadonlyMap<string, readonly Decimal[]>, endpoint: string): string {
+function skuSpendLabel(sku: string, resources: ReadonlyMap<string, readonly Decimal[]>, unnamed: boolean, endpoint: string): string {
   const start = "Daily spend on ";
   const id = clip(sku, SKU_ID_MAX);
   const [costliest] = [...resources]
     .map(([name, amounts]) => ({ name, amountMinor: minorUnits(addDecimals(amounts), endpoint) }))
     .sort((a, b) => b.amountMinor - a.amountMinor || a.name.localeCompare(b.name));
   if (costliest === undefined) return `${start}SKU ${id}`;
-  const end = `${resources.size > 1 ? ` and ${resources.size - 1} more` : ""}${SKU_ID_SEPARATOR}${id}`;
+  const more = resources.size - 1 + (unnamed ? 1 : 0);
+  const end = `${more > 0 ? ` and ${more} more` : ""}${SKU_ID_SEPARATOR}${id}`;
   // `clip` keeps up to its limit and adds one character, the ellipsis.
   return `${start}${clip(costliest.name, LABEL_MAX - start.length - end.length - 1)}${end}`;
 }
@@ -650,29 +652,38 @@ export function skuSpendMetrics(
   retrievedAt: Date,
 ): AdapterMetric[] {
   const endpoint = ENDPOINTS.insights;
-  const byKey = new Map<string, { sku: string; amounts: Decimal[]; resources: Map<string, Decimal[]> }>();
+  const byKey = new Map<string, { sku: string; amounts: Decimal[]; resources: Map<string, Decimal[]>; unnamed: boolean }>();
   for (const point of points) {
     const key = skuMetricKey(point.sku);
     if (key === undefined) continue;
-    const entry = byKey.get(key) ?? { sku: point.sku, amounts: [], resources: new Map<string, Decimal[]>() };
+    const entry = byKey.get(key) ?? { sku: point.sku, amounts: [], resources: new Map<string, Decimal[]>(), unnamed: false };
     byKey.set(key, entry);
     entry.amounts.push(point.total_amount);
     const name = resourceName(point);
-    if (name === undefined) continue;
+    if (name === undefined) {
+      entry.unnamed = true;
+      continue;
+    }
     const spent = entry.resources.get(name);
     if (spent === undefined) entry.resources.set(name, [point.total_amount]);
     else spent.push(point.total_amount);
   }
   const start = new Date(startOfUtcDay(day.getTime()));
   return [...byKey.entries()]
-    .map(([metricKey, { sku, amounts, resources }]) => ({ metricKey, sku, resources, amountMinor: minorUnits(addDecimals(amounts), endpoint) }))
+    .map(([metricKey, { sku, amounts, resources, unnamed }]) => ({
+      metricKey,
+      sku,
+      resources,
+      unnamed,
+      amountMinor: minorUnits(addDecimals(amounts), endpoint),
+    }))
     .filter(({ amountMinor }) => amountMinor >= 0)
     .sort((a, b) => b.amountMinor - a.amountMinor || a.metricKey.localeCompare(b.metricKey))
     .slice(0, MAX_SKU_METRICS)
-    .map(({ metricKey, sku, resources, amountMinor }) => ({
+    .map(({ metricKey, sku, resources, unnamed, amountMinor }) => ({
       kind: "estimated_spend",
       metricKey,
-      label: skuSpendLabel(sku, resources, endpoint),
+      label: skuSpendLabel(sku, resources, unnamed, endpoint),
       amountMinor,
       currency: CURRENCY,
       timeframe: { type: "period", start, end: new Date(start.getTime() + DAY_MS) },
