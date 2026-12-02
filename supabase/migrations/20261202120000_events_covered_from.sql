@@ -11,9 +11,12 @@
 --   day of its first sync only when that sync's read starts at 00:00 UTC, as auth log retention
 --   allows on Pro and above, and Stripe from the first whole day its
 --   30 days of events reach back to. Null until then, and for an account first synced before this
---   change: such an account counts from its first live day, as before. Never the oldest stored
---   event: a quiet project has no early events, and a read cut at a page cap stores the newest
---   events of each list it reads, not every list's oldest ones.
+--   change, which counts as before: from its first live day on the dashboard, and in public metrics
+--   from the earlier of its connection's creation and its oldest stored event
+--   (EVENTS_COVERAGE_RECORDED_FROM in src/lib/public-metrics/engine.ts, this migration's
+--   timestamp). Never the oldest stored event for a later account: a quiet project has no early
+--   events, and a read cut at a page cap stores the newest events of each list it reads, not every
+--   list's oldest ones.
 --   Expand step only. Members read it with the rest of the account row (table-wide select,
 --   20261031090100_integrations.sql); nobody writes it through the Data API: authenticated keeps
 --   update (included, project_id) and nothing else.

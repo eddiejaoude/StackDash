@@ -36,6 +36,7 @@ const accounts: SourceAccount[] = (["github", "vercel", "supabase", "resend", "s
   accountId: accountId(provider),
   provider,
   connectionCreatedAt: new Date(AS_OF.getTime() - HISTORY_DAYS * DAY_MS),
+  firstSyncedAt: new Date(AS_OF.getTime() - HISTORY_DAYS * DAY_MS),
   eventsCoveredFrom: null,
   lastSyncedAt: SYNCED_AT,
   simulated: true,

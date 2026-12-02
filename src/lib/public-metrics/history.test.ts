@@ -23,10 +23,12 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 function account(overrides: Partial<SourceAccount> = {}): SourceAccount {
+  const connectionCreatedAt = overrides.connectionCreatedAt ?? new Date(AS_OF.getTime() - 200 * DAY_MS);
   return {
     accountId: "gh-1",
     provider: "github",
-    connectionCreatedAt: new Date(AS_OF.getTime() - 200 * DAY_MS),
+    connectionCreatedAt,
+    firstSyncedAt: connectionCreatedAt,
     eventsCoveredFrom: null,
     lastSyncedAt: new Date(AS_OF.getTime() - 10 * 60_000),
     simulated: false,
@@ -133,7 +135,7 @@ describe("computeMetricHistories", () => {
       expect(histories[index], metricId).toEqual(await computedOneByOne(base, metricId, AS_OF));
     }
     expect(histories[0]?.at(-1)?.result).toMatchObject({ status: "available", value: 2000 });
-    // One accounts read, one snapshot read per key, one event page.
+    // One accounts read, one snapshot read per key, one event page, one earliest event per type set.
     expect(reads()).toBeLessThanOrEqual(5);
   });
 
@@ -239,6 +241,7 @@ describe("firstEventMilestones", () => {
       accountId: "railway-1",
       provider: "railway" as const,
       connectionCreatedAt: new Date("2026-01-01T00:00:00Z"),
+      firstSyncedAt: new Date("2026-01-01T00:00:00Z"),
       eventsCoveredFrom: null,
       lastSyncedAt: AS_OF,
       simulated: false,

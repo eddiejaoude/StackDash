@@ -12,13 +12,15 @@ import { MemoryMetricStore } from "./memory-store";
 
 /*
  * One metric at many moments, for a card's trend (#149), at a constant number of queries whatever
- * the number of moments: the accounts, and one read of the snapshots or the events that cover every
- * moment's window. The engine then computes each moment against those rows in memory
+ * the number of moments: the accounts, one read of the snapshots or the events that cover every
+ * moment's window, and for an event count of accounts first synced before coverage was recorded,
+ * the oldest stored event. The engine then computes each moment against those rows in memory
  * (MemoryMetricStore), with the same formulas and filters as a published value.
  *
  * - Where an event count's history starts, which decides "not enough history", comes from the
- *   accounts (`eventsCoveredFrom` and the connection's creation, #724), read once for every moment,
- *   so it means what it means for the published value, not "the oldest event in the rows read".
+ *   accounts (`eventsCoveredFrom` and the connection's creation, #724) and, for those older
+ *   accounts, the oldest stored event, asked of the database once and shared by every moment, so
+ *   it means what it means for the published value, not "the oldest event in the rows read".
  * - The event read is one request of TREND_EVENTS_LIMIT rows, newest first. When it is cut, rows
  *   at or before its oldest event may be missing, so a moment that needs them has no value rather
  *   than an understated one.
@@ -48,6 +50,7 @@ type SharedReads = Readonly<{
   /** The first day the snapshot read holds in full when it was cut, else null. */
   snapshotsFrom: string | null;
   /** Reads that are the same at every moment, asked of `store` once. */
+  earliestEvents: Map<string, Promise<Date | null>>;
   earliestSnapshotDates: Map<string, Promise<string | null>>;
 }>;
 
@@ -79,7 +82,7 @@ class MomentStore implements PublicMetricStore {
   }
 
   earliestEvent(query: Parameters<PublicMetricStore["earliestEvent"]>[0]) {
-    return this.shared.store.earliestEvent(query);
+    return readOnce(this.shared.earliestEvents, query, () => this.shared.store.earliestEvent(query));
   }
 
   countEvents(query: Parameters<PublicMetricStore["countEvents"]>[0]) {
@@ -139,6 +142,7 @@ export async function computeTrend(store: PublicMetricStore, metricId: PublicMet
     rows: new MemoryMetricStore(accounts, points, events),
     cutAt: events.length >= TREND_EVENTS_LIMIT ? (events.at(-1)?.occurredAt ?? null) : null,
     snapshotsFrom: snapshotsWholeFrom(points),
+    earliestEvents: new Map(),
     earliestSnapshotDates: new Map(),
   };
   return Promise.all(

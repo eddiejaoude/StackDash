@@ -120,6 +120,8 @@ export async function preloadHistoryStore(
   const matching = (ids: readonly string[], types: readonly string[]) =>
     events.filter((event) => ids.includes(event.accountId) && types.includes(event.typeId));
 
+  const earliest = new Map<string, Promise<Date | null>>();
+
   return {
     accounts: async () => accounts,
 
@@ -151,11 +153,20 @@ export async function preloadHistoryStore(
       ).length;
     },
 
-    // No formula reads either oldest row, so they pass straight through: the yearly card (#151)
-    // asks for the oldest snapshot day and the first event milestones for the oldest event, never
-    // a history. Where an event count's history starts comes from the accounts (#724).
+    // Only the yearly card (#151) asks for the oldest snapshot day, never a history, so it passes
+    // straight through.
     earliestSnapshotDate: (query) => base.earliestSnapshotDate(query),
-    earliestEvent: (query) => base.earliestEvent(query),
+
+    // Not windowed, so it is read from the real store once per account set and type set.
+    earliestEvent(query) {
+      const key = JSON.stringify([[...query.accountIds].sort(), [...query.typeIds].sort()]);
+      let pending = earliest.get(key);
+      if (pending === undefined) {
+        pending = base.earliestEvent(query);
+        earliest.set(key, pending);
+      }
+      return pending;
+    },
 
     async recentEvents(query) {
       if (!typesLoaded(query.typeIds) || query.before.getTime() > to.getTime()) return base.recentEvents(query);

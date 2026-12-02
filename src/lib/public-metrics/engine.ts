@@ -32,6 +32,20 @@ export const STREAK_EVENT_LIMIT = 1000;
  * loaded (history.ts, trend.ts).
  */
 export const SNAPSHOT_READ_MAX_ROWS = 10_000;
+/**
+ * When StackDash began recording `external_accounts.events_covered_from`: the timestamp of the
+ * migration that adds it (20261202120000_events_covered_from.sql). An account first synced before
+ * then was read by adapters that report no coverage, 7 or 30 days back, and its later syncs read on
+ * from its cursor, so it has no coverage day unless a lost cursor makes one read back again. Its
+ * event counts keep the history start they had: the earlier of its connection's creation and its
+ * oldest stored event. That event can make a read cut at a page cap look complete, a risk these
+ * accounts already carried, and the stricter rule would take away 30 day counts they show. Decided
+ * by Eddie on #724, 2026-12-02. An account first synced at or after this time counts from its
+ * coverage day or its connection's creation only. One first synced between it and the deploy that
+ * brings the change was read the old way but counts as new: its counts wait for its connection,
+ * which understates, never overstates.
+ */
+export const EVENTS_COVERAGE_RECORDED_FROM = new Date("2026-12-02T12:00:00Z");
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One included external account of the project, with what the engine needs from its connection. */
@@ -39,6 +53,11 @@ export type SourceAccount = Readonly<{
   accountId: string;
   provider: ProviderId;
   connectionCreatedAt: Date;
+  /**
+   * When the account's first sync finished (`external_accounts.first_synced_at`), null until it
+   * has. One before EVENTS_COVERAGE_RECORDED_FROM keeps its oldest stored event as a history start.
+   */
+  firstSyncedAt: Date | null;
   /**
    * 00:00 UTC on the first day from which every event of the account is stored
    * (`external_accounts.events_covered_from`, #724): set once the 62 days its first sync reads have
@@ -316,15 +335,22 @@ function accountSyncTimes(accounts: readonly SourceAccount[], asOf: Date): Date[
 
 /**
  * Where an event count's history starts: the earliest day any account's events are stored from.
- * For one account that is the day its events were all read back to (`eventsCoveredFrom`, #724) or
- * its connection's creation, from which every poll stores what comes, whichever is earlier: an
- * account connected before coverage was recorded keeps its history when a later read back (after
- * its cursor was lost) reports a day after it. Never the oldest stored event: a quiet account has
- * none, and a first sync cut at a page cap stores its newest events without every list's oldest
- * ones, which would make a 30 day count look complete.
+ * For one account that is its connection's creation, from which every poll stores what comes, or
+ * the day its events were all read back to (`eventsCoveredFrom`, #724) when earlier: an account
+ * whose cursor was lost later reads back again and may report a day after its connection. An
+ * account first synced before EVENTS_COVERAGE_RECORDED_FROM also starts at its oldest stored event
+ * when that is earlier, as every account did before coverage was recorded. Any other account never
+ * does: a quiet account has none, and a first sync cut at a page cap stores its newest events
+ * without every list's oldest ones, which would make a 30 day count look complete. So the oldest
+ * stored event is read only for the older accounts, and not at all when there are none.
  */
-function eventHistoryStart(accounts: readonly SourceAccount[]): Date {
-  return minDate(accounts.flatMap((account) => (account.eventsCoveredFrom === null ? [account.connectionCreatedAt] : [account.connectionCreatedAt, account.eventsCoveredFrom])));
+async function eventHistoryStart(store: PublicMetricStore, accounts: readonly SourceAccount[], typeIds: readonly string[]): Promise<Date> {
+  const older = accounts.filter((account) => account.firstSyncedAt !== null && account.firstSyncedAt.getTime() < EVENTS_COVERAGE_RECORDED_FROM.getTime());
+  const oldestStored = older.length === 0 ? null : await store.earliestEvent({ accountIds: older.map((account) => account.accountId), typeIds });
+  return minDate([
+    ...accounts.flatMap((account) => (account.eventsCoveredFrom === null ? [account.connectionCreatedAt] : [account.connectionCreatedAt, account.eventsCoveredFrom])),
+    ...(oldestStored === null ? [] : [oldestStored]),
+  ]);
 }
 
 async function eventCount(ctx: Context, typeIds: readonly string[]): Promise<MetricValue> {
@@ -332,7 +358,7 @@ async function eventCount(ctx: Context, typeIds: readonly string[]): Promise<Met
   const syncTimes = accountSyncTimes(accounts, asOf);
   if (typeof syncTimes === "string") return unavailable(syncTimes);
 
-  if (eventHistoryStart(accounts).getTime() > from.getTime()) return unavailable("not_enough_history");
+  if ((await eventHistoryStart(store, accounts, typeIds)).getTime() > from.getTime()) return unavailable("not_enough_history");
 
   const count = await store.countEvents({ accountIds: accounts.map((account) => account.accountId), typeIds, from, to: asOf });
   return available(count, syncTimes, accounts);
@@ -412,7 +438,7 @@ export async function historyStart(store: PublicMetricStore, metricId: PublicMet
   const { source } = definition;
   switch (source.type) {
     case "event_count":
-      return eventHistoryStart(accounts);
+      return eventHistoryStart(store, accounts, source.typeIds);
     case "snapshot_change": {
       const day = await store.earliestSnapshotDate({ accountIds: accounts.map((account) => account.accountId), metricKey: source.metricKey });
       return day === null ? null : new Date(`${day}T00:00:00Z`);
