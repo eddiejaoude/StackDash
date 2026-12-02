@@ -152,3 +152,28 @@ describe("fakeSupabase cs", () => {
     expect(several.data).toBeNull();
   });
 });
+
+describe("fakeSupabase embeds", () => {
+  const tables = {
+    activity_events: [
+      { id: "e1", external_account_id: "a1", connection_id: "c1" },
+      { id: "e2", external_account_id: null, connection_id: "c-gone" },
+    ],
+    external_accounts: [{ id: "a1", display_name: "Acme web" }],
+    connections: [{ id: "c1", display_name: "Acme", granted_scopes: ["read"] }],
+  };
+
+  it("embeds the related row's selected columns, many to one (happy path)", async () => {
+    const { db } = fakeSupabase(tables);
+    const { data } = await db.from("activity_events").select("id, external_accounts(display_name), connections(display_name, granted_scopes)").eq("id", "e1");
+    expect(data).toEqual([{ id: "e1", external_accounts: { display_name: "Acme web" }, connections: { display_name: "Acme", granted_scopes: ["read"] } }]);
+  });
+
+  it("embeds null for a null or dangling reference, and refuses a table it does not hold (boundary: no related row)", async () => {
+    const { db } = fakeSupabase(tables);
+    const { data } = await db.from("activity_events").select("id, external_accounts(display_name), connections(display_name)").eq("id", "e2");
+    expect(data).toEqual([{ id: "e2", external_accounts: null, connections: null }]);
+    const unknown = await db.from("activity_events").select("id, projects(name)");
+    expect(unknown.status).toBe(400);
+  });
+});
