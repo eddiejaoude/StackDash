@@ -5,6 +5,7 @@ import type { ActivityEvent } from "@/lib/adapters/events";
 import { FAKE_AUTHORIZE_PATH } from "@/lib/adapters/fake";
 import {
   Secret,
+  type ExternalAccount,
   type LiveProviderId,
   type OAuthContext,
   type OAuthCredential,
@@ -59,6 +60,22 @@ export function isProviderSimulationEnabled(): boolean {
 }
 
 export const SIMULATED_CODE_PREFIX = "simulated-";
+// A grant's seed: 8 lowercase hex digits, which every simulated account id is made from.
+const SEED_PATTERN = /^[0-9a-f]{8}$/;
+// A code that names a seed: `simulated-<seed>.<nonce>`.
+const KEPT_SEED_PATTERN = /^([0-9a-f]{8})\./;
+
+/**
+ * The authorization code the simulated consent screen issues. A reconnect's names the seed of the
+ * grant it replaces (`keptSeed`), so `exchangeCode` mints the same accounts again and the
+ * connection keeps them, as a real provider's reconnect by the same user would (#529). A first
+ * connect's names none, and its grant gets a fresh seed.
+ */
+export function simulatedAuthorizationCode(keptSeed: string | null): string {
+  const nonce = crypto.randomUUID();
+  return `${SIMULATED_CODE_PREFIX}${keptSeed === null || !SEED_PATTERN.test(keptSeed) ? nonce : `${keptSeed}.${nonce}`}`;
+}
+
 // Polled as often as the contract allows, so `npm run jobs:tick -- --watch` sees fresh data.
 export const SIMULATED_POLL_INTERVAL_SECONDS = 60;
 // The first sync fills the last half hour; a sync after a long pause catches up at most this far.
@@ -69,7 +86,7 @@ const CursorSchema = z.iso.datetime();
 
 function seedOf(credential: OAuthCredential, provider: LiveProviderId): string {
   const seed = credential.metadata?.seed;
-  if (!isSimulatedCredential(credential) || seed === undefined || !/^[0-9a-f]{8}$/.test(seed)) {
+  if (!isSimulatedCredential(credential) || seed === undefined || !SEED_PATTERN.test(seed)) {
     // A real credential is never synced with made-up data. Treated as the provider not answering:
     // retried, then the connection is marked failed and retried hourly, so once the simulator is
     // off again the real adapter syncs it as before.
@@ -119,8 +136,9 @@ export const SIMULATED_WEBHOOK_SECRET_ENV = "STACKDASH_SIMULATED_WEBHOOK_SECRET"
 function simulatedWebhooks(real: WebhookDescriptor, provider: LiveProviderId, profile: SimulatedProfile): WebhookDescriptor {
   if (real.registration.kind === "app") return { ...real, registration: { kind: "app", secretEnv: SIMULATED_WEBHOOK_SECRET_ENV } };
   const { webhookSources } = profile;
-  // Only the accounts of the grant the credential holds: a simulated reconnect mints a new seed, and
-  // `sync` refuses the account of the grant it replaced, so that account has no projects either.
+  // Only the accounts of the grant the credential holds: a connection reconnected before a
+  // reconnect kept its seed (#529) can still include an account of the grant it replaced, which
+  // `sync` refuses, so that account has no projects either.
   const sources =
     webhookSources === undefined
       ? undefined
@@ -204,13 +222,15 @@ export function createSimulatedAdapter(profile: SimulatedProfile, provider: Live
           endpoint: endpoint("/token"),
         });
       }
-      // A fresh seed per grant, so two simulated connections never share accounts or events.
+      // A fresh seed per grant, so two simulated connections never share accounts or events; a
+      // reconnect's code names the seed of the grant it replaces, so its accounts stay the same.
+      const keptSeed = KEPT_SEED_PATTERN.exec(code.slice(SIMULATED_CODE_PREFIX.length))?.[1];
       return {
         accessToken: new Secret(`simulated-at-${crypto.randomUUID()}`),
         // The simulated read scope always; the write scope too when the consent screen granted it.
         scopes: [SIMULATED_SCOPE, ...grantedWriteScopes(webhooks, callbackParams.granted_scope)],
         tokenType: "bearer",
-        metadata: simulatedCredentialMetadata(crypto.randomUUID().slice(0, 8)),
+        metadata: simulatedCredentialMetadata(keptSeed ?? crypto.randomUUID().slice(0, 8)),
       };
     },
 
@@ -285,6 +305,41 @@ export function simulatedAdaptersAtVolume(volume: number): Readonly<Record<LiveP
     railway: createSimulatedAdapter(railwayProfile, "railway", options),
     gitlab: createSimulatedAdapter(gitlabProfile, "gitlab", options),
   };
+}
+
+const PROFILES: Readonly<Record<LiveProviderId, SimulatedProfile>> = {
+  vercel: vercelProfile,
+  github: githubProfile,
+  resend: resendProfile,
+  stripe: stripeProfile,
+  supabase: supabaseProfile,
+  digitalocean: digitaloceanProfile,
+  posthog: postHogProfile,
+  polar: polarProfile,
+  sentry: sentryProfile,
+  railway: railwayProfile,
+  gitlab: gitlabProfile,
+};
+
+/**
+ * The seed of the simulated grant that listed one of a connection's `accounts`, tried in order, or
+ * null when none of them came from one (#529). A reconnect whose connection has no readable
+ * credential (Disconnect deleted it, or its key is gone) keeps its accounts this way. An account
+ * counts only when the seed's grant lists it again with the same id and name, so a real account
+ * whose id a seed would also decode (a GitHub organization's number) is not taken for a simulated
+ * one unless it also has the simulated name.
+ */
+export function simulatedSeedOfAccounts(
+  provider: LiveProviderId,
+  accounts: readonly Pick<ExternalAccount, "externalId" | "displayName">[],
+): string | null {
+  const profile = PROFILES[provider];
+  for (const { externalId, displayName } of accounts) {
+    const seed = profile.seedOfAccount(externalId);
+    if (seed === null || !SEED_PATTERN.test(seed)) continue;
+    if (profile.accounts(seed).some((account) => account.externalId === externalId && account.displayName === displayName)) return seed;
+  }
+  return null;
 }
 
 export const simulatedAdapters = simulatedAdaptersAtVolume(DEFAULT_EVENT_VOLUME);

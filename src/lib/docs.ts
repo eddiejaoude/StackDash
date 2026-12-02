@@ -258,6 +258,19 @@ export function getDoc(slug: readonly string[]): DocPage | null {
   return listDocs().find((doc) => doc.href === href) ?? null;
 }
 
+/**
+ * A provider's page, docs/providers/<provider>.md: the landing page links to it, and the
+ * integration pages lead with its description and link to it. Throws when there is none, so a
+ * missing or renamed page fails the build, not a visitor.
+ */
+export function providerDoc(provider: string): DocPage {
+  const doc = getDoc([PROVIDERS_GROUP, provider]);
+  if (doc === null) {
+    throw new Error(`docs/${PROVIDERS_GROUP}/${provider}.md is missing: the landing page and the integration pages link to it`);
+  }
+  return doc;
+}
+
 function groupLabel(group: string): string {
   const known = GROUPS.find(({ id }) => id === group);
   if (known !== undefined) return known.label;

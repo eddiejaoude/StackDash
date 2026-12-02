@@ -17,6 +17,7 @@ import { supabaseAdapter } from "@/lib/adapters/supabase";
 import {
   liveProviderIds,
   Secret,
+  type ExternalAccount,
   type LiveProviderId,
   type OAuthContext,
   type OAuthCredential,
@@ -39,7 +40,9 @@ import {
   SIMULATED_CODE_PREFIX,
   SIMULATED_POLL_INTERVAL_SECONDS,
   simulatedAdapters,
+  simulatedAuthorizationCode,
   simulatedAdaptersAtVolume,
+  simulatedSeedOfAccounts,
   SIMULATED_WEBHOOK_SECRET_ENV,
 } from "./index";
 import { everySimulated, isSimulatedConnection, isSimulatedCredential, SIMULATED_SCOPE } from "./marker";
@@ -355,6 +358,89 @@ describe("simulated connect", () => {
 
   it("names the simulated scope as missing when the grant lacks it", () => {
     expect(simulatedAdapters.github.detectMissingPermissions({ scopes: [] })).toEqual([SIMULATED_SCOPE]);
+  });
+
+  describe("a reconnect's seed (#529)", () => {
+    const exchange = (code: string) =>
+      simulatedAdapters.polar.exchangeCode({ code, redirectUri: "http://localhost:3000/cb", callbackParams: {} }, makeCtx(SPAN_START));
+    const accountIds = async (credential: OAuthCredential) =>
+      (await simulatedAdapters.polar.listAccounts(credential, makeCtx(SPAN_START))).map((account) => account.externalId);
+
+    it("keeps the seed a reconnect's code names, so the grant lists the same accounts as the one it replaces", async () => {
+      const first = await exchange(simulatedAuthorizationCode(null));
+      const seed = first.metadata?.seed ?? "";
+      const code = simulatedAuthorizationCode(seed);
+      expect(code).toMatch(new RegExp(`^${SIMULATED_CODE_PREFIX}${seed}\\.[0-9a-f-]{36}$`));
+      const reconnected = await exchange(code);
+      expect(reconnected.metadata?.seed).toBe(seed);
+      expect(isSimulatedCredential(reconnected)).toBe(true);
+      expect(await accountIds(reconnected)).toEqual(await accountIds(first));
+      // Still a new grant: only the seed carries over, never the token.
+      expect(reconnected.accessToken.reveal()).not.toBe(first.accessToken.reveal());
+    });
+
+    it("gives a first connect's code a fresh seed", async () => {
+      const code = simulatedAuthorizationCode(null);
+      expect(code).toMatch(new RegExp(`^${SIMULATED_CODE_PREFIX}[0-9a-f-]{36}$`));
+      const [first, second] = await Promise.all([exchange(code), exchange(simulatedAuthorizationCode(null))]);
+      expect(first.metadata?.seed).toMatch(/^[0-9a-f]{8}$/);
+      expect(first.metadata?.seed).not.toBe(second.metadata?.seed);
+    });
+
+    it.each([
+      ["seven hex digits", "1234567"],
+      ["nine hex digits", "123456789"],
+      ["upper case hex", "ABCDEF12"],
+      ["not hex", "zzzzzzzz"],
+      ["empty", ""],
+    ])("names no seed in the code, and mints a fresh one, for a kept seed of %s (boundary)", async (_title, keptSeed) => {
+      const code = simulatedAuthorizationCode(keptSeed);
+      expect(code).toMatch(new RegExp(`^${SIMULATED_CODE_PREFIX}[0-9a-f-]{36}$`));
+      expect((await exchange(code)).metadata?.seed).not.toBe(keptSeed);
+    });
+
+    it.each([
+      ["a malformed seed", `${SIMULATED_CODE_PREFIX}1234567.nonce`],
+      ["a seed with no separator", `${SIMULATED_CODE_PREFIX}12345678nonce`],
+    ])("mints a fresh seed for a code with %s (boundary)", async (_title, code) => {
+      const credential = await exchange(code);
+      expect(credential.metadata?.seed).toMatch(/^[0-9a-f]{8}$/);
+      expect(credential.metadata?.seed).not.toBe("12345678");
+    });
+
+    describe.each(liveProviderIds)("recovered from %s's stored accounts, with no credential", (provider) => {
+      const grantAccounts = async (seed: string) => {
+        const adapter = simulatedAdapters[provider];
+        const credential = await adapter.exchangeCode(
+          { code: simulatedAuthorizationCode(seed), redirectUri: "http://localhost:3000/cb", callbackParams: {} },
+          makeCtx(SPAN_START),
+        );
+        return adapter.listAccounts(credential, makeCtx(SPAN_START));
+      };
+
+      it.each(["00000000", "5290abcd", "ffffffff"])("is seed %s from any one account its grant lists", async (seed) => {
+        const accounts = await grantAccounts(seed);
+        expect(accounts.length).toBeGreaterThan(0);
+        for (const account of accounts) expect(simulatedSeedOfAccounts(provider, [account]), account.externalId).toBe(seed);
+      });
+
+      it("is the first seed that round-trips, past accounts no grant listed", async () => {
+        const [account] = await grantAccounts("5290abcd");
+        if (account === undefined) throw new Error("expected an account");
+        const unlisted = [{ externalId: `x${account.externalId}`, displayName: account.displayName }];
+        expect(simulatedSeedOfAccounts(provider, [...unlisted, account])).toBe("5290abcd");
+      });
+
+      it.each([
+        ["no accounts", () => []],
+        ["an id no seed makes", (account: ExternalAccount) => [{ ...account, externalId: `x${account.externalId}` }]],
+        ["the grant's id under another name", (account: ExternalAccount) => [{ ...account, displayName: `${account.displayName} (real)` }]],
+      ])("is none for %s (boundary)", async (_title, stored) => {
+        const [account] = await grantAccounts("5290abcd");
+        if (account === undefined) throw new Error("expected an account");
+        expect(simulatedSeedOfAccounts(provider, stored(account))).toBeNull();
+      });
+    });
   });
 
   it("names a simulated grant's seed as its installation when the live adapter matches uninstalls by installation (#480)", async () => {

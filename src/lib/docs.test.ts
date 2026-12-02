@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
+import { liveProviderIds } from "@/lib/adapters/types";
 import {
   createHeadingSlugger,
   docGroup,
@@ -10,6 +11,7 @@ import {
   isDocSlug,
   listDocs,
   parseVerification,
+  providerDoc,
   readingRank,
   resolveDocLink,
   type DocLink,
@@ -75,6 +77,26 @@ describe("isDocSlug", () => {
 
   it("getDoc returns null for a well-formed slug with no file", () => {
     expect(getDoc(["providers", "not-a-provider"])).toBeNull();
+  });
+});
+
+describe("providerDoc", () => {
+  // Each integration page leads with its provider page's description, and the build fails without it.
+  it("is the page under docs/providers for every live provider", () => {
+    for (const provider of liveProviderIds) {
+      const doc = providerDoc(provider);
+      expect(doc.href).toBe(`/docs/providers/${provider}`);
+      expect(doc.description, provider).toMatch(/^StackDash reads /);
+    }
+  });
+
+  it.each([
+    ["the test-only fake provider", "fake"],
+    ["a provider with no page", "not-a-provider"],
+    ["a mis-cased id", "Vercel"],
+    ["a traversal", "../operations/deploy"],
+  ])("fails, naming the missing file, for %s", (_case, provider) => {
+    expect(() => providerDoc(provider)).toThrow(`docs/providers/${provider}.md is missing`);
   });
 });
 

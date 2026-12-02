@@ -19,6 +19,7 @@ import {
   utcDayStart,
   utcMonthStart,
   utcNextMonthStart,
+  seedOfNumber,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -244,6 +245,7 @@ function eventsInSlot(accountId: string, slot: number, volume: number): Activity
 export const githubProfile: SimulatedProfile = {
   real: githubAdapter,
   accounts: (seed) => [{ externalId: String(parseInt(seed, 16)), displayName: ORGANIZATION, kind: "organization" }],
+  seedOfAccount: (externalId) => seedOfNumber(Number(externalId)),
   metrics,
   eventsInSlot,
 };

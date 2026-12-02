@@ -12,6 +12,7 @@ import {
   utcDayStart,
   utcMonthStart,
   utcNextMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -108,6 +109,7 @@ function eventsInSlot(accountId: string, slot: number, volume: number): Activity
 export const resendProfile: SimulatedProfile = {
   real: resendAdapter,
   accounts: (seed) => [{ externalId: `sim${seed}`, displayName: "Resend team (mail.example.com)", kind: "team" }],
+  seedOfAccount: seedAfter("sim"),
   metrics,
   eventsInSlot,
   // No `webhooks`: the live adapter's declaration (#427) is forwarded, with automatic setup kept in

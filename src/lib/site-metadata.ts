@@ -3,7 +3,7 @@ import type { Metadata, MetadataRoute } from "next";
 import { DOCS_ROUTE } from "@/lib/docs";
 import { isComingSoon } from "@/lib/env";
 import { CARD_SIZE } from "@/lib/public-metrics/share";
-import { site } from "@/lib/site";
+import { integrationsLink, site } from "@/lib/site";
 
 /*
  * What a public page tells search engines and link previews (#338): its own Open Graph and Twitter
@@ -99,11 +99,13 @@ export function socialMetadata(
  * exist only where the instance names an operator (#339), so they come from `legalPages()` through
  * `SitemapSources.legalPages`.
  */
-export const STATIC_PUBLIC_PATHS: readonly string[] = ["/", DOCS_ROUTE];
+export const STATIC_PUBLIC_PATHS: readonly string[] = ["/", DOCS_ROUTE, integrationsLink.href];
 
 export type SitemapSources = Readonly<{
   /** Paths of the published docs pages. */
   docPaths: readonly string[];
+  /** Paths of the integration pages, one per live provider. */
+  integrationPaths: readonly string[];
   /** The privacy policy and terms of use with the date each last changed; none without an operator. */
   legalPages: readonly Readonly<{ path: string; lastModified: string }>[];
   /** Indexable public project pages, newest change first. */
@@ -111,14 +113,15 @@ export type SitemapSources = Readonly<{
 }>;
 
 /**
- * /sitemap.xml's entries: the static public pages, the legal pages, every docs page, then the
- * project pages.
+ * /sitemap.xml's entries: the static public pages, the legal pages, every docs page, every
+ * integration page, then the project pages.
  */
 export function sitemapEntries(origin: string, sources: SitemapSources): MetadataRoute.Sitemap {
   return [
     ...STATIC_PUBLIC_PATHS.map((path) => ({ url: new URL(path, origin).href })),
     ...sources.legalPages.map((page) => ({ url: new URL(page.path, origin).href, lastModified: page.lastModified })),
     ...sources.docPaths.map((path) => ({ url: new URL(path, origin).href })),
+    ...sources.integrationPaths.map((path) => ({ url: new URL(path, origin).href })),
     ...sources.projectPages.map((page) => ({ url: new URL(page.path, origin).href, lastModified: page.lastModified })),
   ];
 }

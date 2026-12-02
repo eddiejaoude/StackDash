@@ -23,6 +23,13 @@ export type SimulatedProfile = Readonly<{
   real: ProviderAdapter;
   /** The accounts a grant covers, derived from the random seed minted with the credential. */
   accounts: (seed: string) => readonly ExternalAccount[];
+  /**
+   * The inverse of `accounts`: the seed an account id was made from, or null for an id no seed
+   * makes. It may answer for an id `accounts` never lists; `simulatedSeedOfAccounts` keeps only a
+   * seed whose grant lists the account again, so a connection keeps its accounts on a reconnect
+   * after its credential is gone (#529).
+   */
+  seedOfAccount: (externalId: string) => string | null;
   /** Metrics as read at `at`, the start of a slot. */
   metrics: (accountId: string, at: Date, ctx: AdapterContext) => AdapterMetric[];
   /**
@@ -194,4 +201,14 @@ export function accrued(startMs: number, atMs: number, perHour: (hourStartMs: nu
 /** "simulated:<provider>/<path>", the provenance endpoint for numbers nobody read from an API. */
 export function simulatedEndpoint(provider: string, path: string): string {
   return `simulated:${provider}${path}`;
+}
+
+/** `seedOfAccount` for ids made as `${prefix}${seed}`, with or without a suffix after the seed. */
+export function seedAfter(prefix: string): (externalId: string) => string | null {
+  return (externalId) => (externalId.startsWith(prefix) ? externalId.slice(prefix.length, prefix.length + 8) : null);
+}
+
+/** The seed whose `Number.parseInt(seed, 16)` is `value`, or null when no 8 hex digit seed is. */
+export function seedOfNumber(value: number): string | null {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff ? value.toString(16).padStart(8, "0") : null;
 }

@@ -101,11 +101,19 @@ function contentSecurityPolicy(nonce: string, supabaseUrl: URL, request: NextReq
 const MIS_CASED_DOC_PATH = /^\/docs\/.*[A-Z]/;
 const UNKNOWN_DOC_PATH = "/docs/_";
 
+// Live provider ids are lowercase (liveProviderIds in src/lib/adapters/types.ts), so an
+// /integrations path with an uppercase letter is never an integration page, and it is answered here
+// for the same reason: on macOS /integrations/Vercel found the prerendered /integrations/vercel and
+// answered 200. `_` is never a provider id, so the integration route renders its not-found page
+// with a 404 status.
+const MIS_CASED_INTEGRATION_PATH = /^\/integrations\/.*[A-Z]/;
+const UNKNOWN_INTEGRATION_PATH = "/integrations/_";
+
 // Every proxied prefix is lowercase, and no route answers a path that spells one with a capital
 // (/App, /W/x, /Sign-In), so such a path is the global 404. next.config.ts matches its headers
 // without regard to case and keeps the static policy off these paths too, so config.matcher spells
-// each prefix in every case and the nonce policy comes from here (#376). Mis-cased /docs paths and
-// public project page addresses are answered before this check.
+// each prefix in every case and the nonce policy comes from here (#376). Mis-cased /docs and
+// /integrations paths and public project page addresses are answered before this check.
 const MIS_CASED_PREFIX = /^\/[^/]*[A-Z]/;
 
 // Public project pages (#150) are addressed as /@<handle or workspace slug>/<page slug>. A route
@@ -233,6 +241,10 @@ export async function proxy(request: NextRequest) {
     // No session refresh and no app CSP: docs keep the static policy from next.config.ts.
     return NextResponse.rewrite(new URL(UNKNOWN_DOC_PATH, request.url));
   }
+  if (MIS_CASED_INTEGRATION_PATH.test(request.nextUrl.pathname)) {
+    // As for docs: integration pages keep the static policy from next.config.ts.
+    return NextResponse.rewrite(new URL(UNKNOWN_INTEGRATION_PATH, request.url));
+  }
 
   const { pathname, search } = request.nextUrl;
   if (pathname.startsWith("/@") || pathname === "/p" || pathname.startsWith("/p/")) {
@@ -339,23 +351,25 @@ export async function proxy(request: NextRequest) {
 // The signed-in app, the account page and the support messages page under it (#680), the auth
 // pages, the signed-out /unsubscribe page (it reads its link per request and posts a form, so it
 // gets the full policy), public project pages (/@ addresses and the /p route they are rewritten
-// to), the super admin routes (under ADMIN_ROUTE, answered as not found above), plus /docs paths
-// with an uppercase letter (answered as not found above, before any session or CSP work). The
-// landing page, the docs, the signed-out /account/deleted page, API routes, and static assets stay
-// out: they need no session refresh, and a nonce would force static pages to render per request.
+// to), the super admin routes (under ADMIN_ROUTE, answered as not found above), plus /docs and
+// /integrations paths with an uppercase letter (answered as not found above, before any session or
+// CSP work). The landing page, the docs, the integration pages, the signed-out /account/deleted
+// page, API routes, and static assets stay out: they need no session refresh, and a nonce would
+// force static pages to render per request.
 // next.config.ts applies the static CSP to every path except the paths listed here; keep them in
 // sync. src/proxy.test.ts checks the two together, in any case of the path. Under /w/, a signed-in
 // member's page load of an old workspace address answers 307 to its current one
 // (currentWorkspacePath, #703).
 //
-// Next compiles each matcher to a case-sensitive regular expression, so the docs entry matches only
-// paths that contain an uppercase letter and correctly cased docs never invoke the proxy. "/@" is
-// followed by a pattern rather than `:path*`, which repeats only after a slash. Every other entry
-// spells its prefix with one character class per letter ([Aa][Pp][Pp] for /app), because
-// next.config.ts matches headers without regard to case: it keeps the static CSP off /App and
-// /W/x as well, so the proxy has to run there too (MIS_CASED_PREFIX, #376); /account/messages
-// spells both of its segments that way, since /account/Messages loses the static policy too. A
-// prefix followed by `/:path*` matches on its own as well as with a path under it.
+// Next compiles each matcher to a case-sensitive regular expression, so the docs and integrations
+// entries match only paths that contain an uppercase letter, and correctly cased docs and
+// integration pages never invoke the proxy. "/@" is followed by a pattern rather than `:path*`,
+// which repeats only after a slash. Every other entry spells its prefix with one character class
+// per letter ([Aa][Pp][Pp] for /app), because next.config.ts matches headers without regard to
+// case: it keeps the static CSP off /App and /W/x as well, so the proxy has to run there too
+// (MIS_CASED_PREFIX, #376); /account/messages spells both of its segments that way, since
+// /account/Messages loses the static policy too. A prefix followed by `/:path*` matches on its own
+// as well as with a path under it.
 export const config = {
   matcher: [
     "/([Aa][Pp][Pp])/:path*",
@@ -366,6 +380,7 @@ export const config = {
     "/([Aa][Uu][Tt][Hh])/:path*",
     "/([Uu][Nn][Ss][Uu][Bb][Ss][Cc][Rr][Ii][Bb][Ee])",
     "/docs/:path(.*[A-Z].*)",
+    "/integrations/:path(.*[A-Z].*)",
     "/@:path(.*)",
     "/([Pp])/:path*",
     "/([Ss][Uu][Pp][Ee][Rr]-[Aa][Dd][Mm][Ii][Nn])/:path*",

@@ -165,8 +165,8 @@ ownerTest.describe("webhook setup panel", () => {
         ),
       ).toBeVisible();
       // One webhook per project of the simulated group, each listed once, none of which has sent a
-      // delivery yet. The consent's reconnect mints a new grant, and only its account's projects
-      // get a webhook.
+      // delivery yet. The consent's reconnect keeps the grant's group (#529), so its projects are
+      // the ones that get a webhook.
       const projects = panel(page).getByRole("list", { name: "Projects" }).getByRole("listitem");
       await expect(projects).toHaveCount(3);
       for (const name of ["api", "docs", "web"]) {

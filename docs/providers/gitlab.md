@@ -2,7 +2,7 @@
 
 Provider id: `gitlab`. Verification: documentation only. Docs checked 2026-11-05; webhooks checked 2026-11-16.
 
-StackDash reads GitLab.com compute minutes, storage, and plan, plus pipelines, deployments, releases, and merged merge requests. It asks for the read-only `read_api` and `read_user` scopes. Project webhooks push the same activity as it happens: set up by hand they keep StackDash read-only, and automatic setup is an opt-in that adds the `api` scope (see [Webhooks](#webhooks)).
+StackDash reads GitLab.com compute minutes, storage, and plan, plus pipelines, deployments, releases, and merged merge requests. It asks for the read-only `read_api` and `read_user` scopes. Project webhooks push the same activity as it happens: set up by hand they keep StackDash read-only, and automatic setup is an opt-in that adds the `api` scope.
 
 **Not yet confirmed with a real account.** Registering the OAuth application on GitLab.com is deferred, so everything below comes from GitLab's official documentation and was checked on 2026-11-05. The adapter is tested against sample responses copied from that documentation, not recorded traffic. Every claim that a real account still has to confirm is in [Unverified](#unverified). Until then, try GitLab locally with the simulator (`STACKDASH_SIMULATE_PROVIDERS=1`).
 

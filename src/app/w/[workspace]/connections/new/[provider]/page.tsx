@@ -6,6 +6,7 @@ import { Suspense } from "react";
 import { PageSkeleton } from "@/components/app/page-skeleton";
 import { PageHeader } from "@/components/app/page-header";
 import { FeedbackBanner } from "@/components/connections/feedback-banner";
+import { PermissionDetails } from "@/components/connections/permission-details";
 import { SimulatedBadge } from "@/components/connections/simulated-badge";
 import { LockIcon } from "@/components/icons";
 import { buttonClass } from "@/components/ui/button";
@@ -127,23 +128,7 @@ async function ConnectProviderContent({
         <ul className="divide-y divide-line">
           {permissions.map((permission) => (
             <li key={permission.scope} className="px-6 py-4 text-sm">
-              <div className="flex flex-wrap items-center gap-2">
-                <code className="font-mono text-xs">{permission.scope}</code>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                    permission.access === "full" ? "border-warning/50 text-warning" : "border-line-strong text-muted"
-                  }`}
-                >
-                  {permission.access === "full" ? "Full access" : "Read"}
-                </span>
-              </div>
-              <p className="mt-2 leading-6">{permission.description}</p>
-              {permission.access === "full" ? (
-                <p className="mt-2 leading-6 text-muted">
-                  <span className="font-medium text-foreground">Why full access: </span>
-                  {permission.fullAccessReason}
-                </p>
-              ) : null}
+              <PermissionDetails permission={permission} />
             </li>
           ))}
         </ul>

@@ -1,8 +1,8 @@
 import Link from "next/link";
 
 import { Section } from "@/components/section";
-import { getDoc } from "@/lib/docs";
-import { site } from "@/lib/site";
+import { providerDoc } from "@/lib/docs";
+import { integrationsLink, site } from "@/lib/site";
 
 interface IntegrationGroup {
   stage: string;
@@ -92,13 +92,6 @@ const spendAvailability: readonly SpendAvailability[] = [
   },
 ];
 
-// Fails the build, not a visitor, when a provider page the list links to is renamed or removed.
-function providerDocHref(slug: string): string {
-  const doc = getDoc(["providers", slug]);
-  if (!doc) throw new Error(`docs/providers/${slug}.md is missing: the integrations section links to it`);
-  return doc.href;
-}
-
 // Order from the OAuth research on issue #11. The first group is every adapter built so far and
 // connects through OAuth. The planned group is ElevenLabs, which returns with a restricted API key
 // (#49). The last group waits because its usage data needs an admin key or partner approval, and
@@ -166,6 +159,14 @@ export function Integrations() {
           </section>
         ))}
       </div>
+      <p className="mt-6 text-sm">
+        <Link
+          href={integrationsLink.href}
+          className="inline-flex min-h-6 items-center underline decoration-line-strong underline-offset-4 transition-colors hover:text-accent"
+        >
+          Browse all integrations
+        </Link>
+      </p>
 
       <p className="mt-8 max-w-3xl rounded-xl border border-line bg-panel/60 px-5 py-4 text-sm leading-6 text-muted">
         <span className="font-medium text-foreground">Not yet tried with real accounts.</span> Every integration
@@ -186,7 +187,7 @@ export function Integrations() {
             <div key={row.provider} className="grid gap-1 px-5 py-4 sm:grid-cols-[10rem_1fr] sm:gap-4">
               <dt className="text-sm font-medium">
                 <Link
-                  href={providerDocHref(row.docSlug)}
+                  href={providerDoc(row.docSlug).href}
                   className="inline-flex min-h-6 items-center underline decoration-line-strong underline-offset-4 transition-colors hover:text-accent"
                 >
                   {row.provider}

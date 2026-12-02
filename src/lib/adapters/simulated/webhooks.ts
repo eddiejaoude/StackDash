@@ -39,8 +39,11 @@ const removeNothing = async () => {};
 
 /**
  * A twin's copy of the live adapter's per-connection setup: automatic setup mints ids in this
- * process, asks for the simulated write scope where the live one asks for write access, and for a
+ * process, asks for the simulated write scope where the live one asks for write access, keeps the
+ * live limit on the accounts a connection may include (`accounts`, Polar's "one"), and for a
  * per-source setup lists the sources `sources` gives for the credential and the included accounts.
+ * The limit holds after the write access consent because a simulated reconnect keeps its grant's
+ * accounts (#529).
  */
 export function simulatedConnectionSetup(
   provider: LiveProviderId,
@@ -49,13 +52,25 @@ export function simulatedConnectionSetup(
 ): ConnectionWebhookSetup {
   const extraPermissions = (live.automatic?.extraPermissions.length ?? 0) > 0 ? [simulatedWritePermission(provider)] : [];
   if (live.secretSource === "provider") {
-    return live.automatic === undefined
-      ? live
-      : { ...live, automatic: { extraPermissions, create: mintWithProviderSecret, remove: removeNothing } };
+    if (live.automatic === undefined) return live;
+    const { accounts } = live.automatic;
+    return {
+      ...live,
+      automatic: { extraPermissions, ...(accounts === undefined ? {} : { accounts }), create: mintWithProviderSecret, remove: removeNothing },
+    };
   }
   if (live.automatic === undefined) return live;
   if (live.automatic.per !== "source") {
-    return { ...live, automatic: { extraPermissions, create: async () => ({ webhookId: newWebhookId() }), remove: removeNothing } };
+    const { accounts } = live.automatic;
+    return {
+      ...live,
+      automatic: {
+        extraPermissions,
+        ...(accounts === undefined ? {} : { accounts }),
+        create: async () => ({ webhookId: newWebhookId() }),
+        remove: removeNothing,
+      },
+    };
   }
   return {
     ...live,

@@ -16,6 +16,7 @@ import {
   unit,
   utcDayStart,
   utcMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -180,6 +181,7 @@ function eventsInSlot(accountId: string, slot: number, volume: number): Activity
 export const vercelProfile: SimulatedProfile = {
   real: vercelAdapter,
   accounts: (seed) => [{ externalId: `team_sim${seed}`, displayName: "Example team", kind: "team" }],
+  seedOfAccount: seedAfter("team_sim"),
   metrics,
   eventsInSlot,
 };
