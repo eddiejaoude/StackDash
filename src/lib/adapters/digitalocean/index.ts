@@ -297,9 +297,11 @@ type Backfill = NonNullable<Cursor["backfill"]>;
 // fit here, and nothing else reaches a URL path.
 const TEAM_ID = /^[A-Za-z0-9-]{1,64}$/;
 
+// Cuts by UTF-16 unit, so a cut through a character outside the Basic Multilingual Plane (an emoji
+// in a resource's name) drops its leading half: a lone surrogate is not valid Unicode text.
 function clip(text: string, max: number): string {
   const trimmed = text.trim();
-  return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+  return trimmed.length > max ? `${trimmed.slice(0, max).replace(/[\uD800-\uDBFF]$/, "")}…` : trimmed;
 }
 
 function startOfUtcDay(ms: number): number {

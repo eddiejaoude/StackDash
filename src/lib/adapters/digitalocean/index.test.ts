@@ -1114,6 +1114,12 @@ describe("SKU names", () => {
     expect(labels("A".repeat(60), [{ amount: "1.00", description: "web-1" }])).toEqual([`Daily spend on web-1, SKU ${"A".repeat(40)}…`]);
   });
 
+  it("cuts a description on a whole character when an emoji sits at the cut (boundary)", () => {
+    // The name keeps at most 84 UTF-16 units beside ", SKU 1-DO-DROP-0109": the 84th is the emoji's first half.
+    const metrics = skuSpendMetrics(points("1-DO-DROP-0109", [{ amount: "1.00", description: `${"x".repeat(83)}😀 web-1` }]), DAY, TEAM, NOW);
+    expect(metrics.map((item) => item.label)).toEqual([`Daily spend on ${"x".repeat(83)}…, SKU 1-DO-DROP-0109`]);
+  });
+
   it("gives each label back as the chart's title and the SKU id, even when a description holds the separator", () => {
     const metrics = skuSpendMetrics(
       [
