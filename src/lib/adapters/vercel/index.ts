@@ -27,6 +27,7 @@ import {
   type WebhookVerification,
 } from "../types";
 import {
+  ApiErrorSchema,
   BillingChargesSchema,
   chargeCategories,
   deploymentWebhookTypes,
@@ -282,10 +283,53 @@ function billingDateOfCharge(charge: BillingCharge): string | null {
   return start.midnight && end.midnight && end.date === isoDate(utcDayStartMs(start.date) + DAY_MS) ? start.date : null;
 }
 
-/** One billing read over `[from, to)`, its JSONL lines parsed by `fetchJson` like any JSON body. */
-function readCharges(scope: VercelScope, input: SyncInput, ctx: OAuthContext, from: Date, to: Date): Promise<BillingCharge[]> {
+/**
+ * A `404` from the billing charges endpoint, which Vercel documents as "the endpoint is not enabled
+ * for this team, or no billing costs exist for it in the requested range": one response for both,
+ * with no body schema or error code that tells them apart (List FOCUS billing charges and the
+ * OpenAPI spec, checked 2026-12-02). `errorCode` is the body's `error.code` when it carries one,
+ * read for the log line only, so live syncs can show whether the two cases differ in practice
+ * (docs/providers/vercel.md, Unverified).
+ */
+type ChargesNotFound = Readonly<{ notFound: true; errorCode: string | undefined }>;
+
+/** The `error.code` of a Vercel error body, or undefined when the body is not JSON or carries none. */
+async function readApiErrorCode(response: Response): Promise<string | undefined> {
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+  const parsed = ApiErrorSchema.safeParse(body);
+  return parsed.success ? parsed.data.error.code : undefined;
+}
+
+/**
+ * One billing read over `[from, to)`, its JSONL lines parsed by `fetchJson` like any JSON body. A
+ * `404` is returned rather than thrown: what it means depends on what the other request answered.
+ */
+async function readCharges(
+  scope: VercelScope,
+  input: SyncInput,
+  ctx: OAuthContext,
+  from: Date,
+  to: Date,
+): Promise<BillingCharge[] | ChargesNotFound> {
   const url = apiUrl(CHARGES_PATH, scope, { from: from.toISOString(), to: to.toISOString() });
-  return fetchJson({ ...ctx, fetch: jsonLinesAsArray(ctx.fetch) }, url, { headers: authorization(input.credential) }, BillingChargesSchema);
+  let errorCode: string | undefined;
+  const capturingFetch: FetchLike = async (request, init) => {
+    const response = await ctx.fetch(request, init);
+    if (response.status === 404) errorCode = await readApiErrorCode(response.clone());
+    return response;
+  };
+  try {
+    return await fetchJson({ ...ctx, fetch: jsonLinesAsArray(capturingFetch) }, url, { headers: authorization(input.credential) }, BillingChargesSchema);
+  } catch (error) {
+    if (error instanceof InvalidResponseError && error.status === 404) return { notFound: true, errorCode };
+    throw error;
+  }
 }
 
 /** The USD rows; anything else is never summed as dollars (the schema enum is USD only). */
@@ -393,7 +437,8 @@ function dailyTotals(days: BillingDays, fromDate: string, toDate: string, base: 
 /**
  * The days before the month, read on an account's first sync only: `[backfillFrom, monthStart)`.
  * Null when Vercel refuses it or answers with something a retry cannot change, which leaves those
- * days out and keeps the month that was read.
+ * days out and keeps the month that was read. A `404` is returned as it came, for `syncBilling`
+ * to read against what the month request answered.
  */
 async function readEarlierCharges(
   scope: VercelScope,
@@ -401,13 +446,10 @@ async function readEarlierCharges(
   ctx: OAuthContext,
   from: Date,
   to: Date,
-): Promise<BillingCharge[] | null> {
+): Promise<BillingCharge[] | ChargesNotFound | null> {
   try {
     return await readCharges(scope, input, ctx, from, to);
   } catch (error) {
-    // Documented as "no billing costs exist for it in the requested range". The month request
-    // just succeeded for the same team, so the endpoint is enabled: every earlier day is 0.
-    if (error instanceof InvalidResponseError && error.status === 404) return [];
     if (error instanceof PermissionMissingError) {
       ctx.logger.warn("vercel.billing.backfill_refused", { status: error.status });
       return null;
@@ -459,9 +501,9 @@ async function syncBilling(
   const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
 
-  let charges: BillingCharge[];
+  let month: BillingCharge[] | ChargesNotFound;
   try {
-    charges = usdCharges(await readCharges(scope, input, ctx, from, to), ctx);
+    month = await readCharges(scope, input, ctx, from, to);
   } catch (error) {
     // Hobby plans and installers outside the billing roles get 403 here.
     if (error instanceof PermissionMissingError) {
@@ -472,6 +514,24 @@ async function syncBilling(
       });
     }
     throw error;
+  }
+
+  // A `404` cannot say whether the endpoint is not enabled for the team or no costs exist in the
+  // month so far (ChargesNotFound). StackDash chooses to read it as no costs, a month to date of 0,
+  // because failing the sync would drop the deployments too (#729). A team whose endpoint is not
+  // enabled therefore reads as 0 as well, with no partial error: that is unverified
+  // (docs/providers/vercel.md, Unverified), so it is logged on every sync that gets it.
+  const monthAnswered = Array.isArray(month);
+  let charges: BillingCharge[] = [];
+  if (Array.isArray(month)) {
+    charges = usdCharges(month, ctx);
+  } else {
+    ctx.logger.warn("vercel.billing.month_not_found", {
+      status: 404,
+      errorCode: month.errorCode,
+      from: from.toISOString(),
+      to: to.toISOString(),
+    });
   }
 
   // A row belongs to the month when its billing day starts in it: the previous month's last
@@ -518,18 +578,36 @@ async function syncBilling(
   });
   if (input.backfillFrom === undefined) return metrics;
 
+  const backfillStart = new Date(utcDayStartMs(input.backfillFrom));
+  const earlier = backfillStart < from ? await readEarlierCharges(scope, input, ctx, backfillStart, from) : undefined;
+  // A past day is stored once and never corrected, so a `404` reads as days of 0 only when the
+  // other request answered 200: that answer shows the endpoint is enabled for the team, which
+  // leaves "no costs" as the only meaning of the `404`. With the month a `404`, the past days
+  // need the request for the days before it to answer 200; otherwise, or when no earlier request was
+  // needed because every past day is in this month, no past day is stated.
+  if (!monthAnswered && !Array.isArray(earlier)) {
+    if (earlier !== null && earlier !== undefined) {
+      ctx.logger.warn("vercel.billing.backfill_not_found", {
+        status: 404,
+        errorCode: earlier.errorCode,
+        from: backfillStart.toISOString(),
+        to: from.toISOString(),
+      });
+    }
+    return metrics;
+  }
+
   const monthDate = isoDate(from.getTime());
   const today = isoDate(now.getTime());
   const days: BillingDays = { byDate: new Map(), irregular: [] };
   const pastMonthFrom = input.backfillFrom > monthDate ? input.backfillFrom : monthDate;
   fileByDate(days, monthCharges, pastMonthFrom, today);
   let pastFrom = input.backfillFrom;
-  const backfillStart = new Date(utcDayStartMs(input.backfillFrom));
-  if (backfillStart < from) {
-    const earlier = await readEarlierCharges(scope, input, ctx, backfillStart, from);
-    if (earlier === null) pastFrom = pastMonthFrom;
-    else fileByDate(days, usdCharges(earlier, ctx), input.backfillFrom, monthDate);
-  }
+  if (earlier === null) pastFrom = pastMonthFrom;
+  else if (Array.isArray(earlier)) fileByDate(days, usdCharges(earlier, ctx), input.backfillFrom, monthDate);
+  // Otherwise either no earlier request was needed (nothing to file), or the earlier range answered
+  // 404 after the month request answered 200 for the same team, so the endpoint is enabled: every
+  // earlier day is 0.
   metrics.push(...dailyTotals(days, pastFrom, today, base, ctx));
   return metrics;
 }
