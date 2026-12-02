@@ -57,7 +57,7 @@ Settings that must match the code:
 - **Request user authorization (OAuth) during installation**: unchecked (it disables the setup URL; StackDash runs the user authorization itself, with PKCE).
 - **Expire user authorization tokens**: checked. **Enable Device Flow**: unchecked.
 - **Webhook**: **Active** checked. **Webhook URL**: `<SITE_URL>/api/webhooks/github`. **Webhook secret**: a long random value, also set as `GITHUB_APP_WEBHOOK_SECRET`. An instance GitHub cannot reach (local development) leaves it unchecked: the hourly sync still brings pull requests, issues, and releases, but single star events never arrive, and an uninstall or suspension is noticed on the next failed sync.
-- **Permissions**: Repository, Metadata: Read-only. Repository, Issues: Read-only. Repository, Pull requests: Read-only. Organization, Administration: Read-only. Account, Plan: Read-only. Everything else: No access, Contents included (it also reads code; releases come from the events feed instead).
+- **Permissions**: Repository, Metadata: Read-only. Repository, Issues: Read-only. Repository, Pull requests: Read-only. Organization, Administration: Read-only. Account, Plan: Read-only. Everything else: No access. That includes Contents (it also reads code; releases come from the events feed instead) and Organization, Members (the check that only an account's owner connects it reads the user's own memberships, which needs no permission).
 - **Subscribe to events**: Issues, Pull request, Star. Leave Release unchecked: it needs Contents read. Installation and authorization events reach every GitHub App without a box.
 - **Where can this GitHub App be installed?**: **Any account** for hosted StackDash or a shared install; **Only on this account** for a single-user self-host.
 

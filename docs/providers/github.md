@@ -8,13 +8,13 @@ StackDash reads your GitHub billing usage by product, including Actions minutes,
 
 **Go.** A GitHub App with five read-only permissions covers everything StackDash reads: billing usage by product and SKU (Actions minutes, storage, Copilot, and every other metered product), star counts, new forks, merged pull requests, opened issues, and published releases. Organization data uses short-lived installation access tokens. Personal account billing is only readable with a user access token, so a personal account connection keeps the user's refresh token.
 
-The limits a user can trip on: billing needs the enhanced billing platform, so an account still on legacy billing gets stars, forks, and activity but no spend. An organization install needs an organization owner; a member's install becomes a request the owner approves. Only the first 100 repositories of an installation are read. Enterprise accounts are out of scope. Since 2026-06-01 every Copilot plan is billed in GitHub AI Credits, not premium requests ([changelog](https://github.blog/changelog/2026-06-01-updates-to-github-copilot-billing-and-plans/)); premium requests now only apply to Copilot Pro and Pro+ annual plans that stayed on legacy billing. So StackDash reads `GET /organizations/{org}/settings/billing/ai_credit/usage` for Copilot spend, and `premium_request/usage` only for a month with no AI credit rows.
+The limits a user can trip on: billing needs the enhanced billing platform, so an account still on legacy billing gets stars, forks, and activity but no spend. An organization install needs an organization owner; a member's install becomes a request the owner approves. Connecting needs the account's owner too: an organization owner, or the personal account itself. Only the first 100 repositories of an installation are read. Enterprise accounts are out of scope. Since 2026-06-01 every Copilot plan is billed in GitHub AI Credits, not premium requests ([changelog](https://github.blog/changelog/2026-06-01-updates-to-github-copilot-billing-and-plans/)); premium requests now only apply to Copilot Pro and Pro+ annual plans that stayed on legacy billing. So StackDash reads `GET /organizations/{org}/settings/billing/ai_credit/usage` for Copilot spend, and `premium_request/usage` only for a month with no AI credit rows.
 
 Releases come from each repository's events feed, which needs only Metadata read. The `release` webhook and the release list need Contents read, which also reads every covered repository's code, and an installer cannot leave out one permission ("Choosing permissions for a GitHub App": they "see and grant the repository and organization permissions that the app requested"). So StackDash does not ask for it, and releases reach the timeline within about an hour, or up to about 7 hours when GitHub's feed lags. Pull requests read and Issues read are optional for an installation made before they were added: it keeps syncing billing, stars, forks, and releases, and the connection lists the permissions it lacks until the owner accepts them on GitHub.
 
 ## Connection
 
-GitHub App, installed on a user or organization account, plus a one-time user authorization (web application flow) that proves the installing user owns the installation.
+GitHub App, installed on a user or organization account, plus a one-time user authorization (web application flow) that proves the authorizing user owns the installation's account: an active owner of the organization, or the personal account itself.
 
 | Item | Value |
 |---|---|
@@ -38,7 +38,7 @@ GitHub App, installed on a user or organization account, plus a one-time user au
 3. GitHub redirects to the setup URL with `installation_id`. In practice it also sends `setup_action` (`install` or `update`) and the `state`, but `setup_action` is not in the official docs (see Unverified).
 4. **Never trust `installation_id` from the query string.** The setup URL docs warn that it can be spoofed and say to generate a user access token and check that the installation belongs to that user. So the callback does not save anything yet. It starts the web application flow below.
 
-If an organization member without owner rights installs, GitHub sends the owner a request instead of installing ([requesting a GitHub App](https://docs.github.com/en/apps/using-github-apps/requesting-a-github-app-from-your-organization-owner)). The callback then shows "Waiting for an organization owner to approve the StackDash GitHub App" and creates no connection. Whether the redirect carries `setup_action=request` and no `installation_id` is unverified.
+If an organization member without owner rights installs, GitHub sends the owner a request instead of installing ([requesting a GitHub App](https://docs.github.com/en/apps/using-github-apps/requesting-a-github-app-from-your-organization-owner)). The callback then shows "Waiting for an organization owner to approve the StackDash GitHub App" and creates no connection. Whether the redirect carries `setup_action=request` and no `installation_id` is unverified. Once the owner approves it, only an organization owner can connect the organization (see [User authorization](#user-authorization-verifies-the-installation)), so the message asks the member to have them connect it.
 
 ### User authorization (verifies the installation)
 
@@ -50,12 +50,16 @@ Exchange: `POST https://github.com/login/oauth/access_token` with `client_id`, `
 
 Then:
 
-1. `GET /user/installations` with the user token (`per_page=100`, at most 10 pages). StackDash rejects the connection unless the `installation_id` is in the list.
-2. `GET /app/installations/{installation_id}` with the app JWT, when listing the account and on every sync. StackDash reads `account.login`, `account.id`, `account.type` (`User` or `Organization`), `permissions`, and `suspended_at`.
-3. StackDash persists the connection: installation id, account id, login, and type. The account **id** is the stable key; logins can be renamed.
-4. Personal account (`account.type = User`): StackDash keeps the user refresh token, encrypted, because the user billing endpoints only accept user access tokens. Organization: the user token is not needed after step 1, so StackDash revokes it with `DELETE /applications/{client_id}/token` and keeps no working user token.
+1. `GET /user/installations` with the user token (`per_page=100`, at most 10 pages). StackDash rejects the connection unless the `installation_id` is in the list. The list holds every installation the user "has explicit permission (:read, :write, or :admin) to access", which includes one reached through a single repository the user collaborates on or sees as an organization member, so being in it does not make the user the account's owner.
+2. The user must own the installation's account, checked with the same user token before anything is stored:
+   - Organization (`account.type = Organization`): `GET /user/memberships/orgs` (`per_page=100`, at most 10 pages), the user's own memberships. The one whose `organization.id` is the installation's `account.id` must have `state` `active` and `role` `admin`, an organization owner. A member, a billing manager, a pending invitation, and an outside collaborator, who has no membership, are refused. The match is by id, because a login can be renamed.
+   - Personal account (`account.type = User`): `GET /user`, whose `id` must be the installation's `account.id`. A collaborator on one of the account's repositories is refused.
+   - A refused user gets the same answer as an `installation_id` missing from the list, so the answer never tells a made-up id from an installation the user can see. For the same reason the check runs before StackDash looks at whether the installation is suspended. The connections page says "Only an owner of that GitHub account can connect it, so nothing was saved" and asks the user to have an organization owner connect it, or to sign in to GitHub as the account's owner.
+3. `GET /app/installations/{installation_id}` with the app JWT, when listing the account and on every sync. StackDash reads `account.login`, `account.id`, `account.type` (`User` or `Organization`), `permissions`, and `suspended_at`.
+4. StackDash persists the connection: installation id, account id, login, and type. The account **id** is the stable key; logins can be renamed.
+5. Personal account (`account.type = User`): StackDash keeps the user refresh token, encrypted, because the user billing endpoints only accept user access tokens. Organization: the user token is not needed after step 2, so StackDash revokes it with `DELETE /applications/{client_id}/token` and keeps no working user token.
 
-A user access token only has permissions both the app and the user hold. For personal billing that is fine: the account holder can always read their own billing.
+A user access token only has permissions both the app and the user hold. For personal billing that is fine: the account holder can always read their own billing. Steps 1 and 2 need none: `GET /user/installations`, `GET /user/memberships/orgs`, and `GET /user` work with a user access token and no app permission. `GET /user/memberships/orgs/{org}` would answer for one organization, but it needs Organization "Members" read, which the app does not request (see [Permissions](#permissions)).
 
 ### Installation access tokens (every sync)
 
@@ -87,7 +91,7 @@ All read-only. Nothing in this list can write.
 
 The `star` webhook needs only Metadata read. `installation` and `github_app_authorization` deliveries reach every GitHub App without a permission.
 
-Not requested: Contents, Organization: Plan (personal billing uses Account: Plan read, above), Actions. `GET /installation/repositories` needs no permission beyond the installation token. Contents read would allow the `release` and `fork` webhooks and the release list, but it also reads every covered repository's code, so releases come from the events feed (Metadata read) and forks stay polled.
+Not requested: Contents, Organization: Members, Organization: Plan (personal billing uses Account: Plan read, above), Actions. `GET /installation/repositories` needs no permission beyond the installation token. Contents read would allow the `release` and `fork` webhooks and the release list, but it also reads every covered repository's code, so releases come from the events feed (Metadata read) and forks stay polled. Members read would allow `GET /user/memberships/orgs/{org}`, but it also reads the organization's members, teams, and outside collaborators, so the owner check at connect reads the user's own memberships with `GET /user/memberships/orgs`, which needs no permission (see [User authorization](#user-authorization-verifies-the-installation)).
 
 "Optional" means an installation without it still connects and syncs. Each sync checks the installation's permissions and reports the missing ones as partial errors, which the connection page lists as missing permissions until the account owner approves the app's new permissions on GitHub (GitHub asks the owners of every installation to review an app's added permissions); the next sync then clears them.
 
@@ -357,7 +361,7 @@ Every delivery for a repository names its account by `repository.owner.id`: an i
 
 - A personal account connection keeps the user's token, because personal billing accepts nothing else, and its external account is that user's own account id. The revocation kills the token, so the connection asks for a reconnect at once rather than when the next token refresh fails.
 - An organization connection revoked its user token right after connecting and syncs with installation tokens, which a revoked authorization does not touch. Its external account is the organization's id, and users and organizations share one account id space, so a user's revocation never matches it, which is right: it keeps working.
-- If someone other than its owner connected a personal installation (see Unverified), their revocation does not match it, and the connection asks for a reconnect when its next token refresh fails, as it did before webhooks.
+- Only the account itself can connect a personal installation (see [User authorization](#user-authorization-verifies-the-installation)), so the revoking user's id is the connection's external account. A connection someone else made before that check existed does not match their revocation, and asks for a reconnect when its next token refresh fails, as it did before webhooks.
 
 **Uninstall timing.** An uninstall is applied unless the connection's credential was saved after it (by a reconnect or a personal account's token refresh). Since a `deleted` delivery has no removal time, an uninstall of an old installation redelivered by hand after the account reinstalled the app would mark the new connection too; the reconnect it asks for restores it.
 
@@ -375,7 +379,7 @@ The connect screen lists each permission and what it can read before redirecting
 - The **private key** can mint tokens for every installation of the app. It never expires. Store it only in the server environment, never in the database or logs; rotate by adding a new key, deploying, then deleting the old one.
 - The **webhook secret** signs every installation's deliveries: anyone holding it can post events to every workspace's timeline and mark connections as needing a reconnect. Server environment only; rotate by changing it on the app registration and in the environment together.
 - Installation tokens default to every permission and repository the installation has. StackDash narrows `permissions` when minting (see [Installation access tokens](#installation-access-tokens-every-sync)), not repositories.
-- Org installs need an organization owner; the connect screen says so under Organization administration.
+- Org installs need an organization owner; the connect screen says so under Organization administration. Connecting one needs an owner too: a member, a billing manager, or an outside collaborator who sees the installation through one repository is refused, because the connection would read the whole organization's billing and every repository the installation covers (see [User authorization](#user-authorization-verifies-the-installation)).
 - **Private repository names** appear in the timeline titles of their events, which only the workspaces that connected that account can read. A verified delivery holds its parsed events, titles included, until the next job tick applies them, normally within a minute; the row then keeps the delivery id for 30 days to deduplicate redeliveries, with the events cleared (`webhook_deliveries.outcome`, set to null once applied). StackDash never logs the names: a failed repository read names the path template (`/repos/{owner}/{repo}/pulls`), never the repository, and webhook logs name only the provider, the delivery id, and the outcome.
 
 ## Limitations
@@ -406,7 +410,7 @@ Each deployment registers its own GitHub App, because the private key, client se
 5. Leave **Expire user authorization tokens** checked. Leave **Request user authorization (OAuth) during installation** unchecked (it disables the setup URL). Leave **Enable Device Flow** unchecked.
 6. **Setup URL**: `<SITE_URL>/api/connections/github/callback`. Check **Redirect on update**, so adding or removing repositories returns to StackDash.
 7. **Webhook**: check **Active**. **Webhook URL**: `<SITE_URL>/api/webhooks/github`. **Webhook secret**: a long random value (for example `openssl rand -hex 32`), the same value as `GITHUB_APP_WEBHOOK_SECRET`. GitHub Apps send JSON. SSL verification stays enabled. A local instance that GitHub cannot reach leaves the webhook inactive. Polling then still brings merged pull requests and opened issues within an hour and releases within about 7 hours, but single star events never arrive (they come only by webhook), and an uninstall, a suspension, or a revoked authorization is noticed on the next failed sync instead of at once.
-8. **Permissions**: Repository, Metadata: Read-only (preselected). Repository, Issues: Read-only. Repository, Pull requests: Read-only. Organization, Administration: Read-only. Account, Plan: Read-only. Leave everything else at No access, Contents included. **Subscribe to events**: **Issues**, **Pull request**, and **Star** (`installation` and `github_app_authorization` need no box; **Release** needs Contents read, so it stays unchecked).
+8. **Permissions**: Repository, Metadata: Read-only (preselected). Repository, Issues: Read-only. Repository, Pull requests: Read-only. Organization, Administration: Read-only. Account, Plan: Read-only. Leave everything else at No access, Contents and Organization, Members included. **Subscribe to events**: **Issues**, **Pull request**, and **Star** (`installation` and `github_app_authorization` need no box; **Release** needs Contents read, so it stays unchecked).
 9. **Where can this GitHub App be installed?**: **Any account** for a shared deployment, **Only on this account** for a single-user self-host.
 10. **Create GitHub App**. On the settings page note the **App ID** and **Client ID**, click **Generate a new client secret**, and under **Private keys** click **Generate a private key** (downloads a PEM file).
 11. Set the environment variables:
@@ -473,6 +477,28 @@ Setup URL redirect after install (from documentation, not recorded; `setup_actio
     }
   ]
 }
+```
+
+`GET /user/memberships/orgs` (from documentation, not recorded; trimmed to one membership, its organization, and its user). GitHub's example lists a second membership with `"state": "pending"`, an invitation not yet accepted:
+
+```json
+[
+  {
+    "url": "https://api.github.com/orgs/octocat/memberships/defunkt",
+    "state": "active",
+    "role": "admin",
+    "organization_url": "https://api.github.com/orgs/octocat",
+    "direct_membership": true,
+    "organization": { "login": "github", "id": 1, "description": "A great organization" },
+    "user": { "login": "octocat", "id": 1, "type": "User", "site_admin": false }
+  }
+]
+```
+
+`GET /user` (from documentation, not recorded; trimmed):
+
+```json
+{ "login": "octocat", "id": 1, "type": "User", "site_admin": false }
 ```
 
 `GET /organizations/{org}/settings/billing/usage` (from documentation, not recorded):
@@ -727,7 +753,8 @@ Not yet confirmed with a test organization and a test personal account:
 - How long a star history read takes for a busy repository: not measured against the first sync's 20 second budget.
 - What `GET /repos/{owner}/{repo}/issues` answers for a repository with issues turned off (the list documents `404` and `422`, not `410`). StackDash treats `404` and `410` the same: no issues for that repository.
 - That every `installation` delivery carries `installation.account` (an enterprise installation may name no user or organization), and that `suspended_at` is set on `suspend`.
-- Whether someone other than a personal account's owner can authorize against its installation (`GET /user/installations` lists installations the user has "explicit permission" to). If so, their revoked authorization does not match the connection by `sender.id` (see [Webhooks](#webhooks)).
+- That `GET /user/memberships/orgs` with a user access token lists the user's membership in an organization the app is installed on, with its `state` and `role`. The reference says the list needs no permission, and a user token reaches every account the app is installed on, which the checked organization always is. Not yet run against a test organization with an owner, a member, and an outside collaborator. Were the organization left out, its owner would be refused: the check fails closed.
+- Whether an organization with SAML single sign-on lists its membership for a user without an active SAML session. If not, that owner is refused until they start one, which is GitHub's advice for organization resources a user cannot see after authorizing an app.
 - How long the events feed lags today. The REST page still says 30 seconds to 6 hours; GitHub's 2025 changelog says events would appear "almost immediately". StackDash reads back the documented 6 hours either way.
 - That an installation token with Metadata read lists a private repository's events, and that a private repository's `ReleaseEvent` carries the same release fields. The public half is checked (below).
 
@@ -735,7 +762,7 @@ Checked on a public repository on 2026-11-16: `GET /repos/vercel/next.js/events?
 
 ## Sources
 
-Checked 2026-10-31, except the webhook and activity pages, rechecked or first read 2026-11-16.
+Checked 2026-10-31, except the webhook and activity pages, rechecked or first read 2026-11-16, and the user and organization membership pages, first read 2026-12-02.
 
 - [REST API: billing usage](https://docs.github.com/en/rest/billing/usage)
 - [REST API: budgets](https://docs.github.com/en/rest/billing/budgets)
@@ -762,7 +789,7 @@ Checked 2026-10-31, except the webhook and activity pages, rechecked or first re
 - [Sharing your GitHub App (install URL and `state`)](https://docs.github.com/en/apps/sharing-github-apps/sharing-your-github-app)
 - [Requesting a GitHub App from your organization owner](https://docs.github.com/en/apps/using-github-apps/requesting-a-github-app-from-your-organization-owner)
 - [REST API: GitHub Apps](https://docs.github.com/en/rest/apps/apps)
-- [REST API: installations](https://docs.github.com/en/rest/apps/installations)
+- [REST API: installations](https://docs.github.com/en/rest/apps/installations); rechecked 2026-12-02: `GET /user/installations` lists every installation the user reaches through a repository they own, collaborate on, or reach through an organization membership, and needs no permission with a user access token
 - [REST API: OAuth authorizations (revoke grant and token)](https://docs.github.com/en/rest/apps/oauth-applications)
 - [Rate limits for the REST API](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 - [API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
@@ -770,7 +797,7 @@ Checked 2026-10-31, except the webhook and activity pages, rechecked or first re
 - [Webhook events and payloads](https://docs.github.com/en/webhooks/webhook-events-and-payloads) (2026-11-16): `pull_request` and `issues` need Pull requests and Issues read, `release` needs Contents read (not subscribed); `star` needs Metadata read; `installation` and `github_app_authorization` reach every app
 - [Best practices for using webhooks](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks) (2026-11-16): answer within 10 seconds, check the event and action, `X-GitHub-Delivery` against replays and kept on redelivery
 - [Handling failed webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries) (2026-11-16): GitHub does not redeliver on its own
-- [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) (2026-11-16): list pull requests (Pull requests), list repository issues (Issues), list repository events (Metadata), list releases (Contents, not used); rechecked 2026-12-01: get repository star history (Metadata)
+- [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) (2026-11-16): list pull requests (Pull requests), list repository issues (Issues), list repository events (Metadata), list releases (Contents, not used); rechecked 2026-12-01: get repository star history (Metadata); rechecked 2026-12-02: `GET /user/memberships/orgs/{org}` needs Organization "Members" read, while `GET /user/memberships/orgs` and `GET /user` are under no permission
 - [Choosing permissions for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app) (2026-11-16): an installer grants the permissions the app requested, all of them; an existing installation keeps its old permissions until the owner approves new ones
 - [REST API: pull requests](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests) (2026-11-16)
 - [REST API: issues](https://docs.github.com/en/rest/issues/issues#list-repository-issues) (2026-11-16)
@@ -779,3 +806,6 @@ Checked 2026-10-31, except the webhook and activity pages, rechecked or first re
 - [Changelog: upcoming changes to GitHub Events API payloads (2025-08-08)](https://github.blog/changelog/2025-08-08-upcoming-changes-to-github-events-api-payloads/) (2026-11-16): which payloads were trimmed
 - [REST API: create an installation access token](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) (2026-11-16): a token cannot be granted permissions the app was not granted
 - [octokit/webhooks payload examples](https://github.com/octokit/webhooks/tree/main/payload-examples/api.github.com) (2026-11-16): the example bodies the documentation is generated from, the source of the webhook fixtures
+- [REST API: organization members](https://docs.github.com/en/rest/orgs/members#list-organization-memberships-for-the-authenticated-user) (2026-12-02): "List organization memberships for the authenticated user" works with a user access token and "does not require any permissions"; "Get an organization membership for the authenticated user" needs Members read; a membership's `state` is `active` or `pending`, and its `role` is `admin`, `member`, or `billing_manager`
+- [REST API: users](https://docs.github.com/en/rest/users/users#get-the-authenticated-user) (2026-12-02): "Get the authenticated user" needs no permission with a user access token
+- [Authenticating with a GitHub App on behalf of a user](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user) (2026-12-02): a user token reaches only accounts the app is installed on, and an organization with SAML single sign-on can hide its resources until the user starts a SAML session
