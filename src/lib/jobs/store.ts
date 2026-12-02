@@ -17,7 +17,7 @@ import { log } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { purgeOrphanedObjects, purgeStagedAttachments } from "@/lib/support/attachment-store";
 import type { Json, Tables, TablesInsert, TablesUpdate } from "@/lib/supabase/database.types";
-import { readAllPages } from "@/lib/supabase/paging";
+import { foldByIdChunks, readAllPages } from "@/lib/supabase/paging";
 
 /*
  * Persistence for the job system (#44). The runner, scheduler, and retention job only talk to a
@@ -969,13 +969,21 @@ export function createSupabaseJobStore(): JobStore {
     },
 
     async clearSyncCursors(workspaceId, connectionIds) {
-      if (connectionIds.length === 0) return;
-      const { error } = await db
-        .from("external_accounts")
-        .update({ sync_cursor: null })
-        .eq("workspace_id", workspaceId)
-        .in("connection_id", [...connectionIds]);
-      if (error) throw failure("cursor reset", error);
+      // In lists of ID_FILTER_CHUNK_SIZE connections (#735), so no request outgrows the gateway's
+      // limit however many it is given. No connections send no request.
+      await foldByIdChunks<void, void>(
+        connectionIds,
+        async (ids) => {
+          const { error } = await db
+            .from("external_accounts")
+            .update({ sync_cursor: null })
+            .eq("workspace_id", workspaceId)
+            .in("connection_id", ids);
+          if (error) throw failure("cursor reset", error);
+        },
+        () => undefined,
+        undefined,
+      );
     },
 
     async markAlertsDispatched(workspaceId, at) {
