@@ -453,7 +453,7 @@ describe("sync", () => {
     });
   });
 
-  it("day rollover on Pro: one daily summary with an exact daily active user count over exactly 24 hours", async () => {
+  it("day rollover on Pro: one daily summary, an exact daily active user count over exactly 24 hours, and the day's logins", async () => {
     const now = new Date("2026-11-01T00:20:00Z");
     const api = fakeApi({
       organization: () => Response.json(organizationPro),
@@ -511,6 +511,19 @@ describe("sync", () => {
       retrievedAt: now,
       provenance: { source: "provider_api", endpoint: "GET /v1/projects/{ref}/analytics/endpoints/logs" },
     });
+    // The day's logins from the counts fixture: 100 counted before its last window and 42 in it. Read
+    // on the day after it, so it is that day's live reading, with no forDate.
+    expect(result.metrics.find((metric) => metric.metricKey === "supabase.auth.logins")).toEqual({
+      kind: "usage",
+      metricKey: "supabase.auth.logins",
+      label: "Daily logins",
+      value: 142,
+      unit: "logins",
+      timeframe: { type: "period", start: new Date("2026-10-31T00:00:00Z"), end: new Date("2026-11-01T00:00:00Z") },
+      externalAccountId: REF,
+      retrievedAt: now,
+      provenance: { source: "provider_api", endpoint: "GET /v1/projects/{ref}/analytics/endpoints/logs" },
+    });
     expect(result.metrics.map((metric) => metric.metricKey)).toEqual([
       "supabase.plan.audit_log_retention",
       "supabase.plan.log_retention",
@@ -518,6 +531,7 @@ describe("sync", () => {
       "supabase.plan.disk_size",
       "supabase.plan.monthly_active_users",
       "supabase.auth.daily_active_users",
+      "supabase.auth.logins",
     ]);
 
     expect(parsedCursor(result)).toEqual({
@@ -526,6 +540,34 @@ describe("sync", () => {
       day: { date: "2026-11-01", complete: true, logins: 42, logouts: 7, signups: 3, deletedUsers: 1 },
       health: "unhealthy",
     });
+  });
+
+  it("day rollover on Free: the day's logins from the counts fixture, and no daily active users", async () => {
+    const now = new Date("2026-11-01T00:20:00Z");
+    const api = fakeApi({ signups: emptyLogs });
+    const cursor = JSON.stringify({
+      v: 1,
+      windowEnd: "2026-10-31T23:45:00Z",
+      day: { date: "2026-10-31", complete: true, logins: 100, logouts: 10, signups: 5, deletedUsers: 2 },
+    });
+    const result = await supabaseAdapter.sync({ credential, externalAccountId: REF, cursor }, contextFor(api.fetch, now));
+    expectValid(result);
+
+    expect(api.logsRequests("activeUsers")).toEqual([]);
+    expect(result.metrics.filter((metric) => metric.kind === "usage")).toEqual([
+      {
+        kind: "usage",
+        metricKey: "supabase.auth.logins",
+        label: "Daily logins",
+        value: 142,
+        unit: "logins",
+        timeframe: { type: "period", start: new Date("2026-10-31T00:00:00Z"), end: new Date("2026-11-01T00:00:00Z") },
+        externalAccountId: REF,
+        retrievedAt: now,
+        provenance: { source: "provider_api", endpoint: "GET /v1/projects/{ref}/analytics/endpoints/logs" },
+      },
+    ]);
+    expect(checkSyncResult(supabaseAdapter, REF, result, { now })).toEqual([]);
   });
 
   it("24h window rule and pagination cap: windows split at UTC midnight, never over 24 hours, at most 8 per sync", async () => {
@@ -559,7 +601,47 @@ describe("sync", () => {
     expect(summaries[0]?.body).toContain("Partial day");
     expect(summaries[1]?.body).not.toContain("Partial day");
     expect(result.metrics.filter((metric) => metric.metricKey === "supabase.auth.daily_active_users")).toHaveLength(8);
+    // Each complete day finished late is stated for the day after it, as the sync on that day would
+    // have stored it; the partial first day has no logins reading.
+    const logins = result.metrics.filter((metric) => metric.metricKey === "supabase.auth.logins");
+    expect(logins.map((metric) => metric.forDate)).toEqual(["22", "23", "24", "25", "26", "27", "28"].map((day) => `2026-10-${day}`));
+    expect(logins[0]?.timeframe).toEqual({ type: "period", start: new Date("2026-10-21T00:00:00Z"), end: new Date("2026-10-22T00:00:00Z") });
     expect(parsedCursor(result)).toEqual({ v: 1, windowEnd: "2026-10-28T00:00:00Z", health: "healthy" });
+  });
+
+  it("states a late day's logins back to 62 days before the sync and no earlier, so the batch stays valid (boundary: backfillFrom)", async () => {
+    const entitlementsLongRetention = {
+      entitlements: entitlementsPro.entitlements.map((entitlement) =>
+        entitlement.feature.key === "security.audit_logs_days"
+          ? { ...entitlement, config: { ...entitlement.config, value: 90 } }
+          : entitlement,
+      ),
+    };
+    const api = fakeApi({
+      organization: () => Response.json(organizationTeam),
+      entitlements: () => Response.json(entitlementsLongRetention),
+      signups: emptyLogs,
+    });
+    // 2026-08-30 is 62 days before NOW_FREE, the first day a finished day may be stated for. The
+    // complete 2026-08-28 would be stated for 2026-08-29, a day before that, so it has no reading.
+    const cursor = JSON.stringify({
+      v: 1,
+      windowEnd: "2026-08-28T23:45:00Z",
+      day: { date: "2026-08-28", complete: true, logins: 5, logouts: 0, signups: 0, deletedUsers: 0 },
+    });
+    const result = await supabaseAdapter.sync({ credential, externalAccountId: REF, cursor }, contextFor(api.fetch, NOW_FREE));
+    expectValid(result);
+
+    const logins = result.metrics.filter((metric) => metric.metricKey === "supabase.auth.logins");
+    expect(logins.map((metric) => metric.forDate)).toEqual([
+      "2026-08-30",
+      "2026-08-31",
+      "2026-09-01",
+      "2026-09-02",
+      "2026-09-03",
+      "2026-09-04",
+      "2026-09-05",
+    ]);
   });
 
   it("Free gap past retention: skips to the retained hour, finishes the earlier day as partial, daily active users unavailable", async () => {
@@ -588,6 +670,8 @@ describe("sync", () => {
       }),
     ]);
     expect(result.metrics.some((metric) => metric.metricKey === "supabase.auth.daily_active_users")).toBe(false);
+    // The day is partial, so its count is short: no logins reading rather than a smaller one.
+    expect(result.metrics.some((metric) => metric.metricKey === "supabase.auth.logins")).toBe(false);
     expect(parsedCursor(result)).toMatchObject({ day: { date: "2026-10-31", complete: false } });
   });
 

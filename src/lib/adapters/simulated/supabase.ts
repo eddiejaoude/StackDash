@@ -5,6 +5,7 @@ import {
   DAILY_ACTIVE_USERS_METRIC_KEY,
   ENTITLEMENT_ALLOWANCES,
   eventTypes,
+  LOGINS_METRIC_KEY,
   PRICING_PAGE_LIMITS,
   PRICING_SOURCE,
   supabaseAdapter,
@@ -31,7 +32,7 @@ import {
  * Signups trickle in a few an hour (about 50 on a weekday on the main project, 40 percent fewer on
  * weekends, #166) from a few hundred daily active users, a daily auth summary for the day before
  * lands at UTC midnight, and now and then a service is unhealthy for a few minutes. Plan limits use
- * the real adapter's allowance keys, and daily active users its metric key.
+ * the real adapter's allowance keys, and daily active users and logins its metric keys.
  */
 
 type SupabaseTypeId = (typeof eventTypes)[number]["id"];
@@ -45,6 +46,7 @@ const PROJECTS = [
 ] as const;
 const SERVICES = ["auth", "db", "rest", "storage", "realtime"] as const;
 const ENTITLEMENTS_ENDPOINT = "GET /v1/organizations/{slug}/entitlements";
+const LOGS_ENDPOINT = "/v1/projects/{ref}/analytics/endpoints/logs";
 
 // Simulated Pro plan values for the entitlement keys the real adapter reads.
 const ENTITLEMENT_VALUES: Readonly<Record<string, Readonly<{ value: number; unit: string }>>> = {
@@ -86,15 +88,26 @@ function dailyActiveUsers(accountId: string, dayStartMs: number): number {
   return between(150, 450, accountId, "active-users", dayStartMs);
 }
 
-// One summary a day, as the real adapter reports it. A calendar event, so it reads the same at any
-// volume (#383): it counts the default volume's signups, in step with the metrics, which do not scale.
-function dailySummary(accountId: string, dayStartMs: number): ActivityEvent {
+// The default volume's signups of one UTC day: the daily summary and the logins reading are calendar
+// figures, so they read the same at any volume (#383), in step with the metrics, which do not scale.
+function signupsOfDay(accountId: string, dayStartMs: number): number {
   const firstSlot = dayStartMs / SLOT_MS;
   let signups = 0;
   for (let slot = firstSlot; slot < firstSlot + DAY_MS / SLOT_MS; slot += 1) {
     signups += signupsInSlot(accountId, slot, DEFAULT_EVENT_VOLUME);
   }
-  const logins = signups + 2 * dailyActiveUsers(accountId, dayStartMs);
+  return signups;
+}
+
+// Every new user logs in once, and each active user about twice.
+function loginsOfDay(accountId: string, dayStartMs: number, signups: number): number {
+  return signups + 2 * dailyActiveUsers(accountId, dayStartMs);
+}
+
+// One summary a day, as the real adapter reports it.
+function dailySummary(accountId: string, dayStartMs: number): ActivityEvent {
+  const signups = signupsOfDay(accountId, dayStartMs);
+  const logins = loginsOfDay(accountId, dayStartMs, signups);
   const logouts = Math.floor(logins / 4);
   const deletedUsers = between(0, 3, accountId, "deleted", dayStartMs);
   const date = new Date(dayStartMs).toISOString().slice(0, 10);
@@ -193,7 +206,18 @@ function metrics(accountId: string, at: Date): AdapterMetric[] {
     value: dailyActiveUsers(accountId, yesterday),
     unit: "users",
     timeframe: { type: "period", start: new Date(yesterday), end: new Date(yesterday + DAY_MS) },
-    provenance: { source: "provider_api", endpoint: simulatedEndpoint("supabase", "/v1/projects/{ref}/analytics/endpoints/logs") },
+    provenance: { source: "provider_api", endpoint: simulatedEndpoint("supabase", LOGS_ENDPOINT) },
+  });
+  // The same count as yesterday's daily summary, as the real adapter reads both from one tally.
+  result.push({
+    ...base,
+    kind: "usage",
+    metricKey: LOGINS_METRIC_KEY,
+    label: "Daily logins",
+    value: loginsOfDay(accountId, yesterday, signupsOfDay(accountId, yesterday)),
+    unit: "logins",
+    timeframe: { type: "period", start: new Date(yesterday), end: new Date(yesterday + DAY_MS) },
+    provenance: { source: "provider_api", endpoint: simulatedEndpoint("supabase", LOGS_ENDPOINT) },
   });
   return result;
 }

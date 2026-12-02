@@ -222,6 +222,7 @@ The changelog's examples filter on `source_name`, while the current query guide 
 - Distinct users do not add up. An exact daily active user count needs one query over the whole UTC day (`00:00:00Z` to the next `00:00:00Z`, exactly 24 hours), run after the day ends and while that day is still retained.
 - That works when `security.audit_logs_days` is at least 1 (Pro: 7 days, Team: 28 days). StackDash runs the query when the day's last window closes and stores the result as `supabase.auth.daily_active_users` (unit `users`, the UTC day as the period).
 - On the Free plan, auth audit logs are kept for 1 hour, so no full-day query is possible. Summing hourly distinct counts overstates the figure, and keeping ids to deduplicate breaks the privacy rule. On Free, StackDash stores no daily active users and the daily summary says why ("Supabase keeps auth logs for 1 hour on the Free plan."). Logins and signups are shown as normal. When the audit retention cannot be read, StackDash does the same and says it could not read how long the organization keeps auth logs.
+- Logins add up across windows, so StackDash also stores each complete UTC day's login count as `supabase.auth.logins` (unit `logins`, the UTC day as the period) on every plan, Free included, from the windows it has already counted: no extra query. A partial day (one whose windows did not all run, such as a project's first day when its first read started after 00:00 UTC, or a day with a gap past retention) has no reading rather than a smaller one, and its daily summary says it is partial. The reading is stored on the day after the day it counts. A day that a later sync finishes, after a gap, is still stored on the day after it, as far back as 62 days before that sync; an older day has no reading. Days that finished before StackDash recorded this metric have none.
 
 ### Usage and database size
 
@@ -253,6 +254,7 @@ Each health event is kept at most once per project, state, and UTC day.
 |---|---|---|
 | Signups, logins, logouts, deleted users | count per UTC day, plus one timestamp per signup | Verified (provider-reported log events) |
 | Daily active users | count per UTC day | Verified on Pro and above; unavailable on Free |
+| Logins (`supabase.auth.logins`) | `logins` per UTC day | Verified on every plan; no reading for a partial day |
 | Plan | `free`, `pro`, `team`, `enterprise`, `platform` | Verified. Used to choose the plan limits and the audit retention; not stored itself |
 | Entitlements (log retention, function count, realtime limits) | as given by `unit` | Verified |
 | Plan limits not in entitlements (database size on Free, disk on Pro and Team, MAU) | MB or GB, users | Estimated (pricing page constant) |
@@ -282,7 +284,7 @@ The signup ladder is the same on PostHog. It counts `supabase.auth.signup` event
 - Every 15 minutes, StackDash syncs each connected project:
   1. The project (`GET /v1/projects/{ref}`), then its organization and entitlements (two calls).
   2. Unless the project is paused: health (one call), then auth counts and signup timestamps for each window since the last successful poll (two log queries per window, more when the signup query is split).
-  3. After a UTC day's last window: the full-day daily active users query (Pro and above).
+  3. After a UTC day's last window: the day's login count is stored (no extra call), and the full-day daily active users query runs (Pro and above).
 - Projects are listed only at connect time, so a project created later appears after reconnecting.
 - Windows are non-overlapping, from the previous window's end to now minus a settle lag of 5 minutes, and never cross UTC midnight. A 15 minute interval with a 5 minute lag keeps every window well inside the 1 hour Free retention, and leaves room for one missed cycle. On Free, a window never starts more than about 45 minutes before the settle point: when a project falls further behind, StackDash starts at the oldest retained minute and marks that day's summary as a partial day rather than claiming zero events.
 - The first sync starts at the start of the current UTC day, or at the oldest retained minute if that is later, and marks the day partial when it starts late. Signups from before that day are never read, so a project's signup cards compare from the day it connects, not from 62 days back like providers that read their events back (see [Events](../adapters.md#events)); a first sync that starts at 00:00 UTC (Pro and above, or Free in a day's first 50 minutes) counts the project's signups from that day's start. One sync covers at most 8 windows; the rest wait for the next sync.
