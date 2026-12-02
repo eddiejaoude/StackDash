@@ -16,9 +16,16 @@ import { markAsDemoAccount, standInForGitHub } from "./fixtures/sign-in";
 
 const VIEWPORT = { width: 1366, height: 900 };
 
-/** The status and Location (path and query) of a GET of `path` in the page's session, not followed. */
-async function readRedirect(page: Page, path: string): Promise<{ status: number; location: string | null }> {
-  const response = await page.request.get(path, { maxRedirects: 0 });
+/**
+ * The status and Location (path and query) of a GET of `path` in the page's session, not followed.
+ * Without `headers` it sends no Sec-Fetch-Dest, as curl and link checkers do.
+ */
+async function readRedirect(
+  page: Page,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; location: string | null }> {
+  const response = await page.request.get(path, { maxRedirects: 0, headers });
   const location = response.headers()["location"];
   if (location === undefined) return { status: response.status(), location: null };
   const target = new URL(location, "http://localhost");
@@ -175,6 +182,18 @@ ownerTest.describe("workspace addresses as a member", () => {
       for (const section of ["timeline", "alerts", "connections"]) {
         expect(await readRedirect(page, `/w/${workspace.slug}/${section}`)).toEqual({ status: 307, location: `/w/${first}/${section}` });
       }
+
+      // The proxy reads Sec-Fetch-Dest, which Next passes through (it strips `rsc`): a document load
+      // gets the 307, and a client navigation or prefetch (`empty`) skips the lookup and opens the
+      // page at the address it asked for.
+      expect(await readRedirect(page, `/w/${workspace.slug}/timeline`, { "Sec-Fetch-Dest": "document" })).toEqual({
+        status: 307,
+        location: `/w/${first}/timeline`,
+      });
+      expect(await readRedirect(page, `/w/${workspace.slug}/timeline`, { "Sec-Fetch-Dest": "empty" })).toEqual({
+        status: 200,
+        location: null,
+      });
 
       // A changed handle sends its old address to the new one.
       await claimHandle(workspace, second);
