@@ -961,9 +961,10 @@ type StreamBackfill<T> = Readonly<{ stream: StreamRead<T>; from: Date; page: num
  * read is the one from the backfill start, so a stream it cuts at the cap is pending from its last
  * page. On a later sync while a backfill is pending, a pending stream goes on from its page in the
  * pages the newer read left, reading that page again so an item that left the list meanwhile moves
- * nothing past it unread. A stream whose newer read is cut starts its backfill again from the first
- * page: the canceled subscriptions are filtered on one time and sorted on another, so its pages do
- * not line up with the newer read's.
+ * nothing past it unread. So a catch-up needs two pages to move: with one left, it would read only
+ * the page it read last time, and it waits for a later sync instead. A stream whose newer read is
+ * cut starts its backfill again from the first page: the canceled subscriptions are filtered on one
+ * time and sorted on another, so its pages do not line up with the newer read's.
  */
 async function syncStream<T>(
   stream: StreamRead<T>,
@@ -978,7 +979,7 @@ async function syncStream<T>(
   if (backfill === undefined) return sync(forward.events, undefined);
   if (forward.truncated) return sync(forward.events, 1);
   const pagesLeft = MAX_PAGES - forward.pagesRead;
-  if (backfill.page === undefined || pagesLeft === 0) return sync(forward.events, backfill.page);
+  if (backfill.page === undefined || pagesLeft <= 1) return sync(forward.events, backfill.page);
   const rest = await readStream(backfill.stream, read.credential, read.externalAccountId, backfill.from, ctx, {
     firstPage: backfill.page,
     maxPages: pagesLeft,

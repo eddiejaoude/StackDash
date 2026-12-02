@@ -846,6 +846,29 @@ describe("polarAdapter.sync", () => {
       expect(new Set([...orderKeys(first.events), ...orderKeys(second.events)]).size).toBe(1_150);
     });
 
+    it.each([
+      // 24 orders from a day before the first sync and 850 since: nine pages, so one is left.
+      { name: "exactly one page left", newOrders: 850, forwardPages: 9, backfillPages: [], pending: 10 },
+      { name: "two pages left", newOrders: 750, forwardPages: 8, backfillPages: ["10", "11"], pending: 11 },
+    ])("goes on with a pending stream only when its newer read leaves two pages (boundary: $name)", async ({ newOrders, forwardPages, backfillPages, pending }) => {
+      const times = hourly(1_150);
+      const first = await sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }).result;
+      // Orders paid between the two syncs, four seconds apart.
+      times.push(...Array.from({ length: newOrders }, (_, index) => now.getTime() + (index + 1) * 4_000));
+      const later = new Date(now.getTime() + HOUR_MS);
+      const { calls, result } = sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }, first.cursor, later);
+      const second = await result;
+      // With one page left, reading the page it stopped at again would store the same page and move nothing.
+      expect(
+        calls.filter((call) => call.url.pathname === "/v1/orders/").map((call) => [call.url.searchParams.get("created_after"), call.url.searchParams.get("page")]),
+      ).toEqual([
+        ...Array.from({ length: forwardPages }, (_, index) => ["2026-11-09T12:00:00.000Z", String(index + 1)]),
+        ...backfillPages.map((page) => [eventsSince, page]),
+      ]);
+      expect(second.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(second.cursor ?? "")).toEqual({ v: 2, since: later.toISOString(), backfill: { from: EVENTS_FROM, pages: { orders: pending } } });
+    });
+
     it("starts a stream's backfill again from the first page when its newer read is cut (boundary)", async () => {
       const times = hourly(1_150);
       const first = await sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }).result;
