@@ -762,7 +762,12 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
       buildHeadline({
         snapshots,
         connections: [connection],
-        events: { current: [], previous: [], firstReadings: new Map([[connection.id, "2026-10-31"]]) },
+        events: {
+          current: [],
+          previous: [],
+          firstReadings: new Map([[connection.id, "2026-10-31"]]),
+          eventsFrom: new Map([[connection.id, "2026-10-31"]]),
+        },
         eventTypes: headlineEventTypes(declaredEventTypes, declaredSignupDailyTotals),
         projectedSpend: declaredProjectedSpend,
         revenueProviders: revenueProviderIds,
@@ -1069,7 +1074,7 @@ describe("vercelAdapter webhooks", () => {
   it("keeps a failure stored from the delivery and adds the error code once the next poll reads it (#499)", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-vercel", workspace_id: "ws-vercel" };
-    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null };
+    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null, events_covered_from: null };
     const outcome = parsed(JSON.stringify(webhookDeploymentError));
     if (outcome.kind !== "events") throw new Error("the delivery maps to no events");
     // Written as the webhook job writes a delivery's events (src/lib/jobs/webhook-delivery.ts).

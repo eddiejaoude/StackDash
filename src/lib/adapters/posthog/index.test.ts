@@ -706,7 +706,12 @@ describe("sync on an account's first sync (backfillFrom)", () => {
       snapshots: rowsOf(metrics),
       connections: [connection],
       // The connection's first live reading is today: past days never move it.
-      events: { current: [], previous: [], firstReadings: new Map([[connection.id, "2026-11-05"]]) },
+      events: {
+        current: [],
+        previous: [],
+        firstReadings: new Map([[connection.id, "2026-11-05"]]),
+        eventsFrom: new Map([[connection.id, "2026-11-05"]]),
+      },
       eventTypes: headlineEventTypes(postHogAdapter.eventTypes, postHogAdapter.signupDailyTotals ?? []),
       projectedSpend: postHogAdapter.projectedSpend ?? [],
       revenueProviders: [],
