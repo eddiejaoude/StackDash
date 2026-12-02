@@ -37,7 +37,7 @@ The GitHub OAuth app, the GitHub App, and the Supabase, DigitalOcean, Polar, Rai
 
 Have these ready before you start, because the registration forms ask for them:
 
-- **Public legal pages.** `<SITE_URL>/privacy` and `<SITE_URL>/terms` answer only once the three operator variables are set ([Deploy, environment variables](deploy.md#environment-variables)), and the Vercel profile requires a Privacy Policy URL and a EULA URL. Deploy with the operator variables first.
+- **Public legal pages.** `<SITE_URL>/privacy` and `<SITE_URL>/terms` answer only once [the three operator variables](deploy.md#environment-variables) are set, and the Vercel profile requires a Privacy Policy URL and a EULA URL. Deploy with the operator variables first.
 - **PNG images.** `public/brand/stackdash-mark.png` (`<SITE_URL>/brand/stackdash-mark.png`) is the brand mark at 512 by 512 pixels with transparent rounded corners, the logo for Resend's `logo_uri` and for the Sentry integration. Vercel wants a square PNG of at least 256 pixels with no transparency, and at least one 1920 by 1080 PNG of feature media; a Stripe App needs a 300 by 300 PNG icon. None of those three is in the repository: export them from the brand files in `public/brand/` before registering.
 - **Support and contact addresses**, for the Vercel profile and Sentry's publication request.
 
