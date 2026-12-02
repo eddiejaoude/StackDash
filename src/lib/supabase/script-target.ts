@@ -13,7 +13,7 @@ export function scriptTarget(shellUrl: string | undefined, url: string): ScriptT
   return { host: new URL(url).host, fromEnvLocal: shellUrl === undefined };
 }
 
-/** Suffix for every line a script prints, such as `Invited a@b.c on project x.supabase.co (URL from .env.local)`. */
+/** Suffix for every success line a script prints, such as `Invited a@b.c on project x.supabase.co (URL from .env.local)`. Error lines carry none. */
 export function describeTarget({ host, fromEnvLocal }: ScriptTarget): string {
   return `on project ${host} (URL from ${fromEnvLocal ? ".env.local" : "the shell environment"})`;
 }

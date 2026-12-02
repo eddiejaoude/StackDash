@@ -240,14 +240,16 @@ Supabase's Docker setup writes rows to `auth.audit_log_entries` until you set th
 
 ## 4. Invite testers
 
-The invite list lives in `public.access_invites`, which only the service role can write. Run the invite script with the **production** variables in the environment. It reads `.env.local` when that file exists, so run it from a directory where `.env.local` does not point at production by accident, or export the variables in a shell that has no `.env.local` to pick up. Every line the script prints ends with the Supabase project host and whether the URL came from `.env.local` or the shell, for example `Invited tester@example.com on project <project-ref>.supabase.co (URL from the shell environment)`; check it names production:
+The invite list lives in `public.access_invites`, which only the service role can write. Run the invite script with the **production** variables in the environment. It reads `.env.local` when that file exists, so run it from a directory where `.env.local` does not point at production by accident, or export the variables in a shell that has no `.env.local` to pick up. The `Invited` and `Removed` lines end with the Supabase project host and whether the URL came from `.env.local` or the shell, for example `Invited tester@example.com on project <project-ref>.supabase.co (URL from the shell environment)`; check it names production:
 
 ```bash
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
 SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
 npm run invite -- tester@example.com
 
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
 SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
 npm run invite -- tester@example.com --remove     # stops new sign-ups only
 ```
@@ -406,10 +408,16 @@ Run every check against the production address, not a deployment's own URL or a 
 - [ ] **An invited address cannot sign up with a password.** Ask Supabase Auth for a password sign-up with an address that is invited but has no account, so only the email provider setting can refuse it. Never use a tester's address: when the address already has an account, the sign-up creates nothing, and the only user under it is that person's real account. Invite a check address nobody signs in with first, with the production variables as in step 4:
 
   ```bash
+  NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
+  SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
   npm run invite -- signup-check@example.com
   curl -s -w '\n%{http_code}\n' -X POST https://<project-ref>.supabase.co/auth/v1/signup \
     -H 'apikey: <publishable key>' -H 'Content-Type: application/json' \
     -d '{"email":"signup-check@example.com","password":"<a long random value>"}'
+  NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
+  SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
   npm run invite -- signup-check@example.com --remove
   ```
 

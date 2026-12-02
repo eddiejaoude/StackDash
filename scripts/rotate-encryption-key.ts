@@ -33,7 +33,7 @@
  *
  * The rotation, its printed counts, and its exit code are `src/lib/crypto/rotation.ts`, unit tested
  * there; this file only loads the environment, builds the service role client, prints the key id,
- * adds the Supabase project host and where its URL came from to every line (#785),
+ * adds the Supabase project host and where its URL came from to every success line (#785),
  * and hands the exit code to the process.
  */
 import { existsSync } from "node:fs";

@@ -8,8 +8,8 @@ describe("scriptTarget", () => {
     expect(describeTarget(target)).toBe("on project 127.0.0.1:54321 (URL from .env.local)");
   });
 
-  it("says the shell supplied the URL and prints only the host", () => {
-    const url = "https://abcdefgh.supabase.co/rest/v1?apikey=secret";
+  it("says the shell supplied the URL and prints only the host, never user info, path, or query", () => {
+    const url = "https://user:secret@abcdefgh.supabase.co/rest/v1?apikey=secret";
     expect(describeTarget(scriptTarget(url, url))).toBe(
       "on project abcdefgh.supabase.co (URL from the shell environment)",
     );
