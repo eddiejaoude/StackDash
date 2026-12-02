@@ -18,6 +18,7 @@ import type { Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 import { hmacHex } from "@/lib/webhooks/signature";
 import {
+  AccountNotCoveredError,
   AdapterTimeoutError,
   AuthRevokedError,
   InvalidResponseError,
@@ -1109,6 +1110,21 @@ describe("vercelAdapter.sync", () => {
   });
 
   it.each([
+    { name: "another team than the grant's", credential: teamCredential, externalAccountId: "team_otherteam000000000000" },
+    { name: "a team on a personal account's grant", credential: hobbyCredential, externalAccountId: TEAM_ID },
+    { name: "the user behind a team's grant", credential: teamCredential, externalAccountId: USER_ID },
+  ])("refuses $name as not covered, before any request (#761, boundary: another account)", async ({ credential, externalAccountId }) => {
+    const api = fakeVercel();
+    const { ctx } = makeCtx(api.fetch);
+
+    const error = await vercelAdapter.sync({ credential, externalAccountId }, ctx).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered" });
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it.each([
     { name: "deployments", path: "/v7/deployments" },
     { name: "billing", path: "/v1/billing/charges" },
   ])("maps a $name 401 to an auth revoked error", async ({ path }) => {
@@ -1793,6 +1809,7 @@ describe("vercelAdapter.sync: a month's last billing day, which ends on the next
       sync_cursor: null,
       first_synced_at: firstSync ? null : "2026-09-01T09:00:00.000Z",
       events_covered_from: null,
+      last_error_code: null,
     };
     await ingestSyncResult({
       store,
@@ -2181,7 +2198,7 @@ describe("vercelAdapter webhooks", () => {
   it("keeps a failure stored from the delivery and adds the error code once the next poll reads it (#499)", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-vercel", workspace_id: "ws-vercel" };
-    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null, events_covered_from: null };
+    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null, events_covered_from: null, last_error_code: null };
     const outcome = parsed(JSON.stringify(webhookDeploymentError));
     if (outcome.kind !== "events") throw new Error("the delivery maps to no events");
     // Written as the webhook job writes a delivery's events (src/lib/jobs/webhook-delivery.ts).

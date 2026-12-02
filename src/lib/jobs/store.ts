@@ -48,22 +48,30 @@ export type SyncAccount = Pick<
 >;
 
 // An account as listIncludedAccounts lists it: with when its latest read started (#760), so a sync
-// can tell whether every included account has been started once.
-export type IncludedAccount = SyncAccount & Pick<Tables<"external_accounts">, "last_sync_started_at">;
+// can tell whether every included account has been started once, and the code its latest read
+// failed with (#761), so a read that completes clears only a failure there is.
+export type IncludedAccount = SyncAccount & Pick<Tables<"external_accounts">, "last_sync_started_at" | "last_error_code">;
 
 // What a sync writes back to an account: its cursor, when its first sync completed (#677), the
-// first day its events are all read from (#724), and when its latest read started and completed
-// (#760).
+// first day its events are all read from (#724), when its latest read started and completed
+// (#760), and why its latest read failed and whether the grant covers it (#761).
 export type AccountPatch = Pick<
   TablesUpdate<"external_accounts">,
-  "sync_cursor" | "first_synced_at" | "events_covered_from" | "last_synced_at" | "last_sync_started_at"
+  | "sync_cursor"
+  | "first_synced_at"
+  | "events_covered_from"
+  | "last_synced_at"
+  | "last_sync_started_at"
+  | "last_error_code"
+  | "last_error_reference"
+  | "not_covered_since"
 >;
 
 /**
- * Where a connection's round of account reads stands (#760). `readSince`: when the included
- * account read longest ago completed that read, so every included account has been read since;
- * null while one has never completed a read. `unstarted`: whether the account next in line has
- * never been started, so the first round of reads has not reached it yet.
+ * Where a connection's round of account reads stands (#760), over its included accounts the grant
+ * covers (#761). `readSince`: when the account read longest ago completed that read, so every such
+ * account has been read since; null while one has never completed a read. `unstarted`: whether the
+ * account next in line has never been started, so the first round of reads has not reached it yet.
  */
 export type AccountRound = Readonly<{ readSince: string | null; unstarted: boolean }>;
 
@@ -249,11 +257,15 @@ export interface JobStore {
 
   getConnection(key: ConnectionKey): Promise<SyncConnection | null>;
   /**
-   * The connection's included accounts, at most SYNC_ACCOUNT_LIMIT, the one whose latest read
-   * started longest ago first and those never started before them (#760), then oldest first.
+   * The connection's included accounts its grant covers (`not_covered_since` null, #761), at most
+   * SYNC_ACCOUNT_LIMIT, the one whose latest read started longest ago first and those never
+   * started before them (#760), then oldest first.
    */
   listIncludedAccounts(key: ConnectionKey): Promise<IncludedAccount[]>;
-  /** Where the connection's round of account reads stands, over every included account (#760). */
+  /**
+   * Where the connection's round of account reads stands, over every included account its grant
+   * covers (#760, #761).
+   */
   accountRound(key: ConnectionKey): Promise<AccountRound>;
   updateConnection(key: ConnectionKey, patch: ConnectionPatch): Promise<void>;
   /**
@@ -328,11 +340,12 @@ export interface JobStore {
   loadWebhookDelivery(deliveryRowId: string): Promise<WebhookDeliveryRecord | null>;
   /**
    * Where a delivery's external account lands: every included external account with that
-   * provider and external id on an active, failed, or needs_attention connection (everything but
-   * pending and revoked; failed connections are still polled, so push is the path still working),
-   * across workspaces for an app-level URL, and only within the endpoint's own connection when
-   * `endpointId` is set. With an `installationId` (#497), only on connections whose
-   * `external_installation_id` is that installation: a connection with none recorded is no target.
+   * provider and external id that its connection's grant covers (`not_covered_since` null, #761),
+   * on an active, failed, or needs_attention connection (everything but pending and revoked;
+   * failed connections are still polled, so push is the path still working), across workspaces
+   * for an app-level URL, and only within the endpoint's own connection when `endpointId` is set.
+   * With an `installationId` (#497), only on connections whose `external_installation_id` is that
+   * installation: a connection with none recorded is no target.
    */
   listWebhookTargets(
     input: Readonly<{ provider: ProviderId; externalAccountId: string; installationId: string | null; endpointId: string | null }>,
@@ -665,13 +678,15 @@ export function createSupabaseJobStore(): JobStore {
       // bound reaches them all across syncs. created_at, then id, makes the order total.
       // Through external_accounts_workspace_connection_idx; the sort is one connection's included
       // accounts in memory, with no index on last_sync_started_at, which every sync rewrites
-      // (20261202150100_account_sync_started.sql says why).
+      // (20261202150100_account_sync_started.sql says why). An account the grant does not cover is
+      // never read, so it neither fails a sync nor holds back the connection's round (#761).
       const { data, error } = await db
         .from("external_accounts")
-        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at")
+        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at, last_error_code")
         .eq("workspace_id", workspaceId)
         .eq("connection_id", connectionId)
         .eq("included", true)
+        .is("not_covered_since", null)
         .order("last_sync_started_at", { ascending: true, nullsFirst: true })
         .order("created_at")
         .order("id")
@@ -681,8 +696,9 @@ export function createSupabaseJobStore(): JobStore {
     },
 
     async accountRound({ workspaceId, connectionId }) {
-      // One row each, through the same index as listIncludedAccounts: the included account whose
-      // latest read completed longest ago, and the one next in line, nulls first in both.
+      // One row each, through the same index as listIncludedAccounts and over the same accounts:
+      // the one whose latest read completed longest ago, and the one next in line, nulls first in
+      // both.
       const [oldestRead, nextInLine] = await Promise.all([
         db
           .from("external_accounts")
@@ -690,6 +706,7 @@ export function createSupabaseJobStore(): JobStore {
           .eq("workspace_id", workspaceId)
           .eq("connection_id", connectionId)
           .eq("included", true)
+          .is("not_covered_since", null)
           .order("last_synced_at", { ascending: true, nullsFirst: true })
           .limit(1),
         db
@@ -698,6 +715,7 @@ export function createSupabaseJobStore(): JobStore {
           .eq("workspace_id", workspaceId)
           .eq("connection_id", connectionId)
           .eq("included", true)
+          .is("not_covered_since", null)
           .order("last_sync_started_at", { ascending: true, nullsFirst: true })
           .limit(1),
       ]);

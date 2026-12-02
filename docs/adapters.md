@@ -278,11 +278,14 @@ Send every request through `fetchJson` (`src/lib/adapters/errors.ts`). It applie
 | `401` | `AuthRevokedError` | Marks the connection as needing a reconnect |
 | `403` | `PermissionMissingError` | Asks the user to grant the missing scope |
 | `429`, or `403` with rate limit headers | `RateLimitedError` | Backs off, honoring `Retry-After` |
-| `5xx` or no response | `ProviderUnavailableError` | Retries later |
-| Timeout | `AdapterTimeoutError` | Retries later |
-| Any other status that is not `2xx`, or a body that is not JSON or does not match the schema | `InvalidResponseError` | Retries later, like an outage |
+| `5xx` or no response | `ProviderUnavailableError` | Records the failure on the account and reads the next one |
+| Timeout | `AdapterTimeoutError` | Records the failure on the account and reads the next one |
+| Any other status that is not `2xx`, or a body that is not JSON or does not match the schema | `InvalidResponseError` | Records the failure on the account and reads the next one |
+| None: the sync was handed an account the credential does not cover | `AccountNotCoveredError` | Marks the account not covered and skips it until a reconnect lists it again |
 
-Only the first two stop the retries, because the user has to act before another attempt can work. Every other error is retried with backoff, and after the last attempt the connection is marked failed. Every failure is logged with an error reference.
+The first three are the whole connection's, so the sync stops at the first: every account would get the same answer. Only the first two stop the retries, because the user has to act before another attempt can work. Every other error is the account's own: the sync records it on that account with an error reference, which the connection page shows, and goes on with the connection's other accounts. One exception: two accounts in a row that end in `ProviderUnavailableError` or `AdapterTimeoutError` before any account is read are the provider's outage, so the sync stops there rather than wait on every account. The connection is retried with backoff only when no account of the sync was read, and after the last attempt it is marked failed. Every failure is logged with an error reference.
+
+Throw `AccountNotCoveredError` before any request when the external account id is not one the credential covers (Vercel's team or user, GitHub's installation account), rather than a plain `Error`, which is retried every hour as `internal_error`.
 
 On the token endpoint, `400` with `invalid_grant` means the grant is gone: report it as `AuthRevokedError`, as the example does.
 

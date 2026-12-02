@@ -219,6 +219,7 @@ describe("ingestSyncResult events", () => {
     sync_cursor: null,
     first_synced_at: null,
     events_covered_from: null,
+    last_error_code: null,
   };
 
   function failure(body: string | undefined, overrides: Partial<ActivityEvent> = {}): ActivityEvent {
@@ -429,6 +430,37 @@ describe("ingestSyncResult events", () => {
     ]);
     expect(stored).toMatchObject({ sync_cursor: "caught-up", events_covered_from: "2026-08-31" });
   });
+
+  it("ends a failure the account's last read recorded in the update that marks it synced, and only when one is on record (#761)", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const stored = store.addAccount({
+      workspace_id: connection.workspace_id,
+      connection_id: connection.id,
+      external_id: "fake-acct-1",
+      first_synced_at: retrievedAt.toISOString(),
+      last_error_code: "timeout",
+      last_error_reference: "REF-0A1B2C3D",
+    });
+    const updates: unknown[] = [];
+    const update = store.updateAccount.bind(store);
+    store.updateAccount = (workspaceId, externalAccountId, patch) => {
+      updates.push(patch);
+      return update(workspaceId, externalAccountId, patch);
+    };
+    const sync = (syncedAt: Date) =>
+      ingestSyncResult({ store, provider: "fake", connection, account: { ...stored }, metrics: [], events: [], cursor: undefined, syncedAt });
+
+    // The read that completes after a failed one: the failure ends with it, never in a write of its own.
+    await sync(new Date("2026-11-01T01:30:00.000Z"));
+    // The next read: no failure is on record, so none is cleared (boundary: nothing to clear).
+    await sync(new Date("2026-11-01T02:30:00.000Z"));
+
+    expect(updates).toEqual([
+      { last_synced_at: "2026-11-01T01:30:00.000Z", last_error_code: null, last_error_reference: null },
+      { last_synced_at: "2026-11-01T02:30:00.000Z" },
+    ]);
+    expect(stored).toMatchObject({ last_synced_at: "2026-11-01T02:30:00.000Z", last_error_code: null, last_error_reference: null });
+  });
 });
 
 describe("ingestSyncResult: finished days on every sync", () => {
@@ -440,6 +472,7 @@ describe("ingestSyncResult: finished days on every sync", () => {
     sync_cursor: null,
     first_synced_at: "2026-10-01T00:00:00.000Z",
     events_covered_from: null,
+    last_error_code: null,
   };
   const DAY_MS = 86_400_000;
 
@@ -508,7 +541,15 @@ describe("ingestSyncResult: finished days on every sync", () => {
 });
 
 describe("ingestSyncResult: snapshot order (#711)", () => {
-  const firstSync = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null, first_synced_at: null, events_covered_from: null };
+  const firstSync = {
+    id: account.id,
+    external_id: "fake-acct-1",
+    display_name: account.display_name,
+    sync_cursor: null,
+    first_synced_at: null,
+    events_covered_from: null,
+    last_error_code: null,
+  };
 
   function stars(value: number, forDate?: string): AdapterMetric {
     return {

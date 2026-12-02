@@ -29,6 +29,7 @@ import { connectAlertOffer, UNUSUAL_DAY_ON } from "@/lib/alerts/connect-offer";
 import { DEFAULT_CURRENCIES, FALLBACK_CURRENCY, type ProviderId } from "@/lib/alerts/rule-schema";
 import type { SessionUser } from "@/lib/auth/session";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
+import { accountProblem, othersKeepSyncing } from "@/lib/connections/account-problems";
 import { requestPublicOrigin } from "@/lib/connections/oauth-state";
 import { reconnectTarget } from "@/lib/connections/reconnect";
 import {
@@ -150,6 +151,16 @@ async function ConnectionContent({
   );
   const cooldownNotice = syncCooldownNotice(remaining);
   const projectNames = new Map(projects.map((project) => [project.id, project.name]));
+  // Included accounts the sync skips or could not read on its last try, named with what to do while
+  // a sync runs for the connection (#761).
+  const accountProblems = accounts.flatMap((account) => {
+    const problem = accountProblem(account, connection.status, providerName);
+    return problem === null ? [] : [{ account, problem }];
+  });
+  // Each named account's state in its row under Accounts, beside whether it counts in totals.
+  const problemNoteOf = new Map(
+    accountProblems.map(({ account, problem }) => [account.id, problem.kind === "not_covered" ? "Not covered by the grant" : "Last sync could not read it"]),
+  );
   // Write access StackDash holds for automatic webhook setup, listed while the grant has it.
   const heldWriteAccess = (webhookSetup?.automatic?.extraPermissions ?? []).filter((permission) =>
     connection.granted_scopes.includes(permission.scope),
@@ -280,6 +291,55 @@ async function ConnectionContent({
         </section>
       ) : null}
 
+      {accountProblems.length === 0 ? null : (
+        <section
+          aria-labelledby="account-problems-title"
+          className="mt-6 rounded-xl border border-warning/50 bg-panel px-5 py-4 text-sm"
+        >
+          <h2 id="account-problems-title" className="font-semibold text-warning">
+            {accountProblems.length === 1 ? "1 account is not syncing" : `${accountProblems.length} accounts are not syncing`}
+          </h2>
+          {othersKeepSyncing(connection, accounts, problemNoteOf) ? (
+            <p className="mt-1 leading-6 text-muted">The other accounts of this connection keep syncing.</p>
+          ) : null}
+          <ul className="mt-3 space-y-3">
+            {accountProblems.map(({ account, problem }) => (
+              <li key={account.id} className="leading-6">
+                <span className="font-medium break-words">{account.display_name}</span>
+                {problem.kind === "not_covered" ? (
+                  <>
+                    : not covered by the {providerName} grant since{" "}
+                    <time dateTime={problem.since.toISOString()}>{formatDateTime(problem.since)}</time>, so StackDash
+                    skips it. Its last readings still count in totals until you exclude it under Accounts. To sync it
+                    again, reconnect {providerName} and grant access to it.
+                  </>
+                ) : (
+                  <>
+                    : the last sync could not read it. {problem.reason} StackDash tries again on every sync. Until a
+                    sync reads it or you exclude it, this connection&apos;s last synced time stays where it is, so the
+                    dashboard shows the connection as out of date. If the account was deleted or you no longer use it,
+                    exclude it under Accounts.
+                    <ReferenceNote referenceId={problem.reference ?? undefined} />
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+          {canManage && accountProblems.some(({ problem }) => problem.kind === "not_covered") ? (
+            reconnect.kind === "available" ? (
+              <Link href={reconnect.href} className={`mt-3 ${buttonClass("primary")}`}>
+                Reconnect {providerName}
+              </Link>
+            ) : (
+              <p className="mt-3 flex items-center gap-2 text-muted">
+                <LockIcon className="shrink-0" />
+                <span>{reconnect.reason}</span>
+              </p>
+            )
+          ) : null}
+        </section>
+      )}
+
       <section aria-labelledby="status-title" className="mt-6 rounded-xl border border-line bg-panel">
         <div className="flex items-center gap-3 border-b border-line px-6 py-4">
           <ProviderMark provider={connection.provider} />
@@ -391,6 +451,12 @@ async function ConnectionContent({
                     <span className="capitalize">{account.kind}</span>
                     {" · "}
                     {account.included ? "Included in totals" : "Excluded from totals"}
+                    {problemNoteOf.has(account.id) ? (
+                      <>
+                        {" · "}
+                        <span className="text-warning">{problemNoteOf.get(account.id)}</span>
+                      </>
+                    ) : null}
                     {canManage ? null : (
                       <>
                         {" · "}

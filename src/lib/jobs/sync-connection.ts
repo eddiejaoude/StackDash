@@ -1,10 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
+  AccountNotCoveredError,
   AdapterError,
+  AdapterTimeoutError,
   AuthRevokedError,
   InvalidResponseError,
   PermissionMissingError,
+  ProviderUnavailableError,
   RateLimitedError,
 } from "@/lib/adapters/errors";
 import { backfillFrom, eventsCoveredFromProblem } from "@/lib/adapters/backfill";
@@ -13,7 +16,14 @@ import { validateAdapterMetrics } from "@/lib/adapters/metrics";
 import { declaredProjectedSpend } from "@/lib/adapters/registry";
 import { isSimulatedAdapter, SIMULATE_PROVIDERS_ENV } from "@/lib/adapters/simulated";
 import { isSimulatedCredential } from "@/lib/adapters/simulated/marker";
-import { credentialInstallationId, type OAuthClient, type OAuthContext, type ProviderAdapter, type ProviderId } from "@/lib/adapters/types";
+import {
+  credentialInstallationId,
+  type OAuthClient,
+  type OAuthContext,
+  type OAuthCredential,
+  type ProviderAdapter,
+  type ProviderId,
+} from "@/lib/adapters/types";
 import { refreshIfExpiring } from "@/lib/connections/credential-refresh";
 import { AFTER_SYNC_BUDGET_MS } from "@/lib/connections/webhook-setup";
 import type { LogFields, Logger } from "@/lib/log/logger";
@@ -24,7 +34,16 @@ import type { Database } from "@/lib/supabase/database.types";
 import { BACKOFF_CAP_MS, backoffDelayMs, rateLimitDelayMs } from "./backoff";
 import { buildFirstSyncSummary } from "./first-sync-summary";
 import { ingestSyncResult } from "./ingest";
-import { SYNC_ACCOUNT_LIMIT, type ClaimedJob, type ConnectionKey, type ConnectionPatch, type EventRow, type JobStore, type SyncConnection } from "./store";
+import {
+  SYNC_ACCOUNT_LIMIT,
+  type ClaimedJob,
+  type ConnectionKey,
+  type ConnectionPatch,
+  type EventRow,
+  type IncludedAccount,
+  type JobStore,
+  type SyncConnection,
+} from "./store";
 
 /*
  * One sync job for one connection (#44, #60). Strategy pattern: the job holds a ProviderAdapter and
@@ -101,6 +120,9 @@ const PERMANENT_CODES: Record<string, true> = {
   credential_missing: true,
   simulated_credential: true,
 };
+
+// Accounts in a row the provider did not answer, with no account read, that are its outage (#761).
+const OUTAGE_ACCOUNTS = 2;
 
 // Healthy means syncing normally. needs_attention and failed are the two failure states; an
 // episode starts when a connection leaves `active` for one of them.
@@ -251,9 +273,18 @@ async function syncConnection(input: {
   // at once, so the pass waits for the round to end; a sync that reads every account needs no
   // reserve, as it ends its accounts with the time it has.
   const keepsPassBudget = input.deadline !== undefined && accounts.every((account) => account.last_sync_started_at !== null);
-  // The longest one account of this sync has taken so far, from its start to its stored result.
+  // The longest one account of this sync has taken so far, from its start to its stored result or
+  // its recorded failure.
   let longestAccountMs = 0;
+  // What became of the accounts this sync started (#761): read, failed (recorded on the account),
+  // or refused by the adapter as not covered by the credential (marked, and skipped from then on).
   let read = 0;
+  let failed = 0;
+  let notCovered = 0;
+  // The first account failure, which the connection fails with when no account was read.
+  let firstFailure: { error: unknown } | null = null;
+  // Accounts in a row the provider did not answer: an error status or no answer in time (#761).
+  let unanswered = 0;
   for (const [index, account] of accounts.entries()) {
     if (input.deadline !== undefined) {
       // An account starts only while it can end by the deadline taking as long as the longest one
@@ -272,90 +303,36 @@ async function syncConnection(input: {
     // Before the provider is asked anything, so an account whose read fails or is cut off goes to
     // the back of the next sync's order, behind the accounts it would otherwise hold up (#760).
     await deps.store.updateAccount(connection.workspace_id, account.id, { last_sync_started_at: accountStartedAt.toISOString() });
-    // Only an account's first sync may state past days (#706) and reads events from that day on
-    // (#724); a later one, a reconnect included (it keeps first_synced_at), only reads on, from its
-    // cursor. The clock is read before the adapter's, so every past day it states falls before the
-    // day it reads.
-    const backfill = account.first_synced_at === null ? backfillFrom(deps.now()) : undefined;
-    const result = await adapter.sync(
-      {
-        credential,
-        externalAccountId: account.external_id,
-        ...(account.sync_cursor === null ? {} : { cursor: account.sync_cursor }),
-        ...(backfill === undefined ? {} : { backfillFrom: backfill }),
-      },
-      ctx,
-    );
-
-    const metrics = validateAdapterMetrics(adapter.id, result.metrics, { backfillFrom: backfill });
-    const events = validateAdapterEvents(adapter.eventTypes, result.events);
-    const coverage = result.eventsCoveredFrom === undefined ? undefined : eventsCoveredFromProblem(result.eventsCoveredFrom, deps.now());
-    if (!metrics.ok || !events.ok || coverage !== undefined) {
-      throw new InvalidResponseError(`${adapter.id} adapter returned an invalid batch`, {
-        cause: {
-          metricIssues: metrics.ok ? [] : metrics.issues,
-          eventIssues: events.ok ? [] : events.issues,
-          ...(coverage === undefined ? {} : { coverageIssue: coverage }),
-        },
-      });
-    }
-    const foreign =
-      metrics.items.some((metric) => metric.externalAccountId !== account.external_id) ||
-      events.items.some((event) => event.externalAccountId !== account.external_id);
-    if (foreign) {
-      throw new InvalidResponseError(`${adapter.id} adapter returned data for another account`);
-    }
-
-    for (const partial of result.partialErrors ?? []) {
-      for (const scope of partial.missingScopes) missingScopes.add(scope);
-      if (partial.missingScopes.length === 0) {
-        deps.log.warn("sync.partial_error_without_scope", { connectionId: key.connectionId, provider: adapter.id });
+    try {
+      await readAccount({ adapter, connection, key, account, credential, ctx, missingScopes, deps });
+      read += 1;
+    } catch (error) {
+      // A revoked credential and a missing permission need the user to reconnect, and a rate limit
+      // applies to the token: every other account would get the same answer, so the sync stops and
+      // the connection fails (#761).
+      if (error instanceof AuthRevokedError || error instanceof PermissionMissingError || error instanceof RateLimitedError) throw error;
+      // Anything else is this account's: recorded on it, and the next account is read (#761).
+      if ((await recordAccountFailure({ error, account, connection, key, job: input.job, adapter, deps })) === "not_covered") {
+        notCovered += 1;
+        unanswered = 0;
+      } else {
+        failed += 1;
+        firstFailure ??= { error };
+        unanswered = error instanceof ProviderUnavailableError || error instanceof AdapterTimeoutError ? unanswered + 1 : 0;
+        // Accounts in a row the provider did not answer, with none read, are its outage, which every
+        // other account would meet too: the sync stops as one that read nothing does, rather than
+        // spend a request's timeout on each account until the deadline. The retry reads the
+        // accounts this sync did not start first, and once one is read, a failure is the account's
+        // own again.
+        if (read === 0 && unanswered === OUTAGE_ACCOUNTS) throw firstFailure.error;
       }
     }
-
-    // An account that has never completed a sync gets a summary of what this sync found (#677).
-    // ingestSyncResult then sets first_synced_at, whether or not there was anything to report, so
-    // no later sync writes one. The cursor is no signal for this: adapters leave it null until they
-    // see something (Vercel and Railway until a deployment).
-    const syncedAt = deps.now();
-    const summary =
-      account.first_synced_at === null
-        ? buildFirstSyncSummary({
-            connection,
-            account,
-            providerName: providerName(adapter.id),
-            eventTypes: adapter.eventTypes,
-            events: events.items,
-            metrics: metrics.items,
-            projectedSpend: declaredProjectedSpend,
-            now: syncedAt,
-          })
-        : null;
-
-    await ingestSyncResult({
-      store: deps.store,
-      provider: adapter.id,
-      connection,
-      account,
-      metrics: metrics.items,
-      events: events.items,
-      extraEvents: summary === null ? [] : [summary],
-      cursor: result.cursor,
-      syncedAt,
-      eventsCoveredFrom: result.eventsCoveredFrom,
-    });
-    // The day the account's events count from, once its event read has reached it (#724).
-    if (account.events_covered_from === null && result.eventsCoveredFrom !== undefined) {
-      deps.log.info("sync.events_covered", {
-        connectionId: key.connectionId,
-        accountId: account.id,
-        provider: adapter.id,
-        coveredFrom: result.eventsCoveredFrom,
-      });
-    }
     longestAccountMs = Math.max(longestAccountMs, deps.now().getTime() - accountStartedAt.getTime());
-    read += 1;
   }
+  // Every account this sync started and could ask about failed (#761): the provider gave it nothing,
+  // so the connection fails with the first account's error, retried and counted toward its failure
+  // episode as a failed sync always was.
+  if (read === 0 && firstFailure !== null) throw firstFailure.error;
 
   // Recovery: a success ends any failure episode, so the next failure starts a new one.
   const now = deps.now();
@@ -367,7 +344,8 @@ async function syncConnection(input: {
     missing_scopes: [...missingScopes],
   };
   const nextPoll = addMs(now, connection.poll_interval_seconds * 1000).toISOString();
-  if (read === accounts.length && accounts.length < SYNC_ACCOUNT_LIMIT) {
+  // Every listed account read, or found not covered and left out of every later read (#761).
+  if (failed === 0 && read + notCovered === accounts.length && accounts.length < SYNC_ACCOUNT_LIMIT) {
     return { ...recovery, last_synced_at: now.toISOString(), next_sync_at: nextPoll };
   }
   if (read < accounts.length) {
@@ -376,22 +354,163 @@ async function syncConnection(input: {
       connectionId: key.connectionId,
       provider: adapter.id,
       synced: read,
-      unreached: accounts.length - read,
+      failed,
+      notCovered,
+      unreached: accounts.length - read - failed - notCovered,
       longestAccountMs,
     });
   }
-  if (read === 0) return null;
-  // Not every included account read: stopped at the deadline, or more included than one sync lists
-  // (#760). The dashboard reads the connection's last_synced_at as the time since which every
-  // account has been read, so it takes the oldest account's, and stays as it was while one has never
-  // been read. While the first round of reads has accounts it never started, the next tick goes on
-  // with them; after it, each sync reads on from where the last stopped, one poll interval apart.
+  // Stopped at the deadline before its first account (#760): nothing was read or marked.
+  if (read === 0 && notCovered === 0) return null;
+  // Not every included account read: stopped at the deadline, more included than one sync lists
+  // (#760), or an account whose read failed (#761). The dashboard reads the connection's
+  // last_synced_at as the time since which every account has been read, so it takes the oldest
+  // account's, and stays as it was while one has never been read. While the first round of reads
+  // has accounts it never started, the next tick goes on with them; after it, each sync reads on
+  // from where the last stopped, one poll interval apart.
   const round = await deps.store.accountRound(key);
   return {
     ...recovery,
     ...(round.readSince === null ? {} : { last_synced_at: round.readSince }),
     next_sync_at: round.unstarted ? now.toISOString() : nextPoll,
   };
+}
+
+/**
+ * Reads one account from the provider and stores what it returned: its snapshots, its events, its
+ * cursor, and, on its first completed read, its first sync summary. The update that marks it read
+ * also clears a failure its last read recorded (#761, ingestSyncResult). Throws whatever the
+ * adapter or the store throws, for the caller to sort out.
+ */
+async function readAccount(input: {
+  adapter: ProviderAdapter;
+  connection: SyncConnection;
+  key: ConnectionKey;
+  account: IncludedAccount;
+  credential: OAuthCredential;
+  ctx: OAuthContext;
+  missingScopes: Set<string>;
+  deps: SyncDeps;
+}): Promise<void> {
+  const { adapter, connection, key, account, ctx, missingScopes, deps } = input;
+  // Only an account's first sync may state past days (#706) and reads events from that day on
+  // (#724); a later one, a reconnect included (it keeps first_synced_at), only reads on, from its
+  // cursor. The clock is read before the adapter's, so every past day it states falls before the
+  // day it reads.
+  const backfill = account.first_synced_at === null ? backfillFrom(deps.now()) : undefined;
+  const result = await adapter.sync(
+    {
+      credential: input.credential,
+      externalAccountId: account.external_id,
+      ...(account.sync_cursor === null ? {} : { cursor: account.sync_cursor }),
+      ...(backfill === undefined ? {} : { backfillFrom: backfill }),
+    },
+    ctx,
+  );
+
+  const metrics = validateAdapterMetrics(adapter.id, result.metrics, { backfillFrom: backfill });
+  const events = validateAdapterEvents(adapter.eventTypes, result.events);
+  const coverage = result.eventsCoveredFrom === undefined ? undefined : eventsCoveredFromProblem(result.eventsCoveredFrom, deps.now());
+  if (!metrics.ok || !events.ok || coverage !== undefined) {
+    throw new InvalidResponseError(`${adapter.id} adapter returned an invalid batch`, {
+      cause: {
+        metricIssues: metrics.ok ? [] : metrics.issues,
+        eventIssues: events.ok ? [] : events.issues,
+        ...(coverage === undefined ? {} : { coverageIssue: coverage }),
+      },
+    });
+  }
+  const foreign =
+    metrics.items.some((metric) => metric.externalAccountId !== account.external_id) ||
+    events.items.some((event) => event.externalAccountId !== account.external_id);
+  if (foreign) {
+    throw new InvalidResponseError(`${adapter.id} adapter returned data for another account`);
+  }
+
+  for (const partial of result.partialErrors ?? []) {
+    for (const scope of partial.missingScopes) missingScopes.add(scope);
+    if (partial.missingScopes.length === 0) {
+      deps.log.warn("sync.partial_error_without_scope", { connectionId: key.connectionId, provider: adapter.id });
+    }
+  }
+
+  // An account that has never completed a sync gets a summary of what this sync found (#677).
+  // ingestSyncResult then sets first_synced_at, whether or not there was anything to report, so
+  // no later sync writes one. The cursor is no signal for this: adapters leave it null until they
+  // see something (Vercel and Railway until a deployment).
+  const syncedAt = deps.now();
+  const summary =
+    account.first_synced_at === null
+      ? buildFirstSyncSummary({
+          connection,
+          account,
+          providerName: providerName(adapter.id),
+          eventTypes: adapter.eventTypes,
+          events: events.items,
+          metrics: metrics.items,
+          projectedSpend: declaredProjectedSpend,
+          now: syncedAt,
+        })
+      : null;
+
+  await ingestSyncResult({
+    store: deps.store,
+    provider: adapter.id,
+    connection,
+    account,
+    metrics: metrics.items,
+    events: events.items,
+    extraEvents: summary === null ? [] : [summary],
+    cursor: result.cursor,
+    syncedAt,
+    eventsCoveredFrom: result.eventsCoveredFrom,
+  });
+  // The day the account's events count from, once its event read has reached it (#724).
+  if (account.events_covered_from === null && result.eventsCoveredFrom !== undefined) {
+    deps.log.info("sync.events_covered", {
+      connectionId: key.connectionId,
+      accountId: account.id,
+      provider: adapter.id,
+      coveredFrom: result.eventsCoveredFrom,
+    });
+  }
+}
+
+/** The code a failure is recorded under: the adapter's, the sync's own, or `internal_error`. */
+function errorCodeOf(error: unknown): string {
+  return error instanceof AdapterError || error instanceof SyncSetupError || error instanceof SyncOverrunError ? error.code : "internal_error";
+}
+
+/**
+ * Records that one account's read failed (#761): logged with a reference, which the connection page
+ * shows beside the account until a read of it completes. An account the adapter says the credential
+ * does not cover is also marked not covered, so later syncs skip it until a reconnect lists it again.
+ */
+async function recordAccountFailure(input: {
+  error: unknown;
+  account: IncludedAccount;
+  connection: SyncConnection;
+  key: ConnectionKey;
+  job: ClaimedJob;
+  adapter: ProviderAdapter;
+  deps: SyncDeps;
+}): Promise<"failed" | "not_covered"> {
+  const { error, account, deps } = input;
+  const errorCode = errorCodeOf(error);
+  const errorReference = deps.logError("sync.account_failed", error, {
+    jobId: input.job.id,
+    connectionId: input.key.connectionId,
+    accountId: account.id,
+    provider: input.adapter.id,
+    errorCode,
+  });
+  const notCovered = error instanceof AccountNotCoveredError;
+  await deps.store.updateAccount(input.connection.workspace_id, account.id, {
+    last_error_code: errorCode,
+    last_error_reference: errorReference,
+    ...(notCovered ? { not_covered_since: deps.now().toISOString() } : {}),
+  });
+  return notCovered ? "not_covered" : "failed";
 }
 
 /**
@@ -479,8 +598,7 @@ async function handleFailure(input: {
   deps: SyncDeps;
 }): Promise<JobOutcome> {
   const { error, source, job, connection, key, deps } = input;
-  const errorCode =
-    error instanceof AdapterError || error instanceof SyncSetupError || error instanceof SyncOverrunError ? error.code : "internal_error";
+  const errorCode = errorCodeOf(error);
   const errorReference = deps.logError("sync.failed", error, {
     jobId: job.id,
     connectionId: key.connectionId,

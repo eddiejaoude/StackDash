@@ -163,6 +163,7 @@ function connection(provider: ConnectionSummary["provider"]): ConnectionSummary 
     authorized_account_label: null,
     granted_scopes: [],
     missing_scopes: [],
+    consecutive_failures: 0,
     last_synced_at: null,
     last_sync_requested_at: null,
     created_at: "2026-12-01T09:00:00+00:00",

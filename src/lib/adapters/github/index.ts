@@ -1,6 +1,6 @@
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
-import { AuthRevokedError, fetchJson, InvalidResponseError, PermissionMissingError } from "../errors";
+import { AccountNotCoveredError, AuthRevokedError, fetchJson, InvalidResponseError, PermissionMissingError } from "../errors";
 import type { ActivityEvent } from "../events";
 import type { AdapterMetric } from "../metrics";
 import {
@@ -559,6 +559,12 @@ export const githubAdapter: ProviderAdapter = {
     const installationId = installationIdOf(input.credential);
     // Read every run: the login can be renamed, and a suspended install fails here as revoked.
     const installation = await getInstallation(ctx, installationId);
+    // A connection's one account is its installation's account (listAccounts). After a reconnect
+    // that granted another installation, the account the old one listed is refused here, before a
+    // token is minted, so the new installation's figures are never stored under it (#761).
+    if (String(installation.account.id) !== input.externalAccountId) {
+      throw new AccountNotCoveredError("GitHub sync was handed an account that is not the installation's");
+    }
     const installationToken = await mintInstallationToken(ctx, installation);
 
     const repositories = await collectRepositories(

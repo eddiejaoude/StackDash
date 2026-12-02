@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { fakeAdapter, fakeScopes } from "@/lib/adapters/fake";
 import { Secret, type OAuthContext, type OAuthCredential, type ProviderAdapter } from "@/lib/adapters/types";
+import { CONNECTION_ACCOUNTS_MAX } from "@/lib/data/connections";
 import { saveCredential } from "@/lib/data/credentials";
 import { enqueueSync } from "@/lib/jobs/queue";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -15,7 +16,8 @@ import { completeConnection, WorkspaceNotEmptyError } from "./connect";
  * What completeConnection writes to the connection row when a grant completes: the grant time
  * (#476) and the installation the credential belongs to (#480), on connect and on reconnect, and
  * nothing when the grant fails part way. A connection asked to be the workspace's first (#287) goes
- * in through insert_first_connection, and nothing is written when the workspace already has one.
+ * in through insert_first_connection, and nothing is written when the workspace already has one. A
+ * reconnect marks the accounts its grant no longer lists through mark_accounts_not_covered (#761).
  * The database calls go through a client that answers the reconnect lookup, the insert, and
  * insert_first_connection, and records every write.
  */
@@ -232,5 +234,75 @@ describe("completeConnection as the workspace's first connection (#287)", () => 
     expect(writes.map((write) => write.table)).toEqual(["insert_first_connection"]);
     expect(saveCredential).not.toHaveBeenCalled();
     expect(enqueueSync).not.toHaveBeenCalled();
+  });
+});
+
+describe("completeConnection account coverage (#761)", () => {
+  const RowsSchema = z.array(z.record(z.string(), z.unknown()));
+  const accountUpsert = (writes: readonly Write[]) =>
+    RowsSchema.parse(writes.find((write) => write.method === "POST" && write.table === "external_accounts")?.body ?? []);
+  const coverageCalls = (writes: readonly Write[]) => writes.filter((write) => write.table === "mark_accounts_not_covered");
+  const listing = (count: number): ProviderAdapter => ({
+    ...fakeAdapter,
+    listAccounts: async () => Array.from({ length: count }, (_, index) => ({ externalId: `acct-${index}`, displayName: `Account ${index}`, kind: "team" })),
+  });
+
+  it("covers every account the reconnect's grant lists and marks the rest not covered as of the grant (happy path)", async () => {
+    const writes = recordingClient();
+
+    await completeConnection({ adapter: fakeAdapter, ctx, workspaceId: WORKSPACE_ID, userId: USER_ID, credential, reconnectId: CONNECTION_ID });
+
+    // A listed account is covered again, with the failure its last read recorded cleared.
+    const rows = accountUpsert(writes);
+    expect(rows.map((row) => row.external_id)).toEqual(["fake-acct-1", "fake-acct-2"]);
+    for (const row of rows) {
+      expect(row).toMatchObject({ connection_id: CONNECTION_ID, not_covered_since: null, last_error_code: null, last_error_reference: null });
+    }
+    expect(coverageCalls(writes).map((write) => write.body)).toEqual([
+      {
+        p_workspace_id: WORKSPACE_ID,
+        p_connection_id: CONNECTION_ID,
+        p_listed_external_ids: ["fake-acct-1", "fake-acct-2"],
+        p_at: NOW.toISOString(),
+      },
+    ]);
+    expect(finalUpdate(writes)).toMatchObject({ granted_at: NOW.toISOString() });
+  });
+
+  it("marks nothing on a new connection, which has no other accounts (boundary: first grant)", async () => {
+    const writes = recordingClient();
+
+    await completeConnection({ adapter: fakeAdapter, ctx, workspaceId: WORKSPACE_ID, userId: USER_ID, credential });
+
+    expect(accountUpsert(writes)).toHaveLength(2);
+    expect(coverageCalls(writes)).toEqual([]);
+  });
+
+  it("marks every account when the reconnect's grant lists none (boundary: empty grant)", async () => {
+    const writes = recordingClient();
+
+    await completeConnection({ adapter: listing(0), ctx, workspaceId: WORKSPACE_ID, userId: USER_ID, credential, reconnectId: CONNECTION_ID });
+
+    expect(accountUpsert(writes)).toEqual([]);
+    expect(coverageCalls(writes).map((write) => write.body)).toEqual([
+      { p_workspace_id: WORKSPACE_ID, p_connection_id: CONNECTION_ID, p_listed_external_ids: [], p_at: NOW.toISOString() },
+    ]);
+  });
+
+  it("keeps an account past the stored cap covered: the grant lists it (boundary: one over CONNECTION_ACCOUNTS_MAX)", async () => {
+    const writes = recordingClient();
+
+    await completeConnection({
+      adapter: listing(CONNECTION_ACCOUNTS_MAX + 1),
+      ctx,
+      workspaceId: WORKSPACE_ID,
+      userId: USER_ID,
+      credential,
+      reconnectId: CONNECTION_ID,
+    });
+
+    expect(accountUpsert(writes)).toHaveLength(CONNECTION_ACCOUNTS_MAX);
+    const [call] = coverageCalls(writes);
+    expect(z.object({ p_listed_external_ids: z.array(z.string()) }).parse(call?.body).p_listed_external_ids).toHaveLength(CONNECTION_ACCOUNTS_MAX + 1);
   });
 });

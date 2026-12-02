@@ -19,9 +19,10 @@ type ConnectionRow = Database["public"]["Tables"]["connections"]["Row"];
 type ExternalAccountRow = Database["public"]["Tables"]["external_accounts"]["Row"];
 type ProjectRow = Database["public"]["Tables"]["projects"]["Row"];
 
-// granted_scopes says whether the provider simulator made the connection (#131).
+// granted_scopes says whether the provider simulator made the connection (#131). consecutive_failures
+// says whether its last sync read an account (#761), for the connection page.
 const CONNECTION_COLUMNS =
-  "id, provider, status, display_name, authorized_account_label, granted_scopes, missing_scopes, last_synced_at, last_sync_requested_at, created_at" as const;
+  "id, provider, status, display_name, authorized_account_label, granted_scopes, missing_scopes, consecutive_failures, last_synced_at, last_sync_requested_at, created_at" as const;
 
 export type ConnectionSummary = Pick<
   ConnectionRow,
@@ -32,14 +33,17 @@ export type ConnectionSummary = Pick<
   | "authorized_account_label"
   | "granted_scopes"
   | "missing_scopes"
+  | "consecutive_failures"
   | "last_synced_at"
   | "last_sync_requested_at"
   | "created_at"
 >;
 
+// last_error_code, last_error_reference, and not_covered_since say why the sync does not read an
+// account (#761), for the connection page to name it.
 export type ExternalAccountSummary = Pick<
   ExternalAccountRow,
-  "id" | "external_id" | "display_name" | "kind" | "project_id" | "included"
+  "id" | "external_id" | "display_name" | "kind" | "project_id" | "included" | "last_error_code" | "last_error_reference" | "not_covered_since"
 >;
 
 export type ProjectOption = Pick<ProjectRow, "id" | "name">;
@@ -129,7 +133,7 @@ export const listExternalAccounts = cache(
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("external_accounts")
-      .select("id, external_id, display_name, kind, project_id, included")
+      .select("id, external_id, display_name, kind, project_id, included, last_error_code, last_error_reference, not_covered_since")
       .eq("workspace_id", workspaceId)
       .eq("connection_id", connectionId)
       .order("display_name", { ascending: true })
@@ -144,9 +148,10 @@ export const listExternalAccounts = cache(
 export const CONNECTION_ACCOUNTS_MAX = 500;
 
 /**
- * The included accounts of a connection, by external id, at most CONNECTION_ACCOUNTS_MAX. Through
- * the service role, unlike the reads above: the webhook route and the job tick have no signed-in
- * user, and webhook setup has authorized its caller for the workspace already.
+ * The included accounts of a connection its grant covers (`not_covered_since` null, #761), the ones
+ * its syncs read, by external id, at most CONNECTION_ACCOUNTS_MAX. Through the service role, unlike
+ * the reads above: the webhook route and the job tick have no signed-in user, and webhook setup has
+ * authorized its caller for the workspace already.
  */
 export async function listIncludedAccounts(
   workspaceId: string,
@@ -158,6 +163,7 @@ export async function listIncludedAccounts(
     .eq("workspace_id", workspaceId)
     .eq("connection_id", connectionId)
     .eq("included", true)
+    .is("not_covered_since", null)
     .order("external_id", { ascending: true })
     .limit(CONNECTION_ACCOUNTS_MAX);
   if (error) throw new Error(`External accounts lookup failed (code ${error.code}).`);
