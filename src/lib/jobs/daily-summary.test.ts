@@ -187,6 +187,16 @@ describe("daily summary (#64)", () => {
       });
     }
 
+    /** The rows a sync read at `retrievedAt` stores, through the sync's own validation and `toSnapshotRow`. */
+    function stored(connectionId: string, metrics: readonly AdapterMetric[], retrievedAt: Date, sync: { first: boolean }): MemorySnapshot[] {
+      const batch = validateAdapterMetrics("fake", metrics, sync.first ? { backfillFrom: backfillFrom(retrievedAt) } : {});
+      if (!batch.ok) throw new Error(`not a valid sync: ${JSON.stringify(batch.issues)}`);
+      return batch.items.map((metric) => ({
+        id: crypto.randomUUID(),
+        ...toSnapshotRow(metric, { id: connectionId, workspace_id: WORKSPACE_ID }, { id: ACCOUNT }),
+      }));
+    }
+
     it("adds the spend projection and a quota's run-out date, labeled as estimates", async () => {
       const { store, deps } = setup("2026-11-06T00:05:00.000Z");
       const fake = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "fake", status: "needs_attention" });
@@ -264,24 +274,19 @@ describe("daily summary (#64)", () => {
           { ...requests, value: 1200, timeframe, forDate: date },
         ];
       });
-      const batch = validateAdapterMetrics(
-        "fake",
-        [
-          { ...spend, amountMinor: 738, timeframe: monthToDate },
-          { ...requests, value: 7200, timeframe: monthToDate, resetsAt: new Date("2026-12-01T00:00:00.000Z") },
-          ...pastDays,
-        ],
-        { backfillFrom: backfillFrom(retrievedAt) },
-      );
-      if (!batch.ok) throw new Error(`not a valid first sync: ${JSON.stringify(batch.issues)}`);
-
       const { store, deps } = setup("2026-11-06T00:05:00.000Z");
       const fake = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "fake", status: "needs_attention" });
       store.snapshots.push(
-        ...batch.items.map((metric) => ({
-          id: crypto.randomUUID(),
-          ...toSnapshotRow(metric, { id: fake.id, workspace_id: WORKSPACE_ID }, { id: ACCOUNT }),
-        })),
+        ...stored(
+          fake.id,
+          [
+            { ...spend, amountMinor: 738, timeframe: monthToDate },
+            { ...requests, value: 7200, timeframe: monthToDate, resetsAt: new Date("2026-12-01T00:00:00.000Z") },
+            ...pastDays,
+          ],
+          retrievedAt,
+          { first: true },
+        ),
       );
       expect(store.snapshots.filter((row) => row.snapshot_date === "2026-11-05").map((row) => row.metric_key)).toEqual([
         "fake.spend.month",
@@ -292,6 +297,36 @@ describe("daily summary (#64)", () => {
       // One day's $1.23 and 1,200 requests are not the month to date, and no reading was live on
       // 2026-11-05, so the summary says so.
       expect(summaries(store)[0]?.body?.split("\n")).toEqual(["Example provider: Spending unavailable", "Example provider: Usage unavailable"]);
+    });
+
+    it("projects a first sync after the 1st from its live readings only (#727)", async () => {
+      // An account first read on 2026-11-06 at 06:00, then each day at 06:00, summarized for
+      // 2026-11-08. Its first sync also states $1.00 a day for 2026-11-01 to 2026-11-05. The daily
+      // amount of 2026-11-01 starts at the month's start, the period of the live month to date
+      // readings, so the projection would read it as a point of the month to date series unless it
+      // is left out.
+      const lines = async (withPast: boolean) => {
+        const { store, deps } = setup("2026-11-09T00:05:00.000Z");
+        const fake = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "fake", status: "needs_attention" });
+        for (const [index, date] of ["2026-11-06", "2026-11-07", "2026-11-08"].entries()) {
+          const retrievedAt = new Date(`${date}T06:00:00.000Z`);
+          const common = { externalAccountId: "fake-acct-1", retrievedAt, provenance: { source: "provider_api" } } as const;
+          const spend = { ...common, kind: "verified_spend", metricKey: "fake.spend.month", label: "Spend this month", currency: "USD" } as const;
+          const monthToDate = { type: "period", start: new Date("2026-11-01T00:00:00.000Z"), end: new Date(`${addUtcDays(date, 1)}T00:00:00.000Z`) } as const;
+          const first = index === 0;
+          const pastDays = (first && withPast ? ["2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"] : []).map((day): AdapterMetric => {
+            const timeframe = { type: "period", start: new Date(`${day}T00:00:00.000Z`), end: new Date(`${addUtcDays(day, 1)}T00:00:00.000Z`) } as const;
+            return { ...spend, amountMinor: 100, timeframe, forDate: day };
+          });
+          store.snapshots.push(...stored(fake.id, [...pastDays, { ...spend, amountMinor: 600 + index * 100, timeframe: monthToDate }], retrievedAt, { first }));
+        }
+        await runTick(deps);
+        return summaries(store)[0]?.body;
+      };
+      const live = await lines(false);
+      // $1.00 a day from three live readings: $8.00 on 2026-11-08 06:00, plus $1.00 a day to 2026-12-01.
+      expect(live?.split("\n")).toContain("Example provider: Spending on track for $30.75 by 2026-11-30 (estimate by StackDash)");
+      expect(await lines(true)).toBe(live);
     });
 
     it("says why there is no projection with fewer than 3 days of data", async () => {

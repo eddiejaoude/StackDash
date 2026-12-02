@@ -35,7 +35,9 @@ import type { JobOutcome, SyncDeps } from "./sync-connection";
  *   (`isDailyAmount`: a past day an account's first sync stated, #706) is what a running total
  *   gained on its day, never its month to date, and a first sync shortly after midnight stores the
  *   summarized day's before its summary runs (#727). That day then has no live reading, so it
- *   reads unavailable.
+ *   reads unavailable. The daily amount of the month's first day shares the live readings' period,
+ *   so a projection would read it as a point of the month to date: after a first sync later than
+ *   the 1st, it would set the rate from one day's gain.
  * - Each provider's spend projected to the end of its billing period follows its values (#167),
  *   labeled as an estimate by StackDash, or says why there is none; a quota projected to run out
  *   before its reset, or already used up, gets a line too. Projections are as of the end of the
