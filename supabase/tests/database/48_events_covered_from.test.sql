@@ -78,9 +78,10 @@ where id in ('e72400e1-0000-4000-8000-000000000000', 'e72400e5-0000-4000-8000-00
 
 -- The migration ran before these fixtures existed, so its events_history_legacy statements run
 -- again on them, as postgres, as if they stood before it: the column is dropped in this
--- transaction, and the statements the Supabase CLI recorded for the migration that name it run in
--- their order. This breaks if a later migration makes something depend on the column; replay that
--- migration's statements too then.
+-- transaction, and the statements the Supabase CLI recorded for the migration whose SQL names it,
+-- not counting comment lines (the CLI keeps the migration's header with its first statement), run
+-- in their order. This breaks if a later migration makes something depend on the column; replay
+-- that migration's statements too then.
 alter table public.external_accounts drop column events_history_legacy;
 do $$
 declare
@@ -91,7 +92,7 @@ begin
     from supabase_migrations.schema_migrations m
     cross join lateral unnest(m.statements) with ordinality as u (statement, position)
     where m.version = '20261202120000'
-      and u.statement like '%events_history_legacy%'
+      and regexp_replace(u.statement, '^\s*--.*$', '', 'gn') like '%events_history_legacy%'
     order by u.position
   loop
     execute v_statement;
