@@ -1559,6 +1559,52 @@ describe("sync: a first sync's past days of spend", () => {
     expect(Object.keys(pastDays(result.metrics, "github.spend.actions")).at(-1)).toBe("2026-10-30");
   });
 
+  // A sync that begins on October's last day and reads October's summary after 00:00 UTC: October
+  // has ended by then, and the summary answers for November from the 1st.
+  const crossingMonthEnd = (items: readonly Readonly<{ date: string }>[]) => {
+    let clock = new Date("2026-10-31T23:59:59Z");
+    const { ctx, callsTo } = harness({
+      [summaryRoute]: (call) => {
+        if (call.url.searchParams.get("month") !== "10") return summaryOf()(call);
+        clock = new Date("2026-11-01T00:00:01Z");
+        return summaryOf(["Actions", 31])(call);
+      },
+      [usageRoute]: usageByMonth(items),
+    });
+    return { ctx: { ...ctx, now: () => clock }, callsTo };
+  };
+
+  it("reads the new month too when the month to date is read after its month ended (boundary: month end)", async () => {
+    const from = backfillFrom(new Date("2026-10-31T23:59:59Z"));
+    const { ctx, callsTo } = crossingMonthEnd(datesUntil(from, "2026-11-01").map((date) => usageItem("Actions", date, 1)));
+    const result = await githubAdapter.sync({ ...syncInput(), backfillFrom: from }, ctx);
+
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
+    // October is read as a finished month and November as this month, as a sync begun after 00:00 reads them.
+    expect(monthsRead(callsTo("GET", api(`${orgBilling}/usage/summary`)))).toEqual(["2026-10", "2026-11"]);
+    expect(monthsRead(callsTo("GET", api(`${orgBilling}/usage`)))).toEqual(["2026-8", "2026-9", "2026-10", "2026-11"]);
+    expect(monthsRead(callsTo("GET", api(`${orgBilling}/ai_credit/usage`)))).toEqual(["2026-10", "2026-11"]);
+    // Every day to October's last belongs to November's month to date, which has billed nothing yet.
+    expect(Object.keys(pastDays(result.metrics, "github.spend.actions"))).toEqual(datesUntil(from, "2026-11-01"));
+    expect(liveOf(result.metrics, "github.spend.actions")).toEqual([expect.objectContaining({ amountMinor: 0, timeframe: november })]);
+    // October's per SKU and Copilot readings are its final ones, stated on its last day.
+    expect(pastDays(result.metrics, "github.spend.actions.actions_sku")).toEqual({ "2026-10-31": 3_100 });
+    expect(result.metrics.filter((entry) => entry.metricKey === "github.spend.copilot").map((entry) => [entry.forDate, entry.timeframe])).toEqual([
+      ["2026-10-31", october],
+      [undefined, november],
+    ]);
+  });
+
+  it("states the month read after it ended as a finished month on a later sync too (boundary: month end, later sync)", async () => {
+    const { ctx } = crossingMonthEnd([]);
+    const result = await githubAdapter.sync(syncInput(), ctx);
+
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result)).toEqual([]);
+    // October's total replaces the row its last live reading stored on the 31st; November's starts on the 1st.
+    expect(pastDays(result.metrics, "github.spend.actions")).toEqual({ "2026-10-31": 3_100 });
+    expect(liveOf(result.metrics, "github.spend.actions")).toEqual([]);
+  });
+
   it("states the other months' days when GitHub refuses an earlier month, without a partial error (boundary: refused month)", async () => {
     const read = usageByMonth(datesUntil(BACKFILL_FROM, "2026-11-01").map((date) => usageItem("Actions", date, date === "2026-10-31" ? 2 : 1)));
     const { ctx, warnings } = harness({
