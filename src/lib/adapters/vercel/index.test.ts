@@ -18,6 +18,7 @@ import type { Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 import { hmacHex } from "@/lib/webhooks/signature";
 import {
+  AccountNotCoveredError,
   AdapterTimeoutError,
   AuthRevokedError,
   InvalidResponseError,
@@ -1106,6 +1107,21 @@ describe("vercelAdapter.sync", () => {
     });
     const { ctx } = makeCtx(api.fetch);
     await expect(vercelAdapter.sync(teamSync, ctx)).rejects.toBeInstanceOf(PermissionMissingError);
+  });
+
+  it.each([
+    { name: "another team than the grant's", credential: teamCredential, externalAccountId: "team_otherteam000000000000" },
+    { name: "a team on a personal account's grant", credential: hobbyCredential, externalAccountId: TEAM_ID },
+    { name: "the user behind a team's grant", credential: teamCredential, externalAccountId: USER_ID },
+  ])("refuses $name as not covered, before any request (#761, boundary: another account)", async ({ credential, externalAccountId }) => {
+    const api = fakeVercel();
+    const { ctx } = makeCtx(api.fetch);
+
+    const error = await vercelAdapter.sync({ credential, externalAccountId }, ctx).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered" });
+    expect(api.calls).toHaveLength(0);
   });
 
   it.each([

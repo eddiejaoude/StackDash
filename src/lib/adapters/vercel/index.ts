@@ -4,6 +4,7 @@ import { PROVIDER_NAMES } from "@/lib/providers";
 import { hmacHex, isFresh, safeEqual } from "@/lib/webhooks/signature";
 import type { Achievement } from "../achievements";
 import {
+  AccountNotCoveredError,
   AdapterTimeoutError,
   AuthRevokedError,
   fetchJson,
@@ -1282,8 +1283,10 @@ export const vercelAdapter: ProviderAdapter = {
   async sync(input, ctx) {
     const scope = readScope(input.credential);
     const accountId = scope.teamId === undefined ? scope.userId : scope.teamId;
+    // The grant is for one team or personal account; after a reconnect to another, the account the
+    // old grant listed is refused before any request, and the sync job marks it not covered (#761).
     if (input.externalAccountId !== accountId) {
-      throw new Error("Vercel sync was handed an external account the credential does not cover");
+      throw new AccountNotCoveredError("Vercel sync was handed an external account the credential does not cover");
     }
     // Deployments first: a disabled installation fails here with 403 instead of being read as a
     // billing permission gap.

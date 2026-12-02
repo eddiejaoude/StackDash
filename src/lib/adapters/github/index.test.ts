@@ -12,7 +12,7 @@ import { MemoryJobStore } from "@/lib/jobs/memory-store";
 import { TICK_BUDGET_MS, TICK_LEASE_SECONDS } from "@/lib/jobs/runner";
 import { achievementRuleMetricKey } from "../achievements";
 import { backfillFrom } from "../backfill";
-import { AuthRevokedError, InvalidResponseError, PermissionMissingError, ProviderUnavailableError, RateLimitedError } from "../errors";
+import { AccountNotCoveredError, AuthRevokedError, InvalidResponseError, PermissionMissingError, ProviderUnavailableError, RateLimitedError } from "../errors";
 import { validateAdapterEvents } from "../events";
 import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "../harness";
 import { validateAdapterMetrics, type AdapterMetric } from "../metrics";
@@ -657,6 +657,21 @@ describe("sync", () => {
     const { ctx } = harness();
     const result = await githubAdapter.sync(syncInput(), ctx);
     expect(metric(result.metrics, "github.spend.actions")).toMatchObject({ amountMinor: 802 });
+  });
+
+  it.each([
+    { name: "the account of the installation an earlier grant was for", externalAccountId: "9000002" },
+    { name: "the installation's own id in place of its account's", externalAccountId: INSTALLATION_ID },
+  ])("refuses $name as not covered, before minting a token (#761, boundary: another account)", async ({ externalAccountId }) => {
+    const { ctx, calls, callsTo } = harness();
+
+    const error = await githubAdapter.sync({ credential: orgCredential, externalAccountId }, ctx).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered" });
+    // Only the installation is read, to learn its account; no token is minted and nothing else is asked.
+    expect(callsTo("POST", api(`/app/installations/${INSTALLATION_ID}/access_tokens`))).toHaveLength(0);
+    expect(calls).toHaveLength(1);
   });
 
   it("counts GitHub spend once on the dashboard: each product's month, not its SKU rows and daily spend again", async () => {
