@@ -1,3 +1,4 @@
+import { createClient } from "@supabase/supabase-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { declaredDailyTotals, declaredProjectedSpend } from "@/lib/adapters/registry";
@@ -7,7 +8,7 @@ import { connectionModes, type WebhookOutcome } from "@/lib/adapters/types";
 import { addUtcDays, anomalySnapshotRange, findAnomalies, type AnomalyConnection, type AnomalyRow } from "@/lib/alerts/anomaly";
 import { log } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { Constants } from "@/lib/supabase/database.types";
+import { Constants, type Database } from "@/lib/supabase/database.types";
 import { fakeSupabase, MAX_ROWS, type Cell, type Row } from "@/lib/supabase/fake-postgrest";
 
 import { BACKOFF_CAP_MS } from "./backoff";
@@ -255,6 +256,40 @@ describe("createSupabaseJobStore listSnapshotsBetween", () => {
     expect(read.at(0)?.snapshot_date).toBe(SUMMARY_TO_DATE);
     expect(requests).toHaveLength(SUMMARY_ROW_LIMIT / MAX_ROWS);
     expect(warn).toHaveBeenCalledExactlyOnceWith("daily_summary.snapshots_truncated", { workspaceId: WORKSPACE_ID, rows: SUMMARY_ROW_LIMIT });
+  });
+});
+
+describe("createSupabaseJobStore upsertSnapshots (#711)", () => {
+  /** A store whose Data API records how many rows each upsert sends, and fails request `failAt` as Postgres would. */
+  function recordingStore(failAt?: number) {
+    const sent: number[] = [];
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      const body: unknown = JSON.parse(String(init?.body));
+      sent.push(Array.isArray(body) ? body.length : -1);
+      return sent.length === failAt
+        ? Response.json({ code: "57014", message: "canceling statement due to statement timeout" }, { status: 500 })
+        : new Response(null, { status: 201 });
+    };
+    vi.mocked(createAdminClient).mockReturnValue(
+      createClient<Database>("http://postgrest.test", "test-key", { auth: { persistSession: false, autoRefreshToken: false }, global: { fetch } }),
+    );
+    return { store: createSupabaseJobStore(), sent };
+  }
+
+  it.each([
+    { name: "no rows", perDay: 0, days: 1, sent: [] },
+    { name: "exactly one request", perDay: 500, days: 2, sent: [1000] },
+    { name: "one row past it", perDay: 667, days: 3, sent: [1000, 1000, 1] },
+  ])("sends every row once, in requests of at most SNAPSHOT_UPSERT_CHUNK_ROWS (boundary: $name)", async ({ perDay, days, sent: expected }) => {
+    const { store, sent } = recordingStore();
+    await store.upsertSnapshots(summarySnapshots(perDay, days));
+    expect(sent).toEqual(expected);
+  });
+
+  it("fails at the first request that fails and sends no further one", async () => {
+    const { store, sent } = recordingStore(2);
+    await expect(store.upsertSnapshots(summarySnapshots(667, 3))).rejects.toThrow();
+    expect(sent).toEqual([1000, 1000]);
   });
 });
 

@@ -91,6 +91,22 @@ export const ForksSchema = z.array(
 );
 export type Fork = z.infer<typeof ForksSchema>[number];
 
+// `GET /repos/{owner}/{repo}/stargazers/history` ("Get repository star history", REST API
+// endpoints for starring): stars by calendar week, newest first, at most 30 weeks a page. `week`
+// is when the week starts, in Unix seconds, and `days` the stars created on each of its 7 days,
+// Sunday first. GitHub does not guarantee that weeks and days are UTC ones, so ./star-history.ts
+// checks every week before a day is used.
+export const StarHistorySchema = z
+  .array(
+    z.object({
+      week: z.int(),
+      total: z.int().nonnegative(),
+      days: z.array(z.int().nonnegative()).length(7),
+    }),
+  )
+  .max(30);
+export type StarHistory = z.infer<typeof StarHistorySchema>;
+
 // Activity reads and webhook bodies (#62) keep only a number or id, a time, and a link: titles,
 // bodies, labels, and authors are written by people (anyone can open an issue on a public
 // repository), so they are never parsed. A link is a plain string here and dropped later unless it

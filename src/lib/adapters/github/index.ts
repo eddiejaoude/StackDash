@@ -239,7 +239,7 @@ const achievements: readonly Achievement[] = [
     id: "github.stars.hot_day",
     title: "Trending: 10 new stars in one day",
     publicTitle: "Trending: 10 new stars in one day",
-    description: "Earned when GitHub repositories StackDash already followed gain 10 or more new stars between them over one UTC day.",
+    description: "Earned when the connected GitHub repositories gain 10 or more new stars between them over one UTC day.",
     // A daily total rather than the rise in `github.stars.total`: adding a repository to the
     // installation raises the total without a single new star.
     rule: { kind: "daily_total_threshold", metricKey: starMetricNames.gainedDaily.metricKey, value: 10, sum: "single_day" },
@@ -484,6 +484,7 @@ export const githubAdapter: ProviderAdapter = {
       installation,
       input.externalAccountId,
       parseCursor(input.cursor, ctx),
+      input.backfillFrom,
     );
     const billing = await collectBilling(ctx, {
       accountType: installation.account.type,

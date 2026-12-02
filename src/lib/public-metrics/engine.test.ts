@@ -214,6 +214,16 @@ describe("computePublicMetrics: snapshot change (stars gained)", () => {
     expect(valueOf(await compute("github-stars-gained-30d", { points: [dayPoint(30, 200), point({ value: 190 })] }))).toBe(0);
   });
 
+  it("has no baseline from a first sync's past days until a later sync reads the count again (boundary: connect day)", async () => {
+    // A first sync an hour ago stored the count at the end of each day before it, all read then.
+    const firstSyncAt = new Date(AS_OF.getTime() - HOUR_MS);
+    const pastDays = [dayPoint(8, 80, { retrievedAt: firstSyncAt }), dayPoint(7, 100, { retrievedAt: firstSyncAt }), dayPoint(1, 170, { retrievedAt: firstSyncAt })];
+    const connectDay = [...pastDays, point({ value: 175, retrievedAt: firstSyncAt })];
+    expect(valueOf(await compute("github-stars-gained-7d", { accounts: [account({ lastSyncedAt: firstSyncAt })], points: connectDay }))).toBe("not_enough_history");
+    // The next hourly sync replaces today's row with a reading taken after the past days were.
+    expect(valueOf(await compute("github-stars-gained-7d", { points: [...pastDays, point({ value: 176 })] }))).toBe(76);
+  });
+
   it("adds up only accounts with a baseline, so a new account understates rather than overstates", async () => {
     const result = await compute("github-stars-gained-7d", {
       accounts: [account(), account({ accountId: "acct-new" })],
