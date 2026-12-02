@@ -11,10 +11,11 @@ import {
 } from "@/lib/crypto/credentials";
 import { encryptedFromRow, encryptedToColumns } from "@/lib/data/credentials";
 import { destinationSecretAad } from "@/lib/data/notification-destinations";
+import { webhookEndpointSecretAad } from "@/lib/data/webhook-endpoints";
 import type { Database } from "@/lib/supabase/database.types";
 
 /*
- * Re-encryption of stored secrets under the current key (#35, #153), driven by
+ * Re-encryption of stored secrets under the current key (#35, #153, #764), driven by
  * `scripts/rotate-encryption-key.ts` (`npm run keys:rotate`), whose header holds the operator
  * procedure. The service role client and the current key id are passed in, so the rotation runs
  * against a fake PostgREST in tests and never against a client built at import.
@@ -39,7 +40,11 @@ export type SealedTable = {
   remaining: () => Promise<number | null>;
 };
 
-/** The tables holding sealed secrets: connection credentials, then alert channel URLs. */
+/**
+ * Every table holding secrets sealed under the encryption key: connection credentials, alert
+ * channel URLs, then per-connection webhook endpoint secrets. A sealed table missing here keeps its
+ * rows on the old key while "remaining" reads 0, and they become unreadable once that key is gone.
+ */
 export function sealedTables(supabase: Admin, keyId: string): SealedTable[] {
   return [
     {
@@ -109,6 +114,44 @@ export function sealedTables(supabase: Admin, keyId: string): SealedTable[] {
           .select("destination_id", { count: "exact", head: true })
           .neq("key_id", keyId);
         if (error) throw new Error(`Counting notification_destination_secrets failed (code ${error.code}).`);
+        return count;
+      },
+    },
+    // Keyed by connection_id rather than the endpoint's own id: it is unique (one endpoint per
+    // connection, webhook_endpoints_connection_id_key, which also indexes the keyset order) and it
+    // is what the associated data binds, so the row shape and AAD match the other tables.
+    {
+      label: "webhook_endpoints",
+      aad: (row) => webhookEndpointSecretAad(row.workspace_id, row.id),
+      async page(cursor) {
+        let query = supabase
+          .from("webhook_endpoints")
+          .select("connection_id, workspace_id, key_id, iv, ciphertext, auth_tag")
+          .neq("key_id", keyId)
+          .order("connection_id", { ascending: true })
+          .limit(BATCH_SIZE);
+        if (cursor !== null) query = query.gt("connection_id", cursor);
+        const { data, error } = await query;
+        if (error) throw new Error(`Reading webhook_endpoints failed (code ${error.code}).`);
+        return data.map(({ connection_id, ...rest }) => ({ id: connection_id, ...rest }));
+      },
+      async replace(row, sealed) {
+        const { data, error } = await supabase
+          .from("webhook_endpoints")
+          .update({ ...sealed, updated_at: new Date().toISOString() })
+          .eq("connection_id", row.id)
+          .eq("key_id", row.key_id)
+          .eq("iv", row.iv)
+          .select("connection_id");
+        if (error) throw new Error(`Updating webhook_endpoints failed (code ${error.code}).`);
+        return data.length > 0;
+      },
+      async remaining() {
+        const { count, error } = await supabase
+          .from("webhook_endpoints")
+          .select("connection_id", { count: "exact", head: true })
+          .neq("key_id", keyId);
+        if (error) throw new Error(`Counting webhook_endpoints failed (code ${error.code}).`);
         return count;
       },
     },

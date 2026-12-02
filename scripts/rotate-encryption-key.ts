@@ -1,6 +1,7 @@
 /*
- * Re-encrypts stored secrets under the current encryption key (issue #35): connection credentials
- * and, since #153, the sealed webhook URLs of alert channels.
+ * Re-encrypts stored secrets under the current encryption key (issue #35): connection credentials,
+ * since #153 the sealed webhook URLs of alert channels, and since #764 the secrets of
+ * per-connection webhook endpoints. `sealedTables` in `src/lib/crypto/rotation.ts` lists them.
  *
  * Run with `npm run keys:rotate`. Reads `.env.local` when present; otherwise the variables must
  * already be in the environment (hosted: run it where the production variables are set).
@@ -23,8 +24,9 @@
  *    links in emails sent before the rotation stop working at this step; every newer email works.
  *
  * Rows that cannot be decrypted (key not configured, or failed authentication) are counted as
- * unreadable and left untouched; those connections need reconnecting and those channels need
- * their URL again. The exit code is 1 when any row was unreadable.
+ * unreadable and left untouched; those connections need reconnecting, those channels need
+ * their URL again, and those connections' webhooks need setting up again. The exit code is 1 when
+ * any row was unreadable.
  *
  * Each row is updated with a compare-and-set on its old key id and IV, so a secret written
  * concurrently by the app (for example a token refresh) is never overwritten with stale content.

@@ -2,19 +2,27 @@ import { randomBytes } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { GITLAB_TOKEN_HEADER, gitlabAdapter } from "@/lib/adapters/gitlab";
+import type { Secret } from "@/lib/adapters/types";
 import { credentialAad, currentKeyId, decryptSecret, encryptSecret, keyIdFor } from "@/lib/crypto/credentials";
 import { encryptedFromRow, encryptedToColumns, fromBytea, toBytea } from "@/lib/data/credentials";
 import { destinationSecretAad } from "@/lib/data/notification-destinations";
+import { loadWebhookEndpoint, webhookEndpointSecretAad } from "@/lib/data/webhook-endpoints";
+import { log } from "@/lib/log/logger";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { fakeSupabase, type Filter, type IncomingRequest, type Row } from "@/lib/supabase/fake-postgrest";
 
 import { BATCH_SIZE, rotate, rotateAll, sealedTables, summaryLine, type Counts, type SealedTable } from "./rotation";
 
 /*
- * `npm run keys:rotate` (#35, #153, #606) against a fake PostgREST with the real cipher: every row
- * on an old key ends up under the current key with the same plaintext, bound to its own table's
+ * `npm run keys:rotate` (#35, #153, #606, #764) against a fake PostgREST with the real cipher: every
+ * row on an old key ends up under the current key with the same plaintext, bound to its own table's
  * AAD, and nothing the rotation cannot prove it owns (a newer concurrent write, a row it cannot
- * decrypt) is overwritten.
+ * decrypt) is overwritten. A rotated webhook endpoint secret is then read the way the webhook route
+ * reads it, with the old key gone.
  */
+
+vi.mock("@/lib/supabase/admin");
 
 // Keys are generated per run so no key material is ever committed.
 const OLD_KEY = randomBytes(32).toString("base64");
@@ -51,7 +59,7 @@ afterEach(() => {
 });
 
 type TableCase = Readonly<{
-  label: "connection_credentials" | "notification_destination_secrets";
+  label: "connection_credentials" | "notification_destination_secrets" | "webhook_endpoints";
   key: "connection_id" | "destination_id";
   aad: (workspaceId: string, id: string) => string;
 }>;
@@ -59,6 +67,8 @@ type TableCase = Readonly<{
 const TABLES: readonly TableCase[] = [
   { label: "connection_credentials", key: "connection_id", aad: credentialAad },
   { label: "notification_destination_secrets", key: "destination_id", aad: destinationSecretAad },
+  // One endpoint per connection, keyed and bound by its connection's id.
+  { label: "webhook_endpoints", key: "connection_id", aad: webhookEndpointSecretAad },
 ];
 
 function rowId(index: number): string {
@@ -265,13 +275,15 @@ describe.each(TABLES)("rotate on $label", (table) => {
   });
 });
 
-describe("rotate across both tables", () => {
-  it("binds each table's rows to its own AAD, so a secret sealed under the other table's AAD is unreadable", async () => {
+describe("rotate across every table", () => {
+  it("binds each table's rows to its own AAD, so a secret sealed under another table's AAD is unreadable", async () => {
     const id = rowId(0);
-    // The same id and workspace in both tables, each sealed under the other table's AAD.
+    // The same id and workspace in every table, each sealed under another table's AAD.
     const crossed = {
       connection_credentials: [{ connection_id: id, workspace_id: WORKSPACE_ID, ...sealUnder(OLD_KEY, "a", destinationSecretAad(WORKSPACE_ID, id)), updated_at: SEEDED_AT }],
       notification_destination_secrets: [{ destination_id: id, workspace_id: WORKSPACE_ID, ...sealUnder(OLD_KEY, "b", credentialAad(WORKSPACE_ID, id)), updated_at: SEEDED_AT }],
+      // A connection credential copied into the connection's endpoint row.
+      webhook_endpoints: [{ connection_id: id, workspace_id: WORKSPACE_ID, ...sealUnder(OLD_KEY, "c", credentialAad(WORKSPACE_ID, id)), updated_at: SEEDED_AT }],
     };
     const fake = fakeSupabase(crossed);
 
@@ -281,8 +293,85 @@ describe("rotate across both tables", () => {
     expect(results).toEqual([
       { label: "connection_credentials", counts: counts(1, 0, 0, 1) },
       { label: "notification_destination_secrets", counts: counts(1, 0, 0, 1) },
+      { label: "webhook_endpoints", counts: counts(1, 0, 0, 1) },
     ]);
     expect(fake.tables).toEqual(crossed);
+  });
+});
+
+describe("a webhook endpoint secret once the old key is removed", () => {
+  const ENDPOINT_ID = "76400000-0000-4000-8000-000000000001";
+  const CONNECTION_ID = rowId(0);
+  // Generated per run, like the keys: the secret StackDash makes for a connection (32 random bytes).
+  const SECRET_VALUE = randomBytes(32).toString("base64url");
+  const DELIVERY_ID = "764-delivery";
+  const NOW = new Date("2026-12-02T09:00:00.000Z");
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The endpoint as insertWebhookEndpoint sealed it while the old key was current: `{ v: 1, secret }`. */
+  function endpointUnderOldKey(): Row {
+    const aad = webhookEndpointSecretAad(WORKSPACE_ID, CONNECTION_ID);
+    return {
+      id: ENDPOINT_ID,
+      workspace_id: WORKSPACE_ID,
+      connection_id: CONNECTION_ID,
+      provider: "gitlab",
+      ...sealUnder(OLD_KEY, JSON.stringify({ v: 1, secret: SECRET_VALUE }), aad),
+      updated_at: SEEDED_AT,
+    };
+  }
+
+  /** Step 5 of the procedure: only the new key is configured. */
+  function removeOldKey(): void {
+    vi.stubEnv("STACKDASH_ENCRYPTION_KEYS_PREVIOUS", "");
+  }
+
+  /**
+   * Serves loadWebhookEndpoint's read of `row` with its connection active, as PostgREST answers
+   * `connections!inner(status)`; the fake PostgREST refuses a hinted embed, so it is answered here.
+   */
+  function serveEndpoint(row: Row | undefined): void {
+    const { db } = fakeSupabase({}, {}, ({ table }) => (table === "webhook_endpoints" ? Response.json(row === undefined ? [] : [{ ...row, connections: { status: "active" } }]) : undefined));
+    vi.mocked(createAdminClient).mockReturnValue(db);
+  }
+
+  /** A delivery to a GitLab webhook added by hand, which carries the secret as its secret token. */
+  function verifyGitlabDelivery(token: string, secret: Secret) {
+    const descriptor = gitlabAdapter.webhooks;
+    if (descriptor === undefined) throw new Error("the GitLab adapter declares no webhook");
+    const request = { headers: new Headers({ [GITLAB_TOKEN_HEADER]: token, "webhook-id": DELIVERY_ID }), rawBody: new TextEncoder().encode("{}") };
+    return descriptor.verify(request, secret, NOW);
+  }
+
+  it("verifies a delivery under the new key alone once rotated, and refuses one with another token", async () => {
+    const fake = fakeSupabase({ webhook_endpoints: [endpointUnderOldKey()] });
+    const sealed = sealedTables(fake.db, currentKeyId()).find((table) => table.label === "webhook_endpoints");
+    if (sealed === undefined) throw new Error("No sealed table webhook_endpoints");
+
+    expect(await rotate(sealed)).toEqual(counts(1, 1, 0, 0));
+    expect(await sealed.remaining()).toBe(0);
+
+    removeOldKey();
+    serveEndpoint(fake.tables.webhook_endpoints?.[0]);
+    const endpoint = await loadWebhookEndpoint(ENDPOINT_ID);
+
+    if (endpoint === null) throw new Error("The rotated endpoint did not load under the new key");
+    expect(endpoint).toMatchObject({ id: ENDPOINT_ID, provider: "gitlab", workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, connectionRevoked: false });
+    expect(verifyGitlabDelivery(SECRET_VALUE, endpoint.secret)).toEqual({ ok: true, deliveryId: DELIVERY_ID });
+    expect(verifyGitlabDelivery(`${SECRET_VALUE.slice(0, -1)}x`, endpoint.secret)).toEqual({ ok: false, reason: "bad_signature" });
+  });
+
+  it("refuses every delivery when the old key is removed before the endpoint was rotated (boundary: endpoint left on the old key)", async () => {
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    serveEndpoint(endpointUnderOldKey());
+    removeOldKey();
+
+    // Null is what the route answers with 404, so no delivery reaches verification.
+    expect(await loadWebhookEndpoint(ENDPOINT_ID)).toBeNull();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("webhook_endpoint.secret_unreadable", { endpointId: ENDPOINT_ID, keyId: keyIdFor(Buffer.from(OLD_KEY, "base64")) });
   });
 });
 
@@ -291,7 +380,8 @@ describe("rotateAll", () => {
     { unreadableIn: [], exitCode: 0 },
     { unreadableIn: ["connection_credentials"], exitCode: 1 },
     { unreadableIn: ["notification_destination_secrets"], exitCode: 1 },
-    { unreadableIn: ["connection_credentials", "notification_destination_secrets"], exitCode: 1 },
+    { unreadableIn: ["webhook_endpoints"], exitCode: 1 },
+    { unreadableIn: ["connection_credentials", "notification_destination_secrets", "webhook_endpoints"], exitCode: 1 },
   ])("prints each table's counts in turn and exits $exitCode with an unreadable row in $unreadableIn (boundary: unreadable rows summed across tables)", async ({ unreadableIn, exitCode }) => {
     const fake = fakeSupabase(
       Object.fromEntries(
