@@ -2,7 +2,9 @@ import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { Logger } from "@/lib/log/logger";
 import { AuthRevokedError, InvalidResponseError, PermissionMissingError, ProviderUnavailableError, RateLimitedError } from "../errors";
+import { backfillFrom } from "../backfill";
 import { validateAdapterEvents } from "../events";
+import { checkSyncResult } from "../harness";
 import { validateAdapterMetrics, type AdapterMetric } from "../metrics";
 import {
   Secret,
@@ -48,6 +50,9 @@ import webhookPipeline from "./fixtures/webhook-pipeline.json"; // "Pipeline eve
 import webhookRelease from "./fixtures/webhook-release.json"; // "Release events"
 
 const NOW = new Date("2026-11-05T12:00:00Z");
+// Where a sync with no cursor reads activity from: 00:00 UTC on 2026-09-04, 62 days back (#724).
+const EVENTS_FROM = backfillFrom(NOW);
+const EVENTS_SINCE = `${EVENTS_FROM}T00:00:00.000Z`;
 const NAMESPACE_ID = "2";
 const PROJECT_ID = 9;
 const REDIRECT_URI = "https://stackdash.example.com/api/connections/gitlab/callback";
@@ -399,12 +404,13 @@ describe("sync", () => {
     expect(result.cursor).toBe(JSON.stringify({ v: 1, since: NOW.toISOString() }));
   });
 
-  it("reads seven days back on the first sync and ten minutes before the cursor after that", async () => {
+  it("reads back to 00:00 UTC 62 days before on the first sync and ten minutes before the cursor after that", async () => {
     const first = harness();
-    await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID }, first.ctx);
-    expect(first.callsTo("GET", `${projectPath}/pipelines`)[0]?.url.searchParams.get("updated_after")).toBe(
-      "2026-10-29T12:00:00.000Z",
-    );
+    const result = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID }, first.ctx);
+    expect(first.callsTo("GET", `${projectPath}/pipelines`)[0]?.url.searchParams.get("updated_after")).toBe(EVENTS_SINCE);
+    // No page was full, so every list reached the start (#724).
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(JSON.parse(result.cursor ?? "")).toEqual({ v: 1, since: NOW.toISOString() });
 
     const next = harness();
     const cursor = JSON.stringify({ v: 1, since: "2026-11-05T11:00:00.000Z" });
@@ -435,11 +441,105 @@ describe("sync", () => {
     expect(result.events.filter((event) => event.typeId === "gitlab.release.published")).toEqual([]);
   });
 
-  it("restarts from the lookback with a warning when the cursor is unreadable", async () => {
+  it("reads back to the backfill start again with a warning when the cursor is unreadable", async () => {
     const { ctx, callsTo, warnings } = harness();
-    await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, cursor: "not json" }, ctx);
+    const result = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, cursor: "not json" }, ctx);
     expect(warnings).toContain("gitlab.sync.cursor_reset");
-    expect(callsTo("GET", `${projectPath}/pipelines`)[0]?.url.searchParams.get("updated_after")).toBe("2026-10-29T12:00:00.000Z");
+    expect(callsTo("GET", `${projectPath}/pipelines`)[0]?.url.searchParams.get("updated_after")).toBe(EVENTS_SINCE);
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
+  });
+
+  describe("activity from the backfill start (#724)", () => {
+    const HOUR_MS = 3_600_000;
+    const iso = (at: number) => new Date(at).toISOString();
+    // 150 successful pipelines an hour apart: one page of 100 holds the newest 100.
+    const times = Array.from({ length: 150 }, (_, index) => NOW.getTime() - (index + 1) * HOUR_MS);
+    const oldestRead = iso(NOW.getTime() - 100 * HOUR_MS);
+
+    /** GET /projects/:id/pipelines over `times`, newest first, after `updated_after` and before `updated_before`. */
+    const pipelineHistory: Handler = (request) => {
+      const after = Date.parse(request.url.searchParams.get("updated_after") ?? "");
+      const before = request.url.searchParams.get("updated_before");
+      const matching = times.filter((at) => at > after && (before === null || at < Date.parse(before))).sort((a, b) => b - a);
+      return json(
+        matching.slice(0, Number(request.url.searchParams.get("per_page"))).map((at) => ({
+          id: at / 1000,
+          iid: at / 1000,
+          status: "success",
+          ref: "main",
+          web_url: `https://gitlab.com/group1/html5-boilerplate/-/pipelines/${at / 1000}`,
+          updated_at: iso(at),
+        })),
+      );
+    };
+    const pipelineKeys = (result: SyncResult) => result.events.filter((event) => event.typeId === "gitlab.pipeline.succeeded").map((event) => event.dedupeKey);
+
+    async function firstSync() {
+      const { ctx } = harness({ [`GET ${projectPath}/pipelines`]: pipelineHistory });
+      return gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, backfillFrom: EVENTS_FROM }, ctx);
+    }
+
+    it("keeps a full list's place uncovered, then is covered once a later sync reads it back to the start", async () => {
+      const first = await firstSync();
+      expect(first.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(first.cursor ?? "")).toEqual({
+        v: 1,
+        since: NOW.toISOString(),
+        backfill: { from: EVENTS_FROM, projects: { [String(PROJECT_ID)]: { pipelines: oldestRead } } },
+      });
+
+      const later = new Date(NOW.getTime() + HOUR_MS);
+      const next = harness({ [`GET ${projectPath}/pipelines`]: pipelineHistory }, later);
+      const second = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, ...(first.cursor === undefined ? {} : { cursor: first.cursor }) }, next.ctx);
+      // The newer page, then one page of the pipelines still to read, up to a second past the oldest read.
+      expect(next.callsTo("GET", `${projectPath}/pipelines`).map((call) => [call.url.searchParams.get("updated_after"), call.url.searchParams.get("updated_before")])).toEqual([
+        ["2026-11-05T11:50:00.000Z", null],
+        [EVENTS_SINCE, iso(Date.parse(oldestRead) + 1000)],
+      ]);
+      // The other lists were read back to the start already: one newer page each.
+      expect(next.callsTo("GET", `${projectPath}/deployments`)).toHaveLength(1);
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+      expect(JSON.parse(second.cursor ?? "")).toEqual({ v: 1, since: later.toISOString() });
+      expect(checkSyncResult(gitlabAdapter, NAMESPACE_ID, second, { now: later })).toEqual([]);
+      expect(new Set([...pipelineKeys(first), ...pipelineKeys(second)]).size).toBe(150);
+    });
+
+    it("reads a project no longer among the most recently active by its id (boundary)", async () => {
+      const first = await firstSync();
+      const next = harness({
+        [`GET ${projectPath}/pipelines`]: pipelineHistory,
+        [`GET /api/v4/groups/${NAMESPACE_ID}/projects`]: () => json([]),
+        [`GET ${projectPath}`]: () => json(projects[0]),
+      });
+      const second = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, ...(first.cursor === undefined ? {} : { cursor: first.cursor }) }, next.ctx);
+      expect(next.callsTo("GET", `${projectPath}/pipelines`).map((call) => call.url.searchParams.get("updated_before"))).toEqual([iso(Date.parse(oldestRead) + 1000)]);
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+    });
+
+    it("drops the backfill of a project that is gone, and is covered without it (boundary: 404)", async () => {
+      const first = await firstSync();
+      const next = harness({
+        [`GET /api/v4/groups/${NAMESPACE_ID}/projects`]: () => json([]),
+        [`GET ${projectPath}`]: () => json({ message: "404 Project Not Found" }, 404),
+      });
+      const second = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, ...(first.cursor === undefined ? {} : { cursor: first.cursor }) }, next.ctx);
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+    });
+
+    it("goes on to the next releases page when a full one is all after the start", async () => {
+      const release = (index: number) => ({ tag_name: `v1.${index}`, released_at: iso(NOW.getTime() - (index + 1) * HOUR_MS) });
+      const releasePages: Handler = (request) =>
+        json(request.url.searchParams.get("page") === "2" ? [release(20)] : Array.from({ length: 20 }, (_, index) => release(index)));
+      const { ctx } = harness({ [`GET ${projectPath}/releases`]: releasePages });
+      const first = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID }, ctx);
+      expect(JSON.parse(first.cursor ?? "").backfill).toEqual({ from: EVENTS_FROM, projects: { [String(PROJECT_ID)]: { releases: 2 } } });
+
+      const next = harness({ [`GET ${projectPath}/releases`]: releasePages }, new Date(NOW.getTime() + HOUR_MS));
+      const second = await gitlabAdapter.sync({ credential, externalAccountId: NAMESPACE_ID, ...(first.cursor === undefined ? {} : { cursor: first.cursor }) }, next.ctx);
+      expect(next.callsTo("GET", `${projectPath}/releases`).map((call) => call.url.searchParams.get("page"))).toEqual([null, "2"]);
+      expect(second.events.some((event) => event.title.includes("v1.20"))).toBe(true);
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+    });
   });
 
   it("keeps the estimated quota but reports a partial error when GitLab hides usage from a non-owner", async () => {

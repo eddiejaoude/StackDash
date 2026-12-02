@@ -11,6 +11,7 @@ import {
   PermissionMissingError,
   readOAuthErrorCode,
 } from "../errors";
+import { eventsBackfillFrom, utcDayStartMs } from "../backfill";
 import type { ActivityEvent, EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
 import {
@@ -42,6 +43,7 @@ import {
   PipelinesSchema,
   ProjectHookSchema,
   ProjectIdSchema,
+  ProjectSchema,
   ProjectsSchema,
   ReleaseHookSchema,
   ReleasesSchema,
@@ -92,14 +94,18 @@ const NAMESPACE_PAGE_SIZE = 100;
 const MAX_NAMESPACE_PAGES = 5;
 // Activity is read for this many projects per namespace, most recently active first.
 export const MAX_ACTIVITY_PROJECTS = 10;
-// One page per endpoint per project; a full page is logged because older items were skipped.
+// One page per list per project on each read; a full page is logged because older items were
+// skipped. While a backfill is pending (#724), a full page's list goes on from its oldest item on
+// the next sync, one page more per list.
 const ACTIVITY_PAGE_SIZE = 100;
 const RELEASE_PAGE_SIZE = 20;
 const MAX_USAGE_PROJECTS = 20;
-const FIRST_SYNC_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 // Re-read a little before the cursor so an item written while the last sync ran is not missed.
 // Dedupe keys make the overlap idempotent.
 const CURSOR_OVERLAP_MS = 10 * 60 * 1000;
+// A backfill page reads its list up to a second past the oldest item read before: an item in the
+// same second as it is read again rather than skipped, and the dedupe key absorbs it.
+const BACKFILL_UNTIL_SLACK_MS = 1000;
 // Two shortened parts plus the fixed words stay inside the event model's 200 character title.
 const TITLE_PART_MAX = 70;
 const BYTES_PER_GIB = 2 ** 30;
@@ -698,48 +704,107 @@ async function readProjectList<T>(
   }
 }
 
+/**
+ * Where a project's lists go on with a backfill (#724): the oldest `updated_at` or `merged_at` read
+ * on a full page, or the releases page to read next. A list left out has been read back to the start.
+ */
+const ProjectBackfillSchema = z.strictObject({
+  pipelines: z.iso.datetime().optional(),
+  deployments: z.iso.datetime().optional(),
+  merge_requests: z.iso.datetime().optional(),
+  releases: z.int().positive().optional(),
+});
+type ProjectBackfill = z.infer<typeof ProjectBackfillSchema>;
+
+function oldestIso(times: readonly Date[]): string | undefined {
+  return times.length === 0 ? undefined : new Date(Math.min(...times.map((time) => time.getTime()))).toISOString();
+}
+
+/**
+ * One page of each of a project's lists, newest first, from `after`: every list on a newer read,
+ * or on a backfill page only the lists `places` names, each up to its place. `more` says where each
+ * list whose page was full goes on.
+ */
 async function projectActivity(
   ctx: OAuthContext,
   credential: OAuthCredential,
   project: Project,
   externalAccountId: string,
-  since: Date,
+  after: Date,
   now: Date,
-): Promise<ActivityEvent[]> {
+  places?: ProjectBackfill,
+): Promise<{ events: ActivityEvent[]; more: ProjectBackfill }> {
   const path = `/projects/${project.id}`;
-  const after = since.toISOString();
+  const afterIso = after.toISOString();
   const page = String(ACTIVITY_PAGE_SIZE);
+  const reads = (list: keyof ProjectBackfill) => places === undefined || places[list] !== undefined;
+  const upTo = (param: string, place: string | undefined): Record<string, string> =>
+    place === undefined ? {} : { [param]: new Date(Date.parse(place) + BACKFILL_UNTIL_SLACK_MS).toISOString() };
+  const releasesPage = places?.releases ?? 1;
   const [pipelines, deployments, mergeRequests, releases] = await Promise.all([
-    readProjectList(
-      ctx,
-      credential,
-      apiUrl(`${path}/pipelines`, { scope: "finished", updated_after: after, order_by: "updated_at", sort: "desc", per_page: page }),
-      PipelinesSchema,
-      ACTIVITY_PAGE_SIZE,
-    ),
-    // `updated_after` needs `order_by=updated_at`, or GitLab answers 400 (Deployments API).
-    readProjectList(
-      ctx,
-      credential,
-      apiUrl(`${path}/deployments`, { updated_after: after, order_by: "updated_at", sort: "desc", per_page: page }),
-      DeploymentsSchema,
-      ACTIVITY_PAGE_SIZE,
-    ),
-    readProjectList(
-      ctx,
-      credential,
-      apiUrl(`${path}/merge_requests`, { state: "merged", merged_after: after, order_by: "merged_at", sort: "desc", per_page: page }),
-      MergeRequestsSchema,
-      ACTIVITY_PAGE_SIZE,
-    ),
-    // No date filter exists for releases, so the newest page is read and filtered here.
-    readProjectList(
-      ctx,
-      credential,
-      apiUrl(`${path}/releases`, { order_by: "released_at", sort: "desc", per_page: String(RELEASE_PAGE_SIZE) }),
-      ReleasesSchema,
-      RELEASE_PAGE_SIZE,
-    ),
+    reads("pipelines")
+      ? readProjectList(
+          ctx,
+          credential,
+          apiUrl(`${path}/pipelines`, {
+            scope: "finished",
+            updated_after: afterIso,
+            ...upTo("updated_before", places?.pipelines),
+            order_by: "updated_at",
+            sort: "desc",
+            per_page: page,
+          }),
+          PipelinesSchema,
+          ACTIVITY_PAGE_SIZE,
+        )
+      : [],
+    // `updated_after` and `updated_before` need `order_by=updated_at`, or GitLab answers 400 (Deployments API).
+    reads("deployments")
+      ? readProjectList(
+          ctx,
+          credential,
+          apiUrl(`${path}/deployments`, {
+            updated_after: afterIso,
+            ...upTo("updated_before", places?.deployments),
+            order_by: "updated_at",
+            sort: "desc",
+            per_page: page,
+          }),
+          DeploymentsSchema,
+          ACTIVITY_PAGE_SIZE,
+        )
+      : [],
+    reads("merge_requests")
+      ? readProjectList(
+          ctx,
+          credential,
+          apiUrl(`${path}/merge_requests`, {
+            state: "merged",
+            merged_after: afterIso,
+            ...upTo("merged_before", places?.merge_requests),
+            order_by: "merged_at",
+            sort: "desc",
+            per_page: page,
+          }),
+          MergeRequestsSchema,
+          ACTIVITY_PAGE_SIZE,
+        )
+      : [],
+    // No date filter exists for releases, so the newest pages are read and filtered here.
+    reads("releases")
+      ? readProjectList(
+          ctx,
+          credential,
+          apiUrl(`${path}/releases`, {
+            order_by: "released_at",
+            sort: "desc",
+            per_page: String(RELEASE_PAGE_SIZE),
+            ...(releasesPage === 1 ? {} : { page: String(releasesPage) }),
+          }),
+          ReleasesSchema,
+          RELEASE_PAGE_SIZE,
+        )
+      : [],
   ]);
 
   const events: ActivityEvent[] = [];
@@ -750,15 +815,48 @@ async function projectActivity(
   for (const deployment of deployments) push(deploymentEvent(project, deployment, externalAccountId));
   for (const mergeRequest of mergeRequests) push(mergeRequestEvent(project, mergeRequest, externalAccountId));
   for (const release of releases) {
-    if (release.released_at.getTime() <= since.getTime()) continue;
+    if (release.released_at.getTime() <= after.getTime()) continue;
     push(releaseEvent(project, release, externalAccountId, now));
   }
-  return events;
+
+  const more: ProjectBackfill = {};
+  const full = (items: readonly unknown[]) => items.length >= ACTIVITY_PAGE_SIZE;
+  const pipelinesFrom = full(pipelines) ? oldestIso(pipelines.map((pipeline) => pipeline.updated_at)) : undefined;
+  const deploymentsFrom = full(deployments) ? oldestIso(deployments.map((deployment) => deployment.updated_at)) : undefined;
+  const mergedFrom = full(mergeRequests) ? oldestIso(mergeRequests.flatMap((mergeRequest) => mergeRequest.merged_at ?? [])) : undefined;
+  if (pipelinesFrom !== undefined) more.pipelines = pipelinesFrom;
+  if (deploymentsFrom !== undefined) more.deployments = deploymentsFrom;
+  if (mergedFrom !== undefined) more.merge_requests = mergedFrom;
+  if (releases.length >= RELEASE_PAGE_SIZE && releases.every((release) => release.released_at.getTime() > after.getTime())) {
+    more.releases = releasesPage + 1;
+  }
+  return { events, more };
 }
 
-const CursorSchema = z.strictObject({ v: z.literal(1), since: z.iso.datetime() });
+/** A project a backfill still has to read, when it is no longer among the most recently active. */
+async function readProject(ctx: OAuthContext, credential: OAuthCredential, id: string): Promise<Project | undefined> {
+  try {
+    return await getJson(ctx, credential, apiUrl(`/projects/${encodeURIComponent(id)}`), ProjectSchema);
+  } catch (error) {
+    // Deleted, or out of the grant's reach: its activity can be read no more.
+    if (error instanceof PermissionMissingError || (error instanceof InvalidResponseError && error.status === 404)) return undefined;
+    throw error;
+  }
+}
 
-function readCursor(raw: string | undefined, ctx: OAuthContext): Date | undefined {
+/**
+ * `since` is when the previous sync started. `backfill` is there while the first read back to
+ * 00:00 UTC on `backfill.from` (#724) that stopped at a full page catches up: each project's lists
+ * still to read and where they go on.
+ */
+const CursorSchema = z.strictObject({
+  v: z.literal(1),
+  since: z.iso.datetime(),
+  backfill: z.strictObject({ from: z.iso.date(), projects: z.record(z.string(), ProjectBackfillSchema) }).optional(),
+});
+type Cursor = z.infer<typeof CursorSchema>;
+
+function readCursor(raw: string | undefined, ctx: OAuthContext): Cursor | undefined {
   if (raw === undefined) return undefined;
   let json: unknown;
   try {
@@ -768,8 +866,8 @@ function readCursor(raw: string | undefined, ctx: OAuthContext): Date | undefine
     json = undefined;
   }
   const parsed = CursorSchema.safeParse(json);
-  if (parsed.success) return new Date(parsed.data.since);
-  // Our own value came back unreadable: start over with the first-sync lookback.
+  if (parsed.success) return parsed.data;
+  // Our own value came back unreadable: start over with a read back to the backfill start.
   ctx.logger.warn("gitlab.sync.cursor_reset", {});
   return undefined;
 }
@@ -1249,33 +1347,75 @@ export const gitlabAdapter: ProviderAdapter = {
     return SCOPES.filter((scope) => !grant.scopes.includes(scope));
   },
 
-  async sync({ credential, externalAccountId, cursor }, ctx): Promise<SyncResult> {
+  /**
+   * The ten most recently active projects' activity, one page per list. An account's first sync, or
+   * one whose cursor came back unreadable, reads back to its backfill start (#724), and the
+   * namespace's events are covered from that day once every list has reached it. A list whose page
+   * was full keeps where it stopped: each later sync reads a page more of it, back to the start,
+   * after the newer page, from a project's id when it is no longer among the ten.
+   */
+  async sync({ credential, externalAccountId, cursor, backfillFrom }, ctx): Promise<SyncResult> {
     const now = ctx.now();
     if (!/^\d+$/.test(externalAccountId)) {
       throw new InvalidResponseError("GitLab sync was handed an external account that is not a namespace id");
     }
     const namespace = await getJson(ctx, credential, apiUrl(`/namespaces/${externalAccountId}`), NamespaceSchema);
     const previous = readCursor(cursor, ctx);
-    const since = new Date(
-      previous === undefined ? now.getTime() - FIRST_SYNC_LOOKBACK_MS : previous.getTime() - CURSOR_OVERLAP_MS,
-    );
+    let since: Date;
+    let backfill: Readonly<{ from: string; start: Date }> | undefined;
+    if (previous === undefined) {
+      const from = eventsBackfillFrom(backfillFrom, now);
+      since = new Date(utcDayStartMs(from));
+      backfill = { from, start: since };
+    } else {
+      since = new Date(Date.parse(previous.since) - CURSOR_OVERLAP_MS);
+      backfill = previous.backfill === undefined ? undefined : { from: previous.backfill.from, start: new Date(utcDayStartMs(previous.backfill.from)) };
+    }
 
     const [usage, projects] = await Promise.all([
       readUsage(ctx, credential, namespace, now),
       listProjects(ctx, credential, namespace),
     ]);
 
-    const events: ActivityEvent[] = [];
+    // Keyed by dedupe key: a backfill page reads its list's oldest second again.
+    const events = new Map<string, ActivityEvent>();
+    const keep = (read: Readonly<{ events: readonly ActivityEvent[] }>) => {
+      for (const event of read.events) events.set(event.dedupeKey, event);
+    };
+    const pending = new Map(Object.entries(previous?.backfill?.projects ?? {}));
     // One project at a time: each already sends four requests at once.
     for (const project of projects) {
-      events.push(...(await projectActivity(ctx, credential, project, externalAccountId, since, now)));
+      const read = await projectActivity(ctx, credential, project, externalAccountId, since, now);
+      keep(read);
+      if (backfill === undefined) continue;
+      // A list whose newer page was full goes on from there instead, so nothing between is skipped.
+      const places = { ...pending.get(String(project.id)), ...read.more };
+      if (Object.keys(places).length === 0) pending.delete(String(project.id));
+      else pending.set(String(project.id), places);
+    }
+    if (previous !== undefined && backfill !== undefined) {
+      const listed = new Map(projects.map((project) => [String(project.id), project]));
+      for (const [id, places] of [...pending]) {
+        const project = listed.get(id) ?? (await readProject(ctx, credential, id));
+        const read = project === undefined ? undefined : await projectActivity(ctx, credential, project, externalAccountId, backfill.start, now, places);
+        if (read !== undefined) keep(read);
+        if (read === undefined || Object.keys(read.more).length === 0) pending.delete(id);
+        else pending.set(id, read.more);
+      }
     }
 
     const metrics = usageMetrics({ ...usage.facts, plan: namespace.plan }, externalAccountId, now, "POST /api/graphql");
+    const caughtUp = backfill !== undefined && pending.size === 0;
+    const next: Cursor = {
+      v: 1,
+      since: now.toISOString(),
+      ...(backfill === undefined || caughtUp ? {} : { backfill: { from: backfill.from, projects: Object.fromEntries(pending) } }),
+    };
     return {
       metrics,
-      events,
-      cursor: JSON.stringify({ v: 1, since: now.toISOString() }),
+      events: [...events.values()],
+      cursor: JSON.stringify(next),
+      ...(backfill !== undefined && caughtUp ? { eventsCoveredFrom: backfill.from } : {}),
       ...(usage.partialErrors.length === 0 ? {} : { partialErrors: usage.partialErrors }),
     };
   },
