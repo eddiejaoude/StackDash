@@ -216,7 +216,7 @@ export function providerSetup(): ProviderSetup[] {
           detail:
             link === null
               ? registered
-              : `${registered} Connecting uses the external test link: remove ${STRIPE_EXTERNAL_TEST_LINK_ENV} once Stripe publishes the app.`,
+              : `${registered} The real app connects through the external test link. Remove ${STRIPE_EXTERNAL_TEST_LINK_ENV} before submitting the app for Stripe's review.`,
         },
       };
     }
