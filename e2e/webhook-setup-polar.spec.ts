@@ -282,6 +282,9 @@ ownerTest.describe("Polar webhook setup", () => {
     expect(await grantedScopes(connection)).toEqual([SIMULATED_SCOPE]);
     expect(await endpointCount(connection)).toBe(0);
     await expectAccessiblePanel(page);
+    // Focus leaves the banner at the bottom of the viewport, under the support launcher (#817):
+    // scrolled to the middle, the capture shows the whole instruction.
+    if (EVIDENCE) await banner.evaluate((element) => element.scrollIntoView({ block: "center", behavior: "instant" }));
     await evidence(banner, "polar-automatic-refused-one-organization");
 
     // From the panel: refused in place, with no disclosure page and no consent screen.
