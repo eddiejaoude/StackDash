@@ -24,6 +24,19 @@ import { socialMetadata } from "@/lib/site-metadata";
  * While signups are taken, each one bumps bump_public_rate_limit under a keyed hash of its IP
  * address (allowedByRateLimit in actions.ts), a row the daily retention job deletes after a day.
  *
+ * The support chat statements (#680) follow its migrations and src/lib/support: a conversation
+ * belongs to its user and no workspace, and only they and super admins read it
+ * (20261128120100_support_chat.sql). What a conversation stores: the messages, their subject, and
+ * the page, workspace name, and role taken when it starts (support_start_thread, supportFromPage
+ * in from-page.ts), images with their file name, type, and size in a private bucket shown through
+ * signed links (20261128120200_support_attachments.sql, ATTACHMENT_URL_TTL_SECONDS in limits.ts),
+ * and the address each support email went to (support_message_deliveries). Presence is never
+ * stored: notify.ts asks it (presence.ts) to email only the side that is not online, through the
+ * alert email client, so the email statements follow `emailEnv` as alert email does. Retention:
+ * until the account is deleted (deleteUserAccount in src/lib/data/account.ts removes the images
+ * first, and the auth user's cascade the rest); unsent images after ATTACHMENT_SWEEP_AGE_HOURS and
+ * the hashed rate limit keys (rate-limit.ts) after a day, both by the daily retention job.
+ *
  * Prerendered: the text, the operator, the processors, and the provider list from docs/ are all
  * known at build time. 'navigation' makes the build fail if the page ever needs request-time
  * rendering (node_modules/next/dist/docs/01-app/02-guides/keeping-pages-static.md).
@@ -44,8 +57,8 @@ export function generateMetadata(): Metadata {
 // What the request and server logs hold, wherever the app is hosted.
 const LOGS = "Our logs record what happened and a reference id, with tokens, keys, and other secrets masked.";
 
-// Who receives alert email: Resend by name when the client posts to its own API, otherwise whichever
-// server STACKDASH_RESEND_API_URL names, which this page cannot name.
+// Who receives alert, digest, and support chat email: Resend by name when the client posts to its
+// own API, otherwise whichever server STACKDASH_RESEND_API_URL names, which this page cannot name.
 function emailProcessor(): "resend" | "other" | null {
   const email = emailEnv();
   if (email === null) return null;
@@ -153,6 +166,63 @@ export default function PrivacyPage() {
         </ul>
       </LegalSection>
 
+      <LegalSection id="support" title="Support chat">
+        <p>
+          You can write to us from the support chat in {site.name}. A conversation belongs to you, not to a
+          workspace: only you and the people who answer support for us can read it, and nobody else in your
+          workspaces sees it.
+        </p>
+        <ul>
+          <li>
+            Each conversation keeps what you write and what we write back, with the time of each message. The first
+            line of your first message becomes the conversation&apos;s subject.
+          </li>
+          <li>
+            When you start a conversation, {site.name} records the address of the page you were on, without anything
+            after a <LegalCode>?</LegalCode> or <LegalCode>#</LegalCode>, and, from a workspace page, the
+            workspace&apos;s name and your role in it. These stay as they were when the conversation started, even if
+            the workspace is later renamed or deleted.
+          </li>
+          <li>
+            Images you attach are kept in private storage with their file name, type, and size, and are shown through
+            links that stop working after 10 minutes. An image you attach and never send is deleted by the daily
+            cleanup once it is 24 hours old.
+          </li>
+          <li>
+            {site.name} keeps whether each conversation is open, answered, or closed, and when you last read it.
+          </li>
+          <li>
+            While you have a signed-in page of {site.name} open, the people who answer support can see that you are
+            online. This is not stored.
+          </li>
+          <li>
+            To limit how many messages and images come from one account or network, each one is counted under a keyed
+            hash of your account id and of your IP address, never the address itself, and the counts are deleted after
+            one day.
+          </li>
+        </ul>
+        {email !== null && (
+          <p>
+            When you write, each person who answers support and is not online gets an email with your message, your
+            name and email address, how many images you attached, and the page, workspace, and role recorded when the
+            conversation started. When we reply and you are not online, the reply is emailed to the address on your
+            account. Images are never attached to these emails.{" "}
+            {email === "resend" ? "Resend, our email provider, sends them" : "Our email service sends them"}, and{" "}
+            {site.name} records the address each one went to, so the next email about the same conversation joins the
+            same email thread.
+          </p>
+        )}
+        <p>
+          Conversations, their messages and images
+          {email !== null && ", and the record of the emails sent about them,"} are kept until you delete your
+          account, and deleting it removes them, the images first. If an image cannot be deleted at that moment, the
+          daily cleanup deletes it within two days.
+          {email !== null &&
+            " Emails already sent are not removed: they stay in the inboxes they reached, and with the email service for the period its service sets."}{" "}
+          To have a conversation deleted without deleting your account, email {contact}.
+        </p>
+      </LegalSection>
+
       {launchList && (
         <LegalSection id="launch-list" title="The launch list">
           <p>
@@ -218,7 +288,8 @@ export default function PrivacyPage() {
         <p>These services run parts of {site.name} and process data on our behalf, each under its own terms:</p>
         <ul>
           <li>
-            <strong>Supabase</strong>: the database that holds everything above, sign-in, and live updates in the app.
+            <strong>Supabase</strong>: the database and file storage that hold everything above, sign-in, and live
+            updates in the app.
           </li>
           {onVercel() ? (
             <>
@@ -239,8 +310,8 @@ export default function PrivacyPage() {
           </li>
           {email === "resend" && (
             <li>
-              <strong>Resend</strong>: sends alert and digest emails, so it receives your email address and the
-              message.{launchList && " It also keeps the launch list, as the launch list section above says."}
+              <strong>Resend</strong>: sends alert, digest, and support chat emails, so it receives your email address
+              and the message.{launchList && " It also keeps the launch list, as the launch list section above says."}
             </li>
           )}
           {email !== "resend" && launchList && (
@@ -250,8 +321,8 @@ export default function PrivacyPage() {
           )}
           {email === "other" && (
             <li>
-              <strong>Email</strong>: the service that sends alert and digest emails receives your email address and
-              the message.
+              <strong>Email</strong>: the service that sends alert, digest, and support chat emails receives your
+              email address and the message.
             </li>
           )}
         </ul>
@@ -267,10 +338,12 @@ export default function PrivacyPage() {
           <li>Records of finished syncs and of sent digests: 30 days.</li>
           <li>Counts of served badge and card images: 13 months.</li>
           {onVercel() && <li>Page view counts: Vercel keeps them for the period its service sets.</li>}
-          <li>Hashed visitor addresses for rate limits: one day.</li>
+          <li>Hashed visitor addresses and account ids for rate limits: one day.</li>
+          <li>A support chat image you attached and never sent: 24 hours, then the next daily cleanup deletes it.</li>
           <li>A connect attempt you did not finish: until it expires, then the next daily cleanup deletes it.</li>
           <li>Triggered alerts: for as long as the alert rule that raised them exists.</li>
           <li>Your account, workspaces, connections, and settings: until you delete them.</li>
+          <li>Your support chat conversations, their messages, and their images: until you delete your account.</li>
           <li>The record of a signed-in session: until you sign out of it or delete your account.</li>
           <li>Your email address on the invite list: until we remove it or you delete your account.</li>
           {launchList && (
@@ -286,8 +359,8 @@ export default function PrivacyPage() {
           </li>
           {email !== null && (
             <li>
-              Alert and digest emails already sent: the email service keeps its record of them for the period its
-              service sets. Deleting your account does not remove them.
+              Alert, digest, and support chat emails already sent: the email service keeps its record of them for the
+              period its service sets. Deleting your account does not remove them.
             </li>
           )}
         </ul>
@@ -296,8 +369,9 @@ export default function PrivacyPage() {
       <LegalSection id="delete" title="Deleting your account">
         <p>
           You can delete your account at any time on the <LegalLink href="/account">account page</LegalLink>. Deleting
-          it removes your sign-in, every signed-in session, your profile, your email address on the invite list, the
-          metrics you published, and every workspace only you belong to, with its connections, tokens, and history.
+          it removes your sign-in, every signed-in session, your profile, your email address on the invite list, your
+          support chat conversations with their messages and images, the metrics you published, and every workspace
+          only you belong to, with its connections, tokens, and history.
           Before deleting a connection, {site.name} asks the service to revoke its access where the service allows
           that, and then lists any service where you need to remove the access yourself. If you are the only owner
           of a workspace other people belong to, transfer ownership or delete that workspace first.
@@ -309,8 +383,8 @@ export default function PrivacyPage() {
           {email !== null && (
             <>
               {" "}
-              The service that sends alert and digest emails also keeps its own record of the emails it already sent
-              you, as the list above says.
+              The service that sends alert, digest, and support chat emails also keeps its own record of the emails it
+              already sent you, as the list above says.
             </>
           )}
         </p>
