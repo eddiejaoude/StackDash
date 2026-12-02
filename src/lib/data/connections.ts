@@ -37,9 +37,11 @@ export type ConnectionSummary = Pick<
   | "created_at"
 >;
 
+// last_error_code, last_error_reference, and not_covered_since say why the sync does not read an
+// account (#761), for the connection page to name it.
 export type ExternalAccountSummary = Pick<
   ExternalAccountRow,
-  "id" | "external_id" | "display_name" | "kind" | "project_id" | "included"
+  "id" | "external_id" | "display_name" | "kind" | "project_id" | "included" | "last_error_code" | "last_error_reference" | "not_covered_since"
 >;
 
 export type ProjectOption = Pick<ProjectRow, "id" | "name">;
@@ -129,7 +131,7 @@ export const listExternalAccounts = cache(
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("external_accounts")
-      .select("id, external_id, display_name, kind, project_id, included")
+      .select("id, external_id, display_name, kind, project_id, included, last_error_code, last_error_reference, not_covered_since")
       .eq("workspace_id", workspaceId)
       .eq("connection_id", connectionId)
       .order("display_name", { ascending: true })
