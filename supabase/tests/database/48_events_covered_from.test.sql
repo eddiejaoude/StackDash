@@ -1,20 +1,22 @@
 -- Events covered from (20261202120000_events_covered_from.sql, #724): external_accounts gains a
 -- nullable events_covered_from date that members read and nobody writes through the Data API, and
--- headline_first_readings returns each connection's events_from: the earliest events_covered_from
--- among the accounts passed in, or the first live reading when that is earlier, on or before the
--- day. A connection covered by then has a row even when its first live reading came later; a
--- coverage date after the day counts for nothing; snapshot_date stays the first live reading.
+-- headline_first_readings returns each connection's events_from: once every account passed in is
+-- covered on or before the day, the latest of their events_covered_from, or the first live reading
+-- when that is earlier; otherwise the first live reading. A connection covered by then has a row
+-- even when its first live reading came later; a coverage date after the day counts for nothing;
+-- snapshot_date stays the first live reading.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(16);
+select plan(18);
 
 -- Fixtures as postgres: a viewer of workspace W and an outsider who owns W2.
 -- W: C1 with X1 (covered from 2026-09-08, read live from 2026-11-09) and X2 (not covered, read live
 -- from 2026-10-01); C2 with X3 (covered from 2026-09-08, read live only from 2026-11-11); C3 with X4
 -- (covered from 2026-11-10, read live from 2026-11-10); C4 with X5 (read live from 2026-09-01,
--- covered only from 2026-10-20); C5 with X6 (neither). W2: C6 with X7 (covered from 2026-09-08).
+-- covered only from 2026-10-20); C5 with X6 (neither); C7 with X8 (covered from 2026-09-08) and X9
+-- (covered from 2026-10-15), neither read live. W2: C6 with X7 (covered from 2026-09-08).
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
   ('e7240001-0000-4000-8000-000000000000', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
@@ -39,7 +41,8 @@ values
   ('e72400c3-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'fake', 'active', 'Covered C3', 3600),
   ('e72400c4-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'fake', 'active', 'Covered C4', 3600),
   ('e72400c5-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'fake', 'active', 'Covered C5', 3600),
-  ('e72400c6-0000-4000-8000-000000000000', 'e72400b0-0000-4000-8000-000000000000', 'fake', 'active', 'Covered C6', 3600);
+  ('e72400c6-0000-4000-8000-000000000000', 'e72400b0-0000-4000-8000-000000000000', 'fake', 'active', 'Covered C6', 3600),
+  ('e72400c7-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'fake', 'active', 'Covered C7', 3600);
 
 insert into public.external_accounts (id, workspace_id, connection_id, external_id, display_name, kind, events_covered_from)
 values
@@ -49,7 +52,9 @@ values
   ('e72400e4-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'e72400c3-0000-4000-8000-000000000000', 'x4', 'X4', 'team', '2026-11-10'),
   ('e72400e5-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'e72400c4-0000-4000-8000-000000000000', 'x5', 'X5', 'team', '2026-10-20'),
   ('e72400e6-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'e72400c5-0000-4000-8000-000000000000', 'x6', 'X6', 'team', null),
-  ('e72400e7-0000-4000-8000-000000000000', 'e72400b0-0000-4000-8000-000000000000', 'e72400c6-0000-4000-8000-000000000000', 'x7', 'X7', 'team', '2026-09-08');
+  ('e72400e7-0000-4000-8000-000000000000', 'e72400b0-0000-4000-8000-000000000000', 'e72400c6-0000-4000-8000-000000000000', 'x7', 'X7', 'team', '2026-09-08'),
+  ('e72400e8-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'e72400c7-0000-4000-8000-000000000000', 'x8', 'X8', 'team', '2026-09-08'),
+  ('e72400e9-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'e72400c7-0000-4000-8000-000000000000', 'x9', 'X9', 'team', '2026-10-15');
 
 -- Live readings: each stored on the UTC day it was read.
 insert into public.usage_snapshots (workspace_id, connection_id, external_account_id, metric_key, kind, label,
@@ -98,7 +103,7 @@ set local role authenticated;
 set local request.jwt.claims to '{"sub": "e7240001-0000-4000-8000-000000000000", "role": "authenticated"}';
 
 -- ---------------------------------------------------------------------------
--- events_from: the earliest coverage date or first live reading.
+-- events_from: the latest coverage date once every account is covered, or the first live reading.
 -- ---------------------------------------------------------------------------
 select results_eq(
   $$
@@ -106,8 +111,8 @@ select results_eq(
     from public.headline_first_readings('e72400a0-0000-4000-8000-000000000000',
       array['e72400e1-0000-4000-8000-000000000000', 'e72400e2-0000-4000-8000-000000000000']::uuid[], '2026-11-09')
   $$,
-  $$ values ('e72400c1-0000-4000-8000-000000000000'::uuid, '2026-10-01'::date, '2026-09-08'::date) $$,
-  'headline_first_readings: a covered account moves its connection''s events back to its coverage date, while snapshot_date stays the first live reading over all its accounts');
+  $$ values ('e72400c1-0000-4000-8000-000000000000'::uuid, '2026-10-01'::date, '2026-10-01'::date) $$,
+  'headline_first_readings: an account not covered yet keeps its connection''s events on the first live reading, beside a covered one');
 
 select results_eq(
   $$
@@ -155,6 +160,22 @@ select results_eq(
 select results_eq(
   $$
     select connection_id, snapshot_date, events_from
+    from public.headline_first_readings('e72400a0-0000-4000-8000-000000000000',
+      array['e72400e8-0000-4000-8000-000000000000', 'e72400e9-0000-4000-8000-000000000000']::uuid[], '2026-11-09')
+  $$,
+  $$ values ('e72400c7-0000-4000-8000-000000000000'::uuid, null::date, '2026-10-15'::date) $$,
+  'headline_first_readings: with every account covered, events start at the latest of their coverage dates');
+
+select is_empty(
+  $$
+    select 1 from public.headline_first_readings('e72400a0-0000-4000-8000-000000000000',
+      array['e72400e8-0000-4000-8000-000000000000', 'e72400e9-0000-4000-8000-000000000000']::uuid[], '2026-10-14')
+  $$,
+  'headline_first_readings: an account covered only after the day leaves its connection uncovered, however early another is');
+
+select results_eq(
+  $$
+    select connection_id, snapshot_date, events_from
     from public.headline_first_readings('e72400a0-0000-4000-8000-000000000000', array[
       'e72400e1-0000-4000-8000-000000000000', 'e72400e2-0000-4000-8000-000000000000',
       'e72400e3-0000-4000-8000-000000000000', 'e72400e4-0000-4000-8000-000000000000',
@@ -163,7 +184,7 @@ select results_eq(
   $$,
   $$
     values
-      ('e72400c1-0000-4000-8000-000000000000'::uuid, '2026-10-01'::date, '2026-09-08'::date),
+      ('e72400c1-0000-4000-8000-000000000000'::uuid, '2026-10-01'::date, '2026-10-01'::date),
       ('e72400c2-0000-4000-8000-000000000000'::uuid, null::date, '2026-09-08'::date),
       ('e72400c4-0000-4000-8000-000000000000'::uuid, '2026-09-01'::date, '2026-09-01'::date)
   $$,

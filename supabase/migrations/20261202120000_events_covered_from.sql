@@ -19,15 +19,18 @@
 --   update (included, project_id) and nothing else.
 -- * headline_first_readings (last 20261201200000_backfilled_past_days.sql) also returns
 --   events_from, the first UTC day a connection's deploy and signup counts start
---   (src/lib/dashboard/headline.ts, `eventsOf`): the earliest events_covered_from among its
---   accounts passed in, or its first live reading when that is earlier, on or before the day. A
---   connection covered from before the day now has a row even when it was first read live after
---   it, with a null snapshot_date. snapshot_date keeps its meaning, the first live reading, which
---   the money figures' comparison dates still read (#689): an account covered for events has not
---   read its spend any further back. A result column cannot be added by create or replace, so the
---   function is dropped and created again in this transaction, with the same arguments and
---   privileges. Code that reads only the two old columns keeps working; a row with a null
---   snapshot_date exists only once this change's sync has written events_covered_from.
+--   (src/lib/dashboard/headline.ts, `eventsOf`): once every one of its accounts passed in is
+--   covered on or before the day, the latest of their events_covered_from, or its first live
+--   reading when that is earlier; otherwise its first live reading. The counts are per connection,
+--   so one account still catching up, or first synced before this change, keeps the connection on
+--   its first live reading: counted from a covered account's day, its short previous window would
+--   overstate the change. A connection covered from before the day now has a row even when it was
+--   first read live after it, with a null snapshot_date. snapshot_date keeps its meaning, the first
+--   live reading, which the money figures' comparison dates still read (#689): an account covered
+--   for events has not read its spend any further back. A result column cannot be added by create
+--   or replace, so the function is dropped and created again in this transaction, with the same
+--   arguments and privileges. Code that reads only the two old columns keeps working; a row with a
+--   null snapshot_date exists only once this change's sync has written events_covered_from.
 --   The coverage dates come from the external_accounts rows the function already groups, so the
 --   probe on usage_snapshots_connection_date_idx is unchanged.
 
@@ -53,7 +56,9 @@ begin
     select c.connection_id, f.snapshot_date, least(f.snapshot_date, c.events_covered_from)
     from (
       select a.connection_id, array_agg(a.id) as account_ids,
-        min(a.events_covered_from) filter (where a.events_covered_from <= p_on_or_before) as events_covered_from
+        -- Counted, not bool_and, which would skip an account with no coverage at all.
+        case when count(*) = count(*) filter (where a.events_covered_from <= p_on_or_before)
+          then max(a.events_covered_from) end as events_covered_from
       from public.external_accounts a
       where a.workspace_id = p_workspace_id
         and a.id = any (p_account_ids)

@@ -121,9 +121,11 @@ export type EventCount = Readonly<{ connection_id: string; type_id: string; even
  * connection two UTC dates on or before the current window's first day, read on their own so a
  * truncated snapshot history cannot move them. `firstReadings`: its first live reading; a row a
  * first sync stored for a day before it (#706) is not a reading of that day, so it never moves it.
- * `eventsFrom`: the day its deploy and signup events count from, its first live reading or, once
- * the first sync of one of its accounts read every event back to its backfill start (#724), that
- * account's `events_covered_from` when earlier. No entry means none by then.
+ * `eventsFrom`: the day its deploy and signup events count from: its first live reading or, once
+ * every one of its accounts in scope has read every event back to a day (`events_covered_from`,
+ * #724), the latest of those days when earlier. One account still catching up keeps it on its first
+ * live reading, since the counts are per connection and that account's short previous window would
+ * overstate the change. No entry means none by then.
  */
 export type HeadlineEvents = Readonly<{
   current: readonly EventCount[];
