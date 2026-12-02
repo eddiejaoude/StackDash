@@ -6,10 +6,12 @@ import { Secret, type WebhookOutcome } from "@/lib/adapters/types";
 import type { LogFields, Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 
+import type { TickRecorder } from "./heartbeat";
 import { MemoryJobStore } from "./memory-store";
 import {
   CRON_SECRET_MIN_LENGTH,
   isAuthorizedCronRequest,
+  runRecordedTick,
   runTick,
   TICK_CLAIM_LIMIT,
   WEBHOOK_TICK_BUDGET_MS,
@@ -643,5 +645,105 @@ describe("runTick", () => {
         "syncsQueued",
       ].sort(),
     );
+  });
+});
+
+type TickRecord = Readonly<{ startedAt: Date; finishedAt: Date | null }>;
+
+/** Keeps each record in `records`, in order; `refuse` names the record that throws, as a database that does not answer would. */
+function recorderInto(records: TickRecord[], refuse: "started" | "finished" | null = null): TickRecorder {
+  return {
+    started: async (startedAt) => {
+      if (refuse === "started") throw new Error("database unavailable");
+      records.push({ startedAt, finishedAt: null });
+    },
+    finished: async (startedAt, finishedAt) => {
+      if (refuse === "finished") throw new Error("database unavailable");
+      records.push({ startedAt, finishedAt });
+    },
+  };
+}
+
+describe("runRecordedTick (#762)", () => {
+  it("records the tick's start before any of its work, and its finish once the work is done", async () => {
+    const startedAt = new Date("2026-12-02T12:00:00.000Z");
+    let clock = startedAt;
+    const records: TickRecord[] = [];
+    const recordedBySchedule: TickRecord[][] = [];
+    // Scheduling is the tick's first piece of work; the clock moves while it runs.
+    class WatchedStore extends QueuedOnlyStore {
+      override async enqueueDueSyncs(limit: number): Promise<number> {
+        recordedBySchedule.push([...records]);
+        clock = new Date(clock.getTime() + 4_000);
+        return super.enqueueDueSyncs(limit);
+      }
+    }
+    const store = new WatchedStore(() => clock);
+
+    await runRecordedTick(deps(store, () => clock), recorderInto(records));
+
+    expect(recordedBySchedule).toEqual([[{ startedAt, finishedAt: null }]]);
+    expect(records).toEqual([
+      { startedAt, finishedAt: null },
+      { startedAt, finishedAt: new Date("2026-12-02T12:00:04.000Z") },
+    ]);
+  });
+
+  it("runs the tick and still records its finish when its start cannot be recorded, and logs it (boundary: the start write fails)", async () => {
+    const clock = new Date("2026-12-02T12:00:00.000Z");
+    const store = new QueuedOnlyStore(() => clock);
+    const connection = store.addConnection({ workspace_id: "w", provider: "fake", status: "needs_attention" });
+    await store.enqueueSync({ workspaceId: "w", connectionId: connection.id });
+    const records: TickRecord[] = [];
+    const errors: string[] = [];
+    const tickDeps: SyncDeps = {
+      ...deps(store, () => clock),
+      logError: (event) => {
+        errors.push(event);
+        return "REF-TEST0000";
+      },
+    };
+
+    const result = await runRecordedTick(tickDeps, recorderInto(records, "started"));
+
+    expect(result).toMatchObject({ claimed: 1, succeeded: 1 });
+    expect(errors).toEqual(["jobs.tick.start_not_recorded"]);
+    expect(records).toEqual([{ startedAt: clock, finishedAt: clock }]);
+  });
+
+  it("returns the tick's result when its finish cannot be recorded, and logs it (boundary: the finish write fails)", async () => {
+    const clock = new Date("2026-12-02T12:00:00.000Z");
+    const store = new QueuedOnlyStore(() => clock);
+    const connection = store.addConnection({ workspace_id: "w", provider: "fake", status: "needs_attention" });
+    await store.enqueueSync({ workspaceId: "w", connectionId: connection.id });
+    const records: TickRecord[] = [];
+    const errors: string[] = [];
+    const tickDeps: SyncDeps = {
+      ...deps(store, () => clock),
+      logError: (event) => {
+        errors.push(event);
+        return "REF-TEST0000";
+      },
+    };
+
+    const result = await runRecordedTick(tickDeps, recorderInto(records, "finished"));
+
+    expect(result).toMatchObject({ claimed: 1, succeeded: 1 });
+    expect(errors).toEqual(["jobs.tick.finish_not_recorded"]);
+    expect(records).toEqual([{ startedAt: clock, finishedAt: null }]);
+  });
+
+  it("records no finish for a tick whose work throws, and lets the error through", async () => {
+    const clock = new Date("2026-12-02T12:00:00.000Z");
+    class BrokenStore extends QueuedOnlyStore {
+      override async enqueueDueSyncs(): Promise<number> {
+        throw new Error("database unavailable");
+      }
+    }
+    const records: TickRecord[] = [];
+
+    await expect(runRecordedTick(deps(new BrokenStore(() => clock), () => clock), recorderInto(records))).rejects.toThrow("database unavailable");
+
+    expect(records).toEqual([{ startedAt: clock, finishedAt: null }]);
   });
 });

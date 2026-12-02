@@ -4,6 +4,7 @@ import { runAlertDispatchJob, runDigestJob } from "@/lib/notifications/dispatch"
 
 import { backoffDelayMs } from "./backoff";
 import { runDailySummaryJob } from "./daily-summary";
+import type { TickRecorder } from "./heartbeat";
 import { runRetention } from "./retention";
 import { runSampleDataJob } from "./sample-data";
 import { scheduleDueJobs, type ScheduleResult } from "./schedule";
@@ -307,5 +308,30 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
     }
   };
   await Promise.all(Array.from({ length: Math.min(options.concurrency ?? TICK_CONCURRENCY, claimed) }, worker));
+  return result;
+}
+
+/**
+ * The tick every scheduler runs (#762): POST /api/jobs/tick, and `npm run jobs:tick` with its watch
+ * loop. runTick with its start and finish recorded in the scheduler's heartbeat (./heartbeat), so
+ * the instance overview and GET /api/health tell a scheduler that stopped calling from one with
+ * nothing to do. The start is recorded before any of the tick's work, so a tick that dies or throws
+ * part way still shows that it ran; only a tick whose work completed records a finish. A record
+ * that cannot be written is logged and the tick goes on: the heartbeat is a record of the work,
+ * never a reason to skip it, and the next tick writes it again.
+ */
+export async function runRecordedTick(deps: SyncDeps, recorder: TickRecorder, options: TickOptions = {}): Promise<TickResult> {
+  const startedAt = deps.now();
+  try {
+    await recorder.started(startedAt);
+  } catch (error) {
+    deps.logError("jobs.tick.start_not_recorded", error);
+  }
+  const result = await runTick(deps, options);
+  try {
+    await recorder.finished(startedAt, deps.now());
+  } catch (error) {
+    deps.logError("jobs.tick.finish_not_recorded", error);
+  }
   return result;
 }

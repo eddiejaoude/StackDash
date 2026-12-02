@@ -25,6 +25,7 @@ import { demoCommandRefusal } from "@/lib/demo/history";
 import { runDemoCommand, seedDemoWorkspace } from "@/lib/demo/seed";
 import { demoSignInLink } from "@/lib/demo/sign-in";
 import { DEMO_USER_EMAIL } from "@/lib/demo/workspace";
+import { createSupabaseTickRecorder } from "@/lib/jobs/heartbeat";
 import { createJobDeps } from "@/lib/jobs/queue";
 import { liveWatchDeps, WATCH_DEFAULT_INTERVAL_SECONDS, watchUntilStopped } from "@/lib/jobs/watch";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -56,7 +57,7 @@ function main(): Promise<number> {
       print("Start the app with npm run dev if it is not running, then open the link. The history now continues live:");
       print("");
       // The replay's last step is now, so the watch carries on from its cursors without a gap.
-      await watchUntilStopped(liveWatchDeps(createJobDeps(), print), {
+      await watchUntilStopped(liveWatchDeps(createJobDeps(), createSupabaseTickRecorder(), print), {
         intervalSeconds: WATCH_DEFAULT_INTERVAL_SECONDS,
         volume: DEFAULT_EVENT_VOLUME,
       });

@@ -1,13 +1,16 @@
 import { NextResponse } from "next/server";
 
 import { log, logError } from "@/lib/log/logger";
+import { createSupabaseTickRecorder } from "@/lib/jobs/heartbeat";
 import { createJobDeps } from "@/lib/jobs/queue";
-import { isAuthorizedCronRequest, runTick } from "@/lib/jobs/runner";
+import { isAuthorizedCronRequest, runRecordedTick } from "@/lib/jobs/runner";
 
 /*
  * POST /api/jobs/tick (#10, #44). Called every minute by pg_cron through pg_net (hosted and
  * self-hosted), or by `npm run jobs:tick` locally. See docs/operations/jobs.md.
- * POST handlers are never cached, so every call runs. The response carries counts only.
+ * POST handlers are never cached, so every call runs. The response carries counts only. Each
+ * authorized call records its start and finish in the scheduler's heartbeat (#762), which the
+ * instance overview and GET /api/health read.
  */
 
 // Headroom over the runner's 50 s budget for jobs already running when it ends. A sync's deadline
@@ -26,7 +29,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   try {
-    const result = await runTick(createJobDeps());
+    const result = await runRecordedTick(createJobDeps(), createSupabaseTickRecorder());
     log.info("jobs.tick.finished", result);
     return NextResponse.json(result, { headers: NO_STORE });
   } catch (error) {
