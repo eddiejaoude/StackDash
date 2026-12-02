@@ -10,6 +10,7 @@ import {
   PermissionMissingError,
 } from "../errors";
 import type { ActivityEvent, EventType } from "../events";
+import { eventsBackfillFrom, utcDayStartMs } from "../backfill";
 import type { AdapterMetric } from "../metrics";
 import {
   Secret,
@@ -75,7 +76,6 @@ const DEPLOYMENT_PAGE_LIMIT = 100;
 // poll is seen again once it finishes (Vercel builds are capped below an hour). Dedupe keys make
 // the re-read idempotent.
 const DEPLOYMENT_OVERLAP_MS = 60 * 60 * 1000;
-const FIRST_SYNC_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
 // No `project` scope: deployment rows already carry the project name, and that scope also reaches
 // project details with environment variable records (#607).
@@ -275,15 +275,11 @@ function isoDate(atMs: number): string {
   return new Date(atMs).toISOString().slice(0, 10);
 }
 
-function dateStartMs(date: string): number {
-  return Date.parse(`${date}T00:00:00.000Z`);
-}
-
 /** The billing date a row is for, or null when its charge period is not exactly one Vercel billing day. */
 function billingDateOfCharge(charge: BillingCharge): string | null {
   const start = billingDateOf(charge.ChargePeriodStart);
   const end = billingDateOf(charge.ChargePeriodEnd);
-  return start.midnight && end.midnight && end.date === isoDate(dateStartMs(start.date) + DAY_MS) ? start.date : null;
+  return start.midnight && end.midnight && end.date === isoDate(utcDayStartMs(start.date) + DAY_MS) ? start.date : null;
 }
 
 /** One billing read over `[from, to)`, its JSONL lines parsed by `fetchJson` like any JSON body. */
@@ -356,7 +352,7 @@ function dailyTotals(days: BillingDays, fromDate: string, toDate: string, base: 
   const { endpoint } = base.provenance;
   const leftOut: Record<"nonDaily" | "negativeCategory" | "negativeTotal", string[]> = { nonDaily: [], negativeCategory: [], negativeTotal: [] };
   const metrics: AdapterMetric[] = [];
-  for (let startMs = dateStartMs(fromDate); startMs < dateStartMs(toDate); startMs += DAY_MS) {
+  for (let startMs = utcDayStartMs(fromDate); startMs < utcDayStartMs(toDate); startMs += DAY_MS) {
     const date = isoDate(startMs);
     if (days.irregular.some(({ first, last }) => first <= date && date <= last)) {
       leftOut.nonDaily.push(date);
@@ -528,7 +524,7 @@ async function syncBilling(
   const pastMonthFrom = input.backfillFrom > monthDate ? input.backfillFrom : monthDate;
   fileByDate(days, monthCharges, pastMonthFrom, today);
   let pastFrom = input.backfillFrom;
-  const backfillStart = new Date(dateStartMs(input.backfillFrom));
+  const backfillStart = new Date(utcDayStartMs(input.backfillFrom));
   if (backfillStart < from) {
     const earlier = await readEarlierCharges(scope, input, ctx, backfillStart, from);
     if (earlier === null) pastFrom = pastMonthFrom;
@@ -599,31 +595,61 @@ export function deploymentEvent(deployment: Deployment, externalAccountId: strin
   );
 }
 
-/** The cursor is the latest deployment `created` time seen, in Unix milliseconds. */
-function parseCursor(cursor: string | undefined, ctx: OAuthContext): number | undefined {
+/**
+ * Where the deployment read goes on from. The cursor is the latest deployment `created` seen, in
+ * Unix milliseconds. While a read from an account's backfill start that stopped at the page cap
+ * catches up (#724), it is JSON instead, with the same time as `latest` and the deployments still
+ * to read: from 00:00 UTC on `backfill.from` until `backfill.until`, the `pagination.next` the read
+ * stopped at.
+ */
+const BackfillCursorSchema = z.strictObject({
+  v: z.literal(2),
+  latest: z.int().nonnegative(),
+  backfill: z.strictObject({ from: z.iso.date(), until: z.int().nonnegative() }),
+});
+type DeploymentsCursor = Readonly<{ latest: number; backfill?: Readonly<{ from: string; until: number }> | undefined }>;
+
+function parseCursor(cursor: string | undefined, ctx: OAuthContext): DeploymentsCursor | undefined {
   if (cursor === undefined) return undefined;
-  if (/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor))) return Number(cursor);
-  ctx.logger.warn("vercel.deployments.cursor_ignored", { reason: "not a millisecond timestamp" });
+  if (/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor))) return { latest: Number(cursor) };
+  let json: unknown;
+  try {
+    json = JSON.parse(cursor);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  const parsed = BackfillCursorSchema.safeParse(json);
+  if (parsed.success) return parsed.data;
+  ctx.logger.warn("vercel.deployments.cursor_ignored", { reason: "not a millisecond timestamp or a backfill position" });
   return undefined;
 }
 
-async function syncDeployments(
+function writeCursor(latest: number | undefined, backfill: DeploymentsCursor["backfill"]): string | undefined {
+  if (latest === undefined) return undefined;
+  return backfill === undefined ? String(latest) : JSON.stringify({ v: 2, latest, backfill });
+}
+
+type DeploymentRead = Readonly<{
+  latestCreated: number | undefined;
+  // The `until` the next page would have been read with when the pages ran out first; undefined
+  // when the read reached `since`.
+  stoppedAt: number | undefined;
+  pages: number;
+}>;
+
+/** Deployments created from `since`, and before `until` when set, newest first, into `events`. */
+async function readDeployments(
   scope: VercelScope,
   input: SyncInput,
   ctx: OAuthContext,
-): Promise<{ events: ActivityEvent[]; latestCreated: number | undefined }> {
-  const previous = parseCursor(input.cursor, ctx);
-  const since =
-    previous === undefined
-      ? ctx.now().getTime() - FIRST_SYNC_LOOKBACK_MS
-      : Math.max(0, previous - DEPLOYMENT_OVERLAP_MS);
-
-  const events = new Map<string, ActivityEvent>();
-  let latestCreated = previous;
-  let until: number | undefined;
-
-  for (let page = 1; page <= MAX_DEPLOYMENT_PAGES; page += 1) {
-    const params: Record<string, string> = { since: String(since), limit: String(DEPLOYMENT_PAGE_LIMIT) };
+  range: Readonly<{ since: number; until?: number | undefined }>,
+  maxPages: number,
+  events: Map<string, ActivityEvent>,
+): Promise<DeploymentRead> {
+  let latestCreated: number | undefined;
+  let until = range.until;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const params: Record<string, string> = { since: String(range.since), limit: String(DEPLOYMENT_PAGE_LIMIT) };
     // Passing `pagination.next` as `until` is inferred from the field descriptions
     // (docs/providers/vercel.md, Unverified).
     if (until !== undefined) params["until"] = String(until);
@@ -641,15 +667,53 @@ async function syncDeployments(
     }
 
     const next = body.pagination.next;
-    if (next === null || next === undefined || body.deployments.length === 0) break;
-    if (page === MAX_DEPLOYMENT_PAGES) {
-      ctx.logger.warn("vercel.deployments.page_cap_reached", { pages: MAX_DEPLOYMENT_PAGES });
-      break;
-    }
+    if (next === null || next === undefined || body.deployments.length === 0) return { latestCreated, stoppedAt: undefined, pages: page };
     until = next;
   }
+  ctx.logger.warn("vercel.deployments.page_cap_reached", { pages: MAX_DEPLOYMENT_PAGES });
+  return { latestCreated, stoppedAt: until, pages: maxPages };
+}
 
-  return { events: [...events.values()], latestCreated };
+type DeploymentsSync = Readonly<{ events: ActivityEvent[]; cursor: string | undefined; coveredFrom: string | undefined }>;
+
+/**
+ * At most MAX_DEPLOYMENT_PAGES pages per sync, newest first. An account's first sync, or one whose
+ * cursor came back unreadable, reads from its backfill start (#724), and its events are covered
+ * from that day once the read reaches it. A read that stops at the page cap keeps where it stopped
+ * in the cursor: each later sync reads the deployments since its cursor first, so new ones are not
+ * held back, then goes on with the backfill in the pages left.
+ */
+async function syncDeployments(scope: VercelScope, input: SyncInput, ctx: OAuthContext): Promise<DeploymentsSync> {
+  const previous = parseCursor(input.cursor, ctx);
+  const events = new Map<string, ActivityEvent>();
+  const done = (latest: number | undefined, backfill: DeploymentsCursor["backfill"], coveredFrom?: string): DeploymentsSync => ({
+    events: [...events.values()],
+    cursor: writeCursor(latest, backfill),
+    coveredFrom,
+  });
+
+  if (previous === undefined) {
+    const from = eventsBackfillFrom(input.backfillFrom, ctx.now());
+    const read = await readDeployments(scope, input, ctx, { since: utcDayStartMs(from) }, MAX_DEPLOYMENT_PAGES, events);
+    return read.stoppedAt === undefined
+      ? done(read.latestCreated, undefined, from)
+      : done(read.latestCreated, { from, until: read.stoppedAt });
+  }
+
+  const since = Math.max(0, previous.latest - DEPLOYMENT_OVERLAP_MS);
+  const forward = await readDeployments(scope, input, ctx, { since }, MAX_DEPLOYMENT_PAGES, events);
+  const latest = Math.max(previous.latest, forward.latestCreated ?? previous.latest);
+  const { backfill } = previous;
+  if (backfill === undefined) return done(latest, undefined);
+  // New deployments filled every page: the backfill goes on from where they stopped instead, so
+  // none between there and the cursor is skipped.
+  if (forward.stoppedAt !== undefined) return done(latest, { from: backfill.from, until: forward.stoppedAt });
+  const pagesLeft = MAX_DEPLOYMENT_PAGES - forward.pages;
+  if (pagesLeft === 0) return done(latest, backfill);
+  const rest = await readDeployments(scope, input, ctx, { since: utcDayStartMs(backfill.from), until: backfill.until }, pagesLeft, events);
+  return rest.stoppedAt === undefined
+    ? done(latest, undefined, backfill.from)
+    : done(latest, { from: backfill.from, until: rest.stoppedAt });
 }
 
 /* Webhook -------------------------------------------------------------------------------------- */
@@ -889,13 +953,14 @@ export const vercelAdapter: ProviderAdapter = {
     }
     // Deployments first: a disabled installation fails here with 403 instead of being read as a
     // billing permission gap.
-    const { events, latestCreated } = await syncDeployments(scope, input, ctx);
+    const { events, cursor, coveredFrom } = await syncDeployments(scope, input, ctx);
     const billing = await syncBilling(scope, input, ctx);
     const result: SyncResult =
       billing instanceof PermissionMissingError
         ? { metrics: [], events, partialErrors: [billing] }
         : { metrics: billing, events };
-    if (latestCreated !== undefined) result.cursor = String(latestCreated);
+    if (cursor !== undefined) result.cursor = cursor;
+    if (coveredFrom !== undefined) result.eventsCoveredFrom = coveredFrom;
     return result;
   },
 };
