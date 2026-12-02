@@ -315,14 +315,16 @@ function accountSyncTimes(accounts: readonly SourceAccount[], asOf: Date): Date[
 }
 
 /**
- * Where an event count's history starts: the earliest, over the accounts, of the day each one's
- * events are all stored from (`eventsCoveredFrom`, #724) or, for one not covered yet, its
- * connection's creation. Never the oldest stored event: a quiet account has none, and a first sync
- * cut at a page cap stores its newest events without every list's oldest ones, which would make a
- * 30 day count look complete.
+ * Where an event count's history starts: the earliest day any account's events are stored from.
+ * For one account that is the day its events were all read back to (`eventsCoveredFrom`, #724) or
+ * its connection's creation, from which every poll stores what comes, whichever is earlier: an
+ * account connected before coverage was recorded keeps its history when a later read back (after
+ * its cursor was lost) reports a day after it. Never the oldest stored event: a quiet account has
+ * none, and a first sync cut at a page cap stores its newest events without every list's oldest
+ * ones, which would make a 30 day count look complete.
  */
 function eventHistoryStart(accounts: readonly SourceAccount[]): Date {
-  return minDate(accounts.map((account) => account.eventsCoveredFrom ?? account.connectionCreatedAt));
+  return minDate(accounts.flatMap((account) => (account.eventsCoveredFrom === null ? [account.connectionCreatedAt] : [account.connectionCreatedAt, account.eventsCoveredFrom])));
 }
 
 async function eventCount(ctx: Context, typeIds: readonly string[]): Promise<MetricValue> {

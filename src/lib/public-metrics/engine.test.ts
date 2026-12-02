@@ -426,6 +426,12 @@ describe("historyStart (#151)", () => {
     expect(await historyStart(store, "vercel-deployments-30d")).toEqual(new Date("2026-08-07T10:00:00Z"));
   });
 
+  it("keeps the connection as the start when coverage is recorded for a later day (boundary: an older account read back again)", async () => {
+    // Connected before coverage was recorded; its cursor was lost later and the read back reported a later day.
+    const store = new MemoryMetricStore([{ ...vercel, eventsCoveredFrom: new Date("2026-09-01T00:00:00Z") }], [], []);
+    expect(await historyStart(store, "vercel-deployments-30d")).toEqual(new Date("2026-08-07T10:00:00Z"));
+  });
+
   it("starts a snapshot change at the start of the oldest stored day, ignoring other metric keys", async () => {
     const store = new MemoryMetricStore(
       [account()],
