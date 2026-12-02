@@ -71,6 +71,9 @@ export async function seedStaleWorkspace(workspace: TestWorkspace, staleDays = 3
         external_id: `stale-e2e-${connection.provider}`,
         display_name: `example-${connection.provider}`,
         kind: "organization",
+        // First synced before StackDash recorded event coverage, as the migration marks such an
+        // account: its event counts start at its oldest stored event, so the history seeded counts.
+        events_history_legacy: true,
       })),
     )
     .select("id, connection_id");

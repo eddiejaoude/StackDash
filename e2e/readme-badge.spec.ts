@@ -49,10 +49,22 @@ async function seedConnection(workspace: TestWorkspace, provider: "github" | "ve
   return data.id;
 }
 
+/**
+ * An account first synced before StackDash recorded event coverage, as the migration marks such an
+ * account: its event counts start at its oldest stored event, so the events a test seeds count.
+ */
 async function seedAccount(workspace: TestWorkspace, connectionId: string, displayName: string, projectId: string | null = null): Promise<string> {
   const { data, error } = await adminClient()
     .from("external_accounts")
-    .insert({ workspace_id: workspace.id, connection_id: connectionId, external_id: `readme-${displayName}`, display_name: displayName, kind: "organization", project_id: projectId })
+    .insert({
+      workspace_id: workspace.id,
+      connection_id: connectionId,
+      external_id: `readme-${displayName}`,
+      display_name: displayName,
+      kind: "organization",
+      project_id: projectId,
+      events_history_legacy: true,
+    })
     .select("id")
     .single();
   check(error, "an account");

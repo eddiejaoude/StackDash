@@ -134,6 +134,9 @@ export async function seedShareProject(workspace: TestWorkspace, name = "Acme we
           external_id: `share-e2e-${provider}`,
           display_name: `example-${provider}`,
           kind: "organization",
+          // First synced before StackDash recorded event coverage, as the migration marks such an
+          // account: its event counts start at its oldest stored event, so the 36 days seeded count.
+          events_history_legacy: true,
           project_id: project.id,
         })
         .select("id")
