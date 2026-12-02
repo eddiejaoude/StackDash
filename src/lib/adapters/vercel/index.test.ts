@@ -1353,8 +1353,9 @@ describe("vercelAdapter webhooks", () => {
     ["a staging target", { target: "staging" }, "Staging deployment of web failed", { environment: "preview", target: "staging" }],
     ["no target at all", { target: undefined }, "Preview deployment of web failed", { environment: "preview" }],
     // Not a name Vercel documents: the event keeps its environment and leaves the target out, rather
-    // than failing validation and with it the delivery.
+    // than failing validation and with it the delivery, or storing a name nobody enumerated.
     ["a target outside the attribute's rule", { target: "QA env" }, "Preview deployment of web failed", { environment: "preview" }],
+    ["a well-formed target Vercel does not document", { target: "qa" }, "Preview deployment of web failed", { environment: "preview" }],
   ])("maps a failure on %s to a warning, recorded as a preview (boundary)", (_case, payload, title, attributes) => {
     const outcome = parsed(withPayload(payload, webhookDeploymentError));
     expect(outcome).toMatchObject({ kind: "events", events: [{ title, severity: "warning" }] });

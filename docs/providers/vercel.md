@@ -306,9 +306,9 @@ Both event types carry two attributes that figures count by, built by the same f
 | Attribute | Value |
 |---|---|
 | `environment` | `production` when `target` is `production`, otherwise `preview`: a preview, a staging deployment, or no target at all |
-| `target` | Vercel's own `target` when it sends one (`production` or `staging`). Left out for a preview, which has none, and for a value that is not a lowercase name of at most 32 characters |
+| `target` | Vercel's own `target` when it is `production` or `staging`. Left out for a preview, which has none, and for any other value |
 
-Deployment events stored before StackDash recorded these have neither, so a figure that counts production deployments counts from the release that added them.
+Deployment events stored before StackDash recorded these have neither, and so do events an older build stores while it still serves after the upgrade or after a rollback: an event is stored once and never gains attributes later. A figure that counts production deployments counts from when the release that added them began serving.
 
 The adapter records nothing else: canceled deployments, promotion (`readySubstate`), slow builds, and new projects are not timeline events. Webhook-only and not received (see [Webhooks](#webhooks)): instant rollback (`deployment.rollback`), promotion (`deployment.promoted`), domain events.
 

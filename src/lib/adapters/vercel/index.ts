@@ -9,7 +9,7 @@ import {
   InvalidResponseError,
   PermissionMissingError,
 } from "../errors";
-import { EventTargetSchema, type ActivityEvent, type EventType } from "../events";
+import type { ActivityEvent, EventType } from "../events";
 import { eventsBackfillFrom, utcDayStartMs } from "../backfill";
 import type { AdapterMetric } from "../metrics";
 import {
@@ -638,8 +638,9 @@ function finishedDeploymentEvent(deployment: FinishedDeployment, externalAccount
   const succeeded = readyState === "READY";
   const production = deployment.target === "production";
   // Vercel names `production`, `staging`, or no target for a preview (docs/providers/vercel.md,
-  // "Deployments"). A name outside the attribute's rule is left out rather than failing the batch.
-  const target = EventTargetSchema.safeParse(deployment.target);
+  // "Deployments"). Only those names are stored as the target, so a name Vercel adds later or a team
+  // chooses never travels as free text; any other value is left out rather than failing the batch.
+  const target = deployment.target === "production" || deployment.target === "staging" ? deployment.target : undefined;
   const event: ActivityEvent = {
     typeId: succeeded ? "vercel.deployment.succeeded" : "vercel.deployment.failed",
     occurredAt: deployment.occurredAt,
@@ -650,7 +651,7 @@ function finishedDeploymentEvent(deployment: FinishedDeployment, externalAccount
     dedupeKey: `${deployment.uid}:${readyState}`,
     // What the boards count by (#155): every target but production is a preview, staging included,
     // and the target itself keeps staging apart.
-    attributes: { environment: production ? "production" : "preview", ...(target.success ? { target: target.data } : {}) },
+    attributes: { environment: production ? "production" : "preview", ...(target === undefined ? {} : { target }) },
   };
   const errorCode = deployment.errorCode?.trim();
   if (!succeeded && errorCode !== undefined && errorCode.length > 0) {

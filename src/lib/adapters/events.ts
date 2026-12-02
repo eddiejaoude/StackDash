@@ -40,13 +40,17 @@ export const EventTypeSchema = z.strictObject({
 
 export const EventSeveritySchema = z.enum(["info", "success", "warning", "critical"]);
 
-/** A provider's own name for where a deployment went: Vercel's `production` or `staging`. */
-export const EventTargetSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/, "must be a lowercase name like production or staging");
+/**
+ * A provider's own name for where a deployment went: Vercel's `production` or `staging`. The rule
+ * bounds the shape for every provider; each adapter stores only the names its provider documents.
+ */
+const EventTargetSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/, "must be a lowercase name like production or staging");
 
 /**
  * Facts about an event that figures count by, so no figure parses a title (#155): the boards count
- * production deployments by `environment`. Strict, and every value follows its own rule, so no free
- * text or personal data can travel here; a key or value outside them rejects the batch. Stored as
+ * production deployments by `environment`. Strict, every value follows its own rule, and an adapter
+ * sets `target` only to a name its provider documents, so no free text or personal data can travel
+ * here; a key or value outside the rule rejects the batch. Stored as
  * `activity_events.attributes`, whose check constraint mirrors this schema
  * (supabase/migrations/20261202140000_activity_event_attributes.sql), so adding a key changes both.
  */
