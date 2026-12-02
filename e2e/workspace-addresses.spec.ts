@@ -52,7 +52,8 @@ async function expectLinksAt(page: Page, path: string, heading: string | RegExp,
   const hrefs = await page.getByRole("link").evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
   const workspaceLinks = hrefs.filter((href) => href.startsWith("/w/"));
   expect(workspaceLinks.length).toBeGreaterThan(0);
-  expect(workspaceLinks.filter((href) => !new RegExp(`^/w/${address}(?:[/?#]|$)`).test(href))).toEqual([]);
+  const atAddress = new RegExp(`^/w/${address}(?:[/?#]|$)`);
+  expect(workspaceLinks.filter((href) => !atAddress.test(href))).toEqual([]);
 }
 
 /** The workspace the switcher names as current. */
@@ -215,6 +216,8 @@ ownerTest.describe("workspace addresses as a member", () => {
         await expect(page.getByRole("heading", { level: 1 })).toHaveText("We could not find that workspace");
         await expect(page).toHaveURL(path);
       }
+      // The same answer for all three, whatever status the streamed not found page has, and no
+      // Location, so the answer never tells a held address from one nobody holds.
       expect(answers[0]?.location).toBeNull();
       expect(new Set(answers.map((answer) => JSON.stringify(answer))).size).toBe(1);
       await expectNoAxeViolations(page);
