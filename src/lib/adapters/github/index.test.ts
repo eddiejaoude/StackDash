@@ -1557,6 +1557,10 @@ describe("sync: a first sync's past days of spend", () => {
 
     expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
     expect(Object.keys(pastDays(result.metrics, "github.spend.actions")).at(-1)).toBe("2026-10-30");
+    // October's summary is read before 00:00 and its AI credit report after, so Copilot is stated as a finished month on its last day.
+    expect(result.metrics.filter((entry) => entry.metricKey === "github.spend.copilot").map((entry) => [entry.forDate, entry.timeframe])).toEqual([
+      ["2026-10-31", october],
+    ]);
   });
 
   // A sync that begins on October's last day and reads October's summary after 00:00 UTC: October
