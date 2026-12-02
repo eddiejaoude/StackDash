@@ -5,9 +5,10 @@
 -- * activity_events.attributes: a JSON object from a short allow-list, written with the event and
 --   never changed. `environment` is `production` or `preview`, the same two values for every
 --   provider; `target` is the provider's own name for where a deployment went, a short lowercase
---   name (Vercel's `production` or `staging`). Null for an event without attributes, which is every
---   event stored before this change: nothing is backfilled, so a figure by environment counts from
---   this release on and says so.
+--   name that each adapter takes only from the names its provider documents (Vercel's `production`
+--   or `staging`). Null for an event without attributes, which is every event stored before this
+--   change: nothing is backfilled, so a figure by environment counts from this release on and says
+--   so (see the mixed windows below for when "this release" starts).
 --   The allow-list's home is EventAttributesSchema (src/lib/adapters/events.ts), the gate every
 --   adapter event passes before it is stored. activity_events_attributes_allowed mirrors it, as
 --   activity_events_type_id_format and activity_events_url_https mirror their rules, so no writer
@@ -32,11 +33,18 @@
 -- Mixed windows:
 -- * The build before #155 serving after this migration ran, in a self-hosted upgrade that promotes
 --   afterwards or after an Instant Rollback: it sends no attributes, so its events are stored with
---   null, as before, and nothing fails.
+--   null, as before, and nothing fails. Those events keep no attributes for good:
+--   insert_activity_events does nothing on a dedupe key it already holds but fill in a missing body,
+--   and a deployment keeps its `<uid>:<state>` key, so the build with #155 never adds them. Every
+--   release runs this migration before promoting its deployment (docs/operations/deploy.md, step 2),
+--   so a figure by environment counts from when the build with #155 was promoted, not from when this
+--   migration ran.
 -- * An Instant Rollback to the build before #155 while webhook deliveries stored by this change wait
 --   for their job: each outcome (webhook_deliveries.outcome) carries events with `attributes`, which
 --   that build's strict event schema refuses, so each such Vercel deployment delivery fails its job
---   for good within about 15 minutes, and polling brings the same events.
+--   for good within about 15 minutes, and polling brings the same events without attributes. Those
+--   keep none for good, as above, once the build with #155 serves again: a production deployment
+--   stored in the rollback is missing from a figure by environment, and nothing marks it.
 --
 -- Expand only: a new nullable column, its constraint, and the function replaced with the same
 -- arguments and privileges.
