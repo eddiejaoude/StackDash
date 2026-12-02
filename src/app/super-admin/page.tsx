@@ -14,10 +14,10 @@ import {
   instanceConfiguration,
   providerSetup,
   type CheckStatus,
-  type ConfigCheck,
   type ProviderSetup,
 } from "@/lib/admin/configuration";
 import { compareMigrations, deploymentInfo, expectedMigrationVersion, type MigrationState } from "@/lib/admin/deployment";
+import { queueCheck, schedulerCheck } from "@/lib/admin/scheduler";
 import { ADMIN_PATH, requireSuperAdmin } from "@/lib/auth/super-admin";
 import {
   ACTIVATION_PERIOD_DAYS,
@@ -36,6 +36,7 @@ import {
   type ProviderUsage,
 } from "@/lib/data/admin";
 import { formatDateTime, formatDuration, formatList, formatPercent, formatRelative } from "@/lib/format";
+import { loadTickHeartbeat, tickIsRecent } from "@/lib/jobs/heartbeat";
 import { log } from "@/lib/log/logger";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Database } from "@/lib/supabase/database.types";
@@ -52,10 +53,6 @@ export async function generateMetadata(): Promise<Metadata> {
 // The enforced CSP nonce (src/proxy.ts) needs this page's HTML rendered per request, so the page
 // awaits `connection()` before anything renders and allows an empty static shell (#125).
 export const instant = false;
-
-// pg_cron calls the tick every minute (docs/operations/jobs.md), so a runnable job waiting this long
-// means ticks are not arriving or not authorized.
-const SCHEDULER_LAG_WARNING_MS = 10 * 60_000;
 
 const numberFormat = new Intl.NumberFormat("en-US");
 
@@ -174,7 +171,7 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
   // Admin views are logged: who looked at instance-wide data, and when (the log line's time).
   log.info("admin.viewed", { userId });
 
-  const [totals, workspaces, providerUsage, jobHealth, jobFailures, appliedMigration, activation] = await Promise.all([
+  const [totals, workspaces, providerUsage, jobHealth, jobFailures, appliedMigration, activation, heartbeat] = await Promise.all([
     loadInstanceTotals(),
     loadWorkspaceStats(after),
     loadProviderUsage(),
@@ -182,6 +179,7 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
     loadJobFailures(),
     loadLatestMigration(),
     loadActivation(activationDays),
+    loadTickHeartbeat(),
   ]);
   // Read after the request data above, so the clock never runs during prerendering.
   const now = new Date();
@@ -191,12 +189,14 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
   const deployment = deploymentInfo();
   const expectedMigration = expectedMigrationVersion();
   const migration = MIGRATION_STATES[compareMigrations(appliedMigration, expectedMigration)];
-  const scheduler = schedulerCheck(jobHealth, now);
+  const scheduler = schedulerCheck(heartbeat, now);
+  const queue = queueCheck(jobHealth, tickIsRecent(heartbeat, now), now);
 
   const attention = [
     ...configuration.flatMap((group) => group.checks),
     ...providers.map(({ check }) => check),
     scheduler,
+    queue,
     { name: "Database migrations", status: migration.status },
   ].filter((check) => check.status === "attention");
 
@@ -278,11 +278,21 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
         <ProvidersTable providers={providers} usage={providerUsage} />
       </Panel>
 
-      <Panel id="jobs" title="Background jobs" description="The scheduler's queue. Finished jobs are deleted 30 days after they were queued.">
-        <div className="flex flex-wrap items-center gap-3 border-b border-line px-6 py-4 text-sm">
-          <StatusPill status={scheduler.status}>{scheduler.summary}</StatusPill>
-          <span className="leading-6">{scheduler.detail}</span>
-        </div>
+      <Panel
+        id="jobs"
+        title="Background jobs"
+        description="Whether the scheduler's ticks arrive, and its queue. Finished jobs are deleted 30 days after they were queued."
+      >
+        <dl className="divide-y divide-line border-b border-line text-sm">
+          {[scheduler, queue].map((check) => (
+            <Fact key={check.name} label={check.name}>
+              <span className="flex flex-col items-start gap-2">
+                <StatusPill status={check.status}>{check.summary}</StatusPill>
+                <span className="leading-6">{check.detail}</span>
+              </span>
+            </Fact>
+          ))}
+        </dl>
         <JobsTable jobs={jobHealth} now={now} />
         <h3 className="border-t border-line px-6 pt-4 text-sm font-semibold">Failures in the last 24 hours</h3>
         {jobFailures.length === 0 ? (
@@ -461,34 +471,6 @@ function ConfigHeader() {
       </tr>
     </thead>
   );
-}
-
-/** Whether ticks are arriving, judged by the oldest job that could have run and has not. */
-function schedulerCheck(jobs: readonly JobHealth[], now: Date): Pick<ConfigCheck, "name" | "status" | "summary" | "detail"> {
-  const name = "Scheduler";
-  // Compared as instants: the strings come from Postgres and their offsets need not match.
-  const oldestDue = jobs.reduce<string | null>(
-    (oldest, job) =>
-      job.oldest_due_at !== null && (oldest === null || Date.parse(job.oldest_due_at) < Date.parse(oldest)) ? job.oldest_due_at : oldest,
-    null,
-  );
-  const lastFinished = jobs.reduce<string | null>(
-    (latest, job) =>
-      job.last_finished_at !== null && (latest === null || Date.parse(job.last_finished_at) > Date.parse(latest))
-        ? job.last_finished_at
-        : latest,
-    null,
-  );
-  const finished = lastFinished === null ? "No job has finished in the last 30 days." : `Last job finished ${formatRelative(lastFinished, now)}.`;
-  if (oldestDue !== null && now.getTime() - Date.parse(oldestDue) > SCHEDULER_LAG_WARNING_MS) {
-    return {
-      name,
-      status: "attention",
-      summary: "Falling behind",
-      detail: `A job has been waiting to run since ${formatRelative(oldestDue, now)}. Check that pg_cron calls the tick and that CRON_SECRET matches. ${finished}`,
-    };
-  }
-  return { name, status: "ok", summary: "Running", detail: `No job is waiting longer than 10 minutes. ${finished}` };
 }
 
 function ProvidersTable({
