@@ -310,11 +310,11 @@ function historyByMetric(rows: readonly SnapshotInput[]): Map<string, SnapshotIn
  * projections, left out as the dashboard leaves them. Sorted by currency code.
  */
 export function projectSpend(rows: readonly SnapshotInput[], projectedSpend: readonly string[], now: Date): SpendProjection[] {
-  // Live readings only: see the rules above.
-  const live = rows.filter((row) => !isDailyAmount(row));
-  const history = historyByMetric(live);
+  // Daily amounts are left out: see the rules above.
+  const withoutDailyAmounts = rows.filter((row) => !isDailyAmount(row));
+  const history = historyByMetric(withoutDailyAmounts);
   const byCurrency = new Map<string, { parts: Projection[]; includesEstimates: boolean }>();
-  for (const row of spendToCount(countedSnapshots(live, projectedSpend), now)) {
+  for (const row of spendToCount(countedSnapshots(withoutDailyAmounts, projectedSpend), now)) {
     const { currency } = row;
     if (currency === null) continue;
     const projection = projectMetric(
@@ -347,11 +347,11 @@ export function projectAllowances(
   projectedSpend: readonly string[],
   now: Date,
 ): Map<string, AllowanceProjection> {
-  // Live readings only: see the rules above.
-  const live = rows.filter((row) => !isDailyAmount(row));
-  const history = historyByMetric(live);
+  // Daily amounts are left out: see the rules above.
+  const withoutDailyAmounts = rows.filter((row) => !isDailyAmount(row));
+  const history = historyByMetric(withoutDailyAmounts);
   const result = new Map<string, AllowanceProjection>();
-  for (const group of allowanceGroups(countedSnapshots(live, projectedSpend))) {
+  for (const group of allowanceGroups(countedSnapshots(withoutDailyAmounts, projectedSpend))) {
     const { included } = group;
     if (included === undefined || included.unit === null || included.value === null || !(included.value > 0)) continue;
     const unit = included.unit;
