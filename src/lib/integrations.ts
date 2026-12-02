@@ -1,5 +1,6 @@
 import type { IntegrationWebhooks } from "@/lib/adapters/registry";
 import type { AdapterCapabilities, LiveProviderId } from "@/lib/adapters/types";
+import { COVERING_KINDS } from "@/lib/alerts/connect-offer";
 import type { AlertRuleKind } from "@/lib/alerts/rule-schema";
 import { integrationsLink } from "@/lib/site";
 
@@ -47,18 +48,19 @@ export function syncFrequency(pollIntervalSeconds: number): string {
 /** The capabilities that declare a figure StackDash shows, rather than how a provider connects. */
 type FigureCapability = Extract<keyof AdapterCapabilities, "spending" | "usage" | "allowance" | "credits" | "revenue">;
 
-// In page order. `alertKinds`: the alert rules a member can set on the figure, by the kinds alert
-// settings offer (KIND_LABELS in src/components/alerts/labels.ts names them). `unusualDays`: unusual
-// day detection reads it, as ANOMALY_KINDS in src/lib/alerts/anomaly.ts reads spend and usage.
+// In page order. `alertKinds`: the alert rules a member can set on the figure, the ones the
+// connection page's alert offer counts as watching it (COVERING_KINDS in
+// src/lib/alerts/connect-offer.ts). `unusualDays`: unusual day detection reads it, as ANOMALY_KINDS
+// in src/lib/alerts/anomaly.ts reads spend and usage.
 const FIGURES: readonly Readonly<{
   capability: FigureCapability;
   name: string;
   alertKinds: readonly AlertRuleKind[];
   unusualDays: boolean;
 }>[] = [
-  { capability: "spending", name: "spend", alertKinds: ["spend_amount", "budget_percent"], unusualDays: true },
+  { capability: "spending", name: "spend", alertKinds: COVERING_KINDS.spend, unusualDays: true },
   { capability: "usage", name: "usage", alertKinds: [], unusualDays: true },
-  { capability: "allowance", name: "plan allowances", alertKinds: ["allowance_percent"], unusualDays: false },
+  { capability: "allowance", name: "plan allowances", alertKinds: COVERING_KINDS.allowance, unusualDays: false },
   { capability: "credits", name: "credit balance", alertKinds: [], unusualDays: false },
   { capability: "revenue", name: "revenue", alertKinds: [], unusualDays: false },
 ];

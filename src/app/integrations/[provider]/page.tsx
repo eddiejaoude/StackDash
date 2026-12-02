@@ -10,7 +10,7 @@ import { buttonClass } from "@/components/ui/button";
 import { ProviderMark } from "@/components/ui/provider-mark";
 import { integrationSummary, type IntegrationSummary } from "@/lib/adapters/registry";
 import { liveProviderIds } from "@/lib/adapters/types";
-import { ANOMALY_MIN_HISTORY_DAYS, ANOMALY_WINDOW_DAYS } from "@/lib/alerts/anomaly";
+import { unusualDayFlags } from "@/lib/alerts/connect-offer";
 import { providerDoc, type DocVerification } from "@/lib/docs";
 import { formatList } from "@/lib/format";
 import { deliveryCopy, integrationFigures, integrationHref, leadSentence } from "@/lib/integrations";
@@ -93,8 +93,7 @@ function FiguresAndAlerts({ integration }: { integration: IntegrationSummary }) 
       )}
       {figures.unusualDays.length === 0 ? null : (
         <p className="mt-3">
-          Unusual day detection is on from the start: {site.name} flags a day of {name} {figures.unusualDays.join(" or ")} far
-          above the {ANOMALY_WINDOW_DAYS} days before it, once there are {ANOMALY_MIN_HISTORY_DAYS} days to compare.
+          Unusual day detection is on from the start: {unusualDayFlags(`${name} ${figures.unusualDays.join(" or ")}`)}
         </p>
       )}
     </>
