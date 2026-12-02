@@ -48,9 +48,11 @@
  *   (`dropSupersededBreakdowns`: `<prefix>.total`, and `github.spend.actions.actions_linux` beside
  *   `github.spend.actions`), and a window inside a longer billing window of the same account,
  *   kind, and currency is dropped (`dropSubWindows`: `github.daily_spend.actions` inside the
- *   month's `github.spend.actions`), so one spike is one event. A daily amount holds its day the
- *   way a month to date holds the days inside it, but the finished day of the same day is stored
- *   the day after, beside no month: so a row of exactly one UTC day that is not a daily amount is
+ *   month's `github.spend.actions`), so one spike is one event. A daily amount is never such a
+ *   window, so another metric's finished month of its day (GitHub's Copilot on the previous
+ *   month's last day) never drops it. A daily amount holds its day the way a month to date holds
+ *   the days inside it, but the finished day of the same day is stored the day after, beside no
+ *   month: so a row of exactly one UTC day that is not a daily amount is
  *   dropped where its account, kind, and currency have a daily amount for that day, whatever the
  *   metric. Any product's first sync day of `github.spend.<product>` holds the day for every
  *   product's `github.daily_spend.<product>` of the account, Copilot included, as a month to date

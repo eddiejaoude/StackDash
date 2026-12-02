@@ -338,8 +338,12 @@ export const ACCUMULATING_KINDS: ReadonlySet<SnapshotInput["kind"]> = new Set(["
  * longer window: GitHub reports each product's spend for the month and again for each day of it
  * (`github.daily_spend.<product>`), and the day is part of the month. Only a window that starts on
  * a UTC day boundary covers others, so a rolling window (Stripe's last 30 days) never hides the
- * month inside it; `isCurrentPeriod` then leaves the rolling window out. No clock, so it holds for
- * one day of history as well as for the latest rows.
+ * month inside it; `isCurrentPeriod` then leaves the rolling window out. A daily amount
+ * (`isDailyAmount`) is never dropped: it is one day of its own metric's running total, not a
+ * window inside another metric's, and another metric's finished month (`isFinishedMonth`) can
+ * share its day (GitHub's Copilot on the previous month's last day, beside the daily amounts a
+ * first sync stated there, #732). No clock, so it holds for one day of history as well as for the
+ * latest rows.
  */
 export function dropSubWindows<T extends SnapshotInput>(rows: readonly T[]): T[] {
   type Span = Readonly<{ group: string; start: number; end: number }>;
@@ -361,7 +365,7 @@ export function dropSubWindows<T extends SnapshotInput>(rows: readonly T[]): T[]
   }
   return rows.filter((row) => {
     const span = spanOf(row);
-    if (span === null) return true;
+    if (span === null || isDailyAmount(row)) return true;
     return !(covering.get(span.group) ?? []).some(
       (outer) => outer.start <= span.start && span.end <= outer.end && (outer.start < span.start || span.end < outer.end),
     );

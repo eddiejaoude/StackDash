@@ -1056,6 +1056,18 @@ describe("dropSubWindows", () => {
     const revenue = { ...month, kind: "revenue" as const };
     expect(dropSubWindows([{ ...today, kind: "revenue" }, revenue])).toEqual([revenue]);
   });
+
+  it("keeps a daily amount inside another metric's finished month of its day (#732)", () => {
+    // Stored on 2026-10-31 by a first sync on 2026-11-02: what Actions gained that day, Copilot's
+    // final total for October, and Actions' finished day of the 30th, stored the day after it.
+    const firstSync = { snapshot_date: "2026-10-31", retrieved_at: "2026-11-02T08:00:00.000Z" };
+    const lastDay = { period_start: "2026-10-31T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z" };
+    const dailyAmount = money({ ...firstSync, ...lastDay, metric_key: "github.spend.actions", amount_minor: 100, currency: "USD" });
+    const finishedMonth = money({ ...firstSync, metric_key: "github.spend.copilot", amount_minor: 0, currency: "USD" });
+    const finishedDay = money({ ...firstSync, period_start: "2026-10-30T00:00:00.000Z", period_end: "2026-10-31T00:00:00.000Z", metric_key: "github.daily_spend.actions", amount_minor: 100, currency: "USD" });
+    // The daily amount is one day of its own metric, while the finished day is a window inside the month.
+    expect(dropSubWindows([dailyAmount, finishedMonth, finishedDay])).toEqual([dailyAmount, finishedMonth]);
+  });
 });
 
 describe("spendToCount", () => {

@@ -1380,6 +1380,59 @@ describe("sync: a first sync's past days of spend", () => {
     expect(stored("github.spend.packages")).toEqual([["2026-10-31", "2026-10-01T00:00:00.000Z", 400]]);
   });
 
+  it("counts the previous month's last day beside Copilot's final total on a first sync in a month's first days (boundary: month rollover with a Copilot report)", async () => {
+    // Connected on 2026-11-02: Actions at $1.00 a day, and an AI credit report whose Copilot use is
+    // all inside the included credits, with no Copilot `/usage` line item. So each product's daily
+    // amount holds October's 31st, and Copilot's final total for October shares that day.
+    const at = new Date("2026-11-02T08:00:00Z");
+    const from = backfillFrom(at);
+    const routes: Routes = {
+      [usageRoute]: usageByMonth(datesUntil(from, "2026-11-03").map((date) => usageItem("Actions", date, 1))),
+      [summaryRoute]: (call) => (call.url.searchParams.get("month") === "10" ? summaryOf(["Actions", 31]) : summaryOf(["Actions", 2]))(call),
+      ...copilotIncluded,
+    };
+    const result = await githubAdapter.sync({ ...syncInput(), backfillFrom: from }, harness(routes, { now: at }).ctx);
+
+    expect(checkSyncResult(githubAdapter, ACCOUNT_ID, result, { backfillFrom: from })).toEqual([]);
+    expect(pastDays(result.metrics, "github.spend.actions")["2026-10-31"]).toBe(100);
+    expect(pastDays(result.metrics, "github.spend.copilot")).toEqual({ "2026-10-31": 0 });
+
+    const connection: ConnectionInput = {
+      id: "c-github",
+      provider: "github",
+      display_name: "GitHub",
+      status: "active",
+      last_synced_at: at.toISOString(),
+      last_sync_requested_at: null,
+      poll_interval_seconds: githubAdapter.pollIntervalSeconds,
+      granted_scopes: [...githubAdapter.oauth.scopes],
+    };
+    const snapshots = result.metrics.map((entry) => toSnapshotRow(entry, { id: connection.id, workspace_id: "w1" }, { id: ACCOUNT_ID }));
+    // October against September, both whole: every day at $1.00, and Copilot's $0.00 in October.
+    const october = buildHeadline({
+      snapshots,
+      connections: [connection],
+      events: { current: [], previous: [], firstReadings: new Map([[connection.id, "2026-11-02"]]), eventsFrom: new Map([[connection.id, "2026-11-02"]]) },
+      eventTypes: headlineEventTypes(declaredEventTypes, declaredSignupDailyTotals),
+      projectedSpend: declaredProjectedSpend,
+      revenueProviders: revenueProviderIds,
+      spendProviders: spendProviderIds,
+      windows: { kind: "month", complete: true, current: { start: "2026-10-01", end: "2026-10-31" }, previous: { start: "2026-09-01", end: "2026-09-30" } },
+    }).spend;
+    expect(october).toMatchObject({ included: ["GitHub"], unavailable: [], comparisonGap: null });
+    expect(october.lines?.find((line) => line.currency === "USD")?.verified).toMatchObject({
+      value: 3_100,
+      comparison: { status: "change", direction: "up", previous: 3_000 },
+    });
+    // The unusual day checks read Actions' 31st from its daily amount too.
+    expect(
+      checkedRows(snapshots, githubAdapter.projectedSpend ?? [], githubAdapter.dailyTotals ?? [])
+        .filter((row) => row.snapshot_date === "2026-10-31" && row.kind === "verified_spend")
+        .map((row) => row.metric_key)
+        .sort(),
+    ).toEqual(["github.spend.actions", "github.spend.copilot"]);
+  });
+
   it("decides the past days against the day the month to date was read when the sync crosses 00:00 UTC (boundary: midnight)", async () => {
     let clock = new Date("2026-10-31T23:59:59Z");
     const from = backfillFrom(clock);

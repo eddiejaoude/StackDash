@@ -338,7 +338,8 @@ function buildMoneySeries(rows: readonly SnapshotInput[], projectedSpend: readon
   const byDay = groupBy(spent, (row) => row.snapshot_date);
   // Each day's amounts once, by the rules of the dashboard's current values (`countedSnapshots`):
   // a total supersedes its breakdowns, and a longer window supersedes a day inside it, such as
-  // GitHub's daily spend inside its month.
+  // GitHub's daily spend inside its month, but never a daily amount, its own metric's day, beside
+  // another metric's finished month (`dropSubWindows`).
   const counted = [...byDay.values()].flatMap((day) => dropSubWindows(dropSupersededBreakdowns(day)));
   const bySeries = groupBy(counted, seriesKey);
   const series: MoneySeries[] = [];
