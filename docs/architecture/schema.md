@@ -80,6 +80,7 @@ The schema lives in `supabase/migrations/`, forward-only:
 | `20261201170000_sample_data_quiet_live_refresh.sql` | `broadcast_live_change` sends nothing for a workspace while its `sample_data` build is running, found through `sync_jobs_one_open_sample_data_per_workspace`; `broadcast_sample_data_built` and the after update row trigger `sync_jobs_sample_data_built`, which send one message on the workspace's live topic when the build stops running: succeeded, failed, or back in the queue for a retry (see [Realtime](#realtime)) |
 | `20261201183900_admin_activation.sql` | `admin_activation` (service role only), the super admin overview's activation figures: for the people who signed up in the last `p_days` days (1 to 366, 30 when null), how many reached a first connection and a first alert rule, how many within 24 hours, and the 50th, 75th, and 90th percentile seconds; no email, name, or user id, though with one person reached each percentile is that person's own time; pending and simulated connections, super admins, and the demo account never count, and an invited member's first alert rule counts from when they joined |
 | `20261201200000_backfilled_past_days.sql` | `headline_first_readings` reads only rows stored on the UTC day they were read, so the past days an account's first sync stores never move a connection's first reading; no index is added for it, because one whose predicate names `retrieved_at` would stop every later sync of a day from updating its rows in place (HOT); `usage_snapshot_monthly_latest` also returns one row per account, metric, currency or unit, and UTC month for the daily amounts (rows whose period is exactly their day, read on a later day) from the month's first day: the last day's row with `period_start` at the month's first day and the amounts summed when no day is missing, the first day's row alone otherwise, and none for a month whose first day has none; same arguments and result |
+| `20261202100000_workspace_handle_addresses.sql` | `workspace_handle_history`, one row per handle a workspace released; `set_workspace_handle` and `remove_workspace_handle` record the handle they release and drop one the workspace claims again; `resolve_workspace_address` (security invoker) finds which of the caller's own workspaces a `/w/` address names, and its current address |
 
 `supabase/seed.sql` loads synthetic local data: two invited users, each with a personal workspace, sharing the workspace Acme (one owner, one viewer) with one project, one `fake` connection, three days of snapshots, and a few events. Its header lists the fixed UUIDs tests can use.
 
@@ -92,6 +93,7 @@ erDiagram
   auth_users ||--|| profiles : "has"
   auth_users ||--o{ workspace_members : "belongs via"
   workspaces ||--o{ workspace_members : "has"
+  workspaces ||--o{ workspace_handle_history : "released handles"
   workspaces ||--o{ projects : "owns"
   workspaces ||--o{ connections : "owns"
   workspaces ||--o{ oauth_states : "owns"
@@ -146,6 +148,11 @@ erDiagram
     uuid user_id PK
     workspace_role role
   }
+  workspace_handle_history {
+    uuid workspace_id PK
+    text handle PK
+    timestamptz released_at
+  }
   connections {
     uuid id PK
     uuid workspace_id FK
@@ -190,6 +197,7 @@ Every table in `public` has RLS enabled. Policies read the caller's role from `w
 | Table | Read | Write through the Data API |
 |---|---|---|
 | `workspaces` | viewer | rename and turn the unusual spend and usage checks on or off: admin; delete: owner; create: only `create_workspace` (service role); handle: only `set_workspace_handle` and `remove_workspace_handle` (service role, after an owner or admin check) |
+| `workspace_handle_history` | viewer | none (only `set_workspace_handle` and `remove_workspace_handle` write it) |
 | `workspace_members` | viewer | owner manages any row; admin manages non-owner rows; only an owner grants `owner` |
 | `projects`, `connections`, `external_accounts`, `budgets`, `alert_rules`, `alert_rule_destinations` | viewer | admin |
 | `anomaly_mutes` | viewer | admin adds and removes; never updated |
@@ -221,7 +229,7 @@ The app mirrors this matrix in one server-side guard (`canPerform`) so users get
 
 `public.create_workspace(user_id, name, is_personal)` is the only way to create a workspace. It writes the workspace and the owner membership in one transaction. A partial unique index allows one personal workspace per user, and the function returns the existing one on a repeat call, so sign-up is idempotent. The `on_auth_user_created` trigger on `auth.users` creates the profile (display name from GitHub's `user_name`, else `name`) and the personal workspace, and points `profiles.last_workspace_id` at it.
 
-Slugs are 10 random lowercase base32 characters, never derived from the name, and a trigger rejects any change, so renaming never breaks a URL.
+Slugs are 10 random lowercase base32 characters, never derived from the name, and a trigger rejects any change, so renaming never breaks a URL. The app's address is the workspace's handle while it has one and its slug otherwise; see [Project pages](#project-pages) for how an address is resolved.
 
 ## Invite-only sign-up
 

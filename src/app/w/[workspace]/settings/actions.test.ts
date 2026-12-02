@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionUser } from "@/lib/auth/session";
 import type { WorkspaceMembership } from "@/lib/data/workspaces";
+import { workspaceAddress } from "@/lib/workspaces/paths";
 import type { WorkspaceRole } from "@/lib/workspaces/permissions";
 
 import { createApiKey, revokeApiKey } from "./actions";
@@ -30,7 +31,7 @@ vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: mocks.createAdminCli
 vi.mock("@/lib/log/logger", () => ({ logError: () => "ref-603" }));
 
 const USER: SessionUser = { id: "60300000-0000-4000-8000-0000000000aa", email: "e2e-owner@example.com", profile: { name: null, avatarUrl: null } };
-const WORKSPACE: WorkspaceMembership["workspace"] = { id: "60300000-0000-4000-8000-000000000001", slug: "acme", name: "Acme", handle: null };
+const WORKSPACE: WorkspaceMembership["workspace"] = { id: "60300000-0000-4000-8000-000000000001", slug: "acme", name: "Acme", handle: null, address: workspaceAddress({ slug: "acme", handle: null }) };
 const KEY_ID = "60300000-0000-4000-8000-000000000101";
 
 function memberAs(role: WorkspaceRole): void {

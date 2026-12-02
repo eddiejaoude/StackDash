@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { EMPTY_SCOPE, parseScopeFilters, UNASSIGNED_PROJECT } from "@/lib/filters/scope";
 import { parseTimelineSearchParams } from "@/lib/timeline/query";
+import { workspaceAddress } from "@/lib/workspaces/paths";
 import type { WorkspaceRole } from "@/lib/workspaces/permissions";
 
 import { buildPaletteCommands, type PaletteScope, type PaletteSources } from "./commands";
@@ -9,6 +10,8 @@ import { searchCommands, type PaletteCommand, type PaletteKind } from "./search"
 
 const SLUG = "abc123";
 const OTHER_SLUG = "def456";
+// The other workspace has claimed a handle (#703), so its switch links to the handle address.
+const OTHER_HANDLE = "side-project";
 const P1 = "10000000-0000-4000-8000-000000000001";
 const A1 = "20000000-0000-4000-8000-000000000001";
 const A2 = "20000000-0000-4000-8000-000000000002";
@@ -31,6 +34,7 @@ const SCOPE: PaletteScope = {
 
 const SOURCES: PaletteSources = {
   workspaceSlug: SLUG,
+  workspaceAddress: workspaceAddress({ slug: SLUG, handle: null }),
   role: "owner",
   scope: SCOPE,
   eventTypeIds: ["vercel.deployment.failed"],
@@ -38,8 +42,8 @@ const SOURCES: PaletteSources = {
   // Every provider this file connects, as on an instance with the fake provider's flag on.
   offeredProviders: new Set(["vercel", "stripe", "fake"]),
   workspaces: [
-    { slug: SLUG, name: "Acme" },
-    { slug: OTHER_SLUG, name: "Side project" },
+    { slug: SLUG, name: "Acme", address: workspaceAddress({ slug: SLUG, handle: null }) },
+    { slug: OTHER_SLUG, name: "Side project", address: workspaceAddress({ slug: OTHER_SLUG, handle: OTHER_HANDLE }) },
   ],
   superAdmin: false,
   reviewYear: 2026,
@@ -249,14 +253,27 @@ describe("buildPaletteCommands", () => {
     expect(hrefOf(find(commands, "Action", "Connect Resend"))).toBe(`/w/${SLUG}/connections/new/resend`);
   });
 
-  it("switches to every other workspace, never the current one", () => {
+  it("switches to every other workspace at its current address, never the current one", () => {
     const workspaces = commands.filter((command) => command.kind === "Workspace");
-    expect(workspaces.map((command) => [command.label, hrefOf(command)])).toEqual([["Side project", `/w/${OTHER_SLUG}/timeline`]]);
+    expect(workspaces.map((command) => [command.label, hrefOf(command)])).toEqual([["Side project", `/w/${OTHER_HANDLE}/timeline`]]);
   });
 
   it("offers no workspace switch to a member of one workspace", () => {
-    const single = buildPaletteCommands({ ...SOURCES, workspaces: [{ slug: SLUG, name: "Acme" }] });
+    const single = buildPaletteCommands({ ...SOURCES, workspaces: [{ slug: SLUG, name: "Acme", address: SOURCES.workspaceAddress }] });
     expect(single.filter((command) => command.kind === "Workspace")).toEqual([]);
+  });
+
+  it("links every page and action to the handle address once the workspace has one, and still leaves it out of the switch", () => {
+    const address = workspaceAddress({ slug: SLUG, handle: "acme-labs" });
+    const handled = buildPaletteCommands({
+      ...SOURCES,
+      workspaceAddress: address,
+      workspaces: [{ slug: SLUG, name: "Acme", address }, ...SOURCES.workspaces.slice(1)],
+    });
+    expect(hrefOf(find(handled, "Page", "Timeline"))).toBe("/w/acme-labs/timeline");
+    expect(hrefOf(find(handled, "Action", "Create API key"))).toBe("/w/acme-labs/settings#create-api-key");
+    expect(hrefOf(find(handled, "Provider dashboard", "Vercel"))).toBe("/w/acme-labs/dashboard?provider=vercel");
+    expect(handled.filter((command) => command.kind === "Workspace").map((command) => command.label)).toEqual(["Side project"]);
   });
 
   it.each<[WorkspaceRole, boolean]>([
@@ -316,7 +333,7 @@ describe("buildPaletteCommands", () => {
     const longAccount = `Account ${"x".repeat(300)}`;
     const long = buildPaletteCommands({
       ...SOURCES,
-      workspaces: [...SOURCES.workspaces, { slug: "ghi789", name: longName }],
+      workspaces: [...SOURCES.workspaces, { slug: "ghi789", name: longName, address: workspaceAddress({ slug: "ghi789", handle: null }) }],
       scope: { ...SCOPE, accounts: [{ id: A1, connection_id: C1, display_name: longAccount }] },
     });
     expect(find(long, "Workspace", longName)).toBeDefined();

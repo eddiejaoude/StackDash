@@ -9,6 +9,7 @@ import type { ProviderId } from "@/lib/adapters/types";
 import type { SessionUser } from "@/lib/auth/session";
 import type { WorkspaceMembership } from "@/lib/data/workspaces";
 import type { Database } from "@/lib/supabase/database.types";
+import { workspaceAddress } from "@/lib/workspaces/paths";
 import type { WorkspaceRole } from "@/lib/workspaces/permissions";
 
 import {
@@ -61,7 +62,7 @@ vi.mock("@/lib/jobs/queue", () => ({ enqueueSync: mocks.enqueueSync, MANUAL_SYNC
 vi.mock("@/lib/log/logger", () => ({ logError: () => "ref-570", log: { info: () => {}, warn: () => {}, error: () => {} } }));
 
 const USER: SessionUser = { id: "57000000-0000-4000-8000-0000000000aa", email: "e2e-owner@example.com", profile: { name: null, avatarUrl: null } };
-const WORKSPACE: WorkspaceMembership["workspace"] = { id: "57000000-0000-4000-8000-000000000001", slug: "acme", name: "Acme", handle: null };
+const WORKSPACE: WorkspaceMembership["workspace"] = { id: "57000000-0000-4000-8000-000000000001", slug: "acme", name: "Acme", handle: null, address: workspaceAddress({ slug: "acme", handle: null }) };
 
 function memberAs(role: WorkspaceRole): void {
   mocks.getWorkspaceMembership.mockResolvedValue({ workspace: WORKSPACE, role });

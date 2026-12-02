@@ -1,16 +1,19 @@
 import { z } from "zod";
 
 /*
- * Workspace handles (#258): the readable name a workspace can claim for its public project page
- * addresses, `/@<handle>/<page>`. Client-safe: no data access. The settings form (hints), the
- * Server Action (validation), and the proxy (address parsing) all read these rules. The database
- * enforces the same format and length in workspaces_handle_format and uniqueness in
- * workspaces_handle_key (20261111090000_workspace_handles.sql); the reserved list lives only here,
- * because the only write path, set_workspace_handle(), is reached through the Server Action.
+ * Workspace handles (#258): the readable name a workspace can claim for its addresses, the app's
+ * `/w/<handle>/...` (#703) and its public project pages' `/@<handle>/<page>`. Client-safe: no data
+ * access. The settings form (hints), the Server Action (validation), and the proxy (address
+ * parsing) all read these rules. The database enforces the same format and length in
+ * workspaces_handle_format and uniqueness in workspaces_handle_key
+ * (20261111090000_workspace_handles.sql); the reserved list lives only here, because the only write
+ * path, set_workspace_handle(), is reached through the Server Action.
  *
  * Rules decided on the issue: 3 to 32 characters, lowercase a to z and 0 to 9 with single hyphens
  * between them, trimmed and lowercased before checking, reserved words refused. A handle can
- * change; the old one is released at once and is not redirected.
+ * change; the old one is released at once for any workspace to claim. Public addresses with it
+ * stop answering (#258); members' app addresses with it redirect to the workspace's current
+ * address, through the history of released handles (#703, 20261202100000_workspace_handle_addresses.sql).
  */
 
 export const HANDLE_MIN = 3;
