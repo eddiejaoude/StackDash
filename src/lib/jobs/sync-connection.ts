@@ -3,9 +3,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   AccountNotCoveredError,
   AdapterError,
+  AdapterTimeoutError,
   AuthRevokedError,
   InvalidResponseError,
   PermissionMissingError,
+  ProviderUnavailableError,
   RateLimitedError,
 } from "@/lib/adapters/errors";
 import { backfillFrom, eventsCoveredFromProblem } from "@/lib/adapters/backfill";
@@ -118,6 +120,9 @@ const PERMANENT_CODES: Record<string, true> = {
   credential_missing: true,
   simulated_credential: true,
 };
+
+// Accounts in a row the provider did not answer, with no account read, that are its outage (#761).
+const OUTAGE_ACCOUNTS = 2;
 
 // Healthy means syncing normally. needs_attention and failed are the two failure states; an
 // episode starts when a connection leaves `active` for one of them.
@@ -278,6 +283,8 @@ async function syncConnection(input: {
   let notCovered = 0;
   // The first account failure, which the connection fails with when no account was read.
   let firstFailure: { error: unknown } | null = null;
+  // Accounts in a row the provider did not answer: an error status or no answer in time (#761).
+  let unanswered = 0;
   for (const [index, account] of accounts.entries()) {
     if (input.deadline !== undefined) {
       // An account starts only while it can end by the deadline taking as long as the longest one
@@ -307,9 +314,17 @@ async function syncConnection(input: {
       // Anything else is this account's: recorded on it, and the next account is read (#761).
       if ((await recordAccountFailure({ error, account, connection, key, job: input.job, adapter, deps })) === "not_covered") {
         notCovered += 1;
+        unanswered = 0;
       } else {
         failed += 1;
         firstFailure ??= { error };
+        unanswered = error instanceof ProviderUnavailableError || error instanceof AdapterTimeoutError ? unanswered + 1 : 0;
+        // Accounts in a row the provider did not answer, with none read, are its outage, which every
+        // other account would meet too: the sync stops as one that read nothing does, rather than
+        // spend a request's timeout on each account until the deadline. The retry reads the
+        // accounts this sync did not start first, and once one is read, a failure is the account's
+        // own again.
+        if (read === 0 && unanswered === OUTAGE_ACCOUNTS) throw firstFailure.error;
       }
     }
     longestAccountMs = Math.max(longestAccountMs, deps.now().getTime() - accountStartedAt.getTime());

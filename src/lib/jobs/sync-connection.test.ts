@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   AccountNotCoveredError,
+  AdapterTimeoutError,
   AuthRevokedError,
+  InvalidResponseError,
   PermissionMissingError,
   ProviderUnavailableError,
   RateLimitedError,
@@ -1645,6 +1647,24 @@ describe("sync job: an account that cannot be read (#761)", () => {
     return { adapter, reads };
   }
 
+  // Three accounts, read in order: `failure` returns the error an account's read fails with, or
+  // undefined to read nothing new from it.
+  function threeAccounts(failure: (externalAccountId: string) => Error | undefined) {
+    const reads: string[] = [];
+    const adapter: ProviderAdapter = {
+      ...fakeAdapter,
+      sync: async ({ externalAccountId }) => {
+        reads.push(externalAccountId);
+        const error = failure(externalAccountId);
+        if (error !== undefined) throw error;
+        return { metrics: [], events: [], cursor: `synced:${externalAccountId}` };
+      },
+    };
+    const harness = setup({ adapter, random: 0 });
+    harness.store.addAccount({ workspace_id: WORKSPACE_ID, connection_id: harness.connectionId, external_id: "fake-acct-3" });
+    return { harness, reads };
+  }
+
   it("records the account that cannot be read with a reference and syncs the others (acceptance: the other accounts still sync)", async () => {
     const harness = setup();
     // The fake provider answers 404 for an account it does not have, as a provider does for a
@@ -1714,6 +1734,64 @@ describe("sync job: an account that cannot be read (#761)", () => {
       last_error_reference: connectionReference,
     });
     expect(job.error_reference).toBe(connectionReference);
+  });
+
+  it("stops after two accounts in a row the provider did not answer with none read, and the retry starts with the account it never asked (boundary: a provider outage)", async () => {
+    let outage = true;
+    const { harness, reads } = threeAccounts((externalAccountId) =>
+      outage || externalAccountId !== "fake-acct-3" ? new AdapterTimeoutError("no answer in time") : undefined,
+    );
+
+    await harness.tick();
+
+    // The provider's outage, not two accounts' own failures: the third account is never asked, and
+    // the connection fails with the first account's error, retried as a sync that read nothing is.
+    expect(reads).toEqual(["fake-acct-1", "fake-acct-2"]);
+    expect(lastSyncJob(harness)).toMatchObject({ status: "queued", attempts: 1, error_code: "timeout" });
+    expect(connectionOf(harness)).toMatchObject({ status: "active", consecutive_failures: 1, last_error_code: "timeout" });
+    expect(accountOf(harness, "fake-acct-3").last_sync_started_at).toBeNull();
+
+    // The provider answers again, except for the two accounts it timed out on.
+    outage = false;
+    harness.advance(60_000);
+    await harness.tick();
+
+    // The account never asked goes first; once it is read, the other two failures are their own,
+    // recorded on them, and the connection recovers.
+    expect(reads).toEqual(["fake-acct-1", "fake-acct-2", "fake-acct-3", "fake-acct-1", "fake-acct-2"]);
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(connectionOf(harness)).toMatchObject({ status: "active", consecutive_failures: 0, last_error_code: null });
+    expect(accountOf(harness, "fake-acct-3")).toMatchObject({ last_synced_at: harness.now().toISOString(), last_error_code: null });
+    for (const externalId of ["fake-acct-1", "fake-acct-2"]) expect(accountOf(harness, externalId).last_error_code).toBe("timeout");
+  });
+
+  it.each([
+    {
+      name: "stops at an error answer, then no answer in time (boundary: both are the provider's)",
+      failures: [() => new ProviderUnavailableError("503"), () => new AdapterTimeoutError("no answer in time"), undefined],
+      asked: 2,
+      job: "queued",
+    },
+    {
+      name: "goes on past two with another failure between them (boundary: not in a row)",
+      failures: [() => new AdapterTimeoutError("no answer in time"), () => new InvalidResponseError("404"), () => new AdapterTimeoutError("no answer in time")],
+      asked: 3,
+      job: "queued",
+    },
+    {
+      name: "goes on past two once an account was read (boundary: an account read)",
+      failures: [undefined, () => new AdapterTimeoutError("no answer in time"), () => new AdapterTimeoutError("no answer in time")],
+      asked: 3,
+      job: "succeeded",
+    },
+  ])("accounts the provider did not answer: $name", async ({ failures, asked, job }) => {
+    const order = ["fake-acct-1", "fake-acct-2", "fake-acct-3"];
+    const { harness, reads } = threeAccounts((externalAccountId) => failures[order.indexOf(externalAccountId)]?.());
+
+    await harness.tick();
+
+    expect(reads).toEqual(order.slice(0, asked));
+    expect(lastSyncJob(harness).status).toBe(job);
   });
 
   it.each([
