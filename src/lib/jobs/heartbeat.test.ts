@@ -1,9 +1,11 @@
+import { createClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
 
 import { createAdminClient } from "@/lib/supabase/admin";
+import type { Database } from "@/lib/supabase/database.types";
 import { fakeSupabase, type Intercept, type Row } from "@/lib/supabase/fake-postgrest";
 
-import { createSupabaseTickRecorder, loadTickHeartbeat } from "./heartbeat";
+import { createSupabaseTickRecorder, loadTickHeartbeat, TICK_RECORD_TIMEOUT_MS } from "./heartbeat";
 
 /*
  * The heartbeat's reads and writes through the Data API, against the fake PostgREST
@@ -70,5 +72,31 @@ describe("createSupabaseTickRecorder", () => {
     const recorder = createSupabaseTickRecorder();
     await expect(recorder.started(startedAt)).rejects.toThrow("Recording the tick failed (code 57014).");
     await expect(recorder.finished(startedAt, finishedAt)).rejects.toThrow("Recording the tick failed (code 57014).");
+  });
+
+  it("gives up on a record the database does not answer, so the tick can log it and go on (boundary: no answer)", async () => {
+    // The record's AbortSignal.timeout, already fired, so the test needs no 3 second wait.
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation(() => AbortSignal.abort(new DOMException("The operation timed out.", "TimeoutError")));
+    // A database that never answers: the request ends only when its signal aborts.
+    const unanswered: typeof fetch = (_input, init) => {
+      const { promise, reject } = Promise.withResolvers<Response>();
+      const signal = init?.signal;
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal.reason));
+      return promise;
+    };
+    vi.mocked(createAdminClient).mockReturnValue(
+      createClient<Database>("http://postgrest.test", "test-key", { auth: { persistSession: false, autoRefreshToken: false }, global: { fetch: unanswered } }),
+    );
+    try {
+      const recorder = createSupabaseTickRecorder();
+      await expect(recorder.started(startedAt)).rejects.toThrow("Recording the tick failed");
+      await expect(recorder.finished(startedAt, finishedAt)).rejects.toThrow("Recording the tick failed");
+      expect(timeout).toHaveBeenCalledWith(TICK_RECORD_TIMEOUT_MS);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });

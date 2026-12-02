@@ -15,6 +15,12 @@ import { createAdminClient } from "@/lib/supabase/admin";
 // long the scheduler has stopped: five missed calls, which one slow or failed tick never reaches.
 export const SCHEDULER_STOPPED_AFTER_MS = 5 * 60_000;
 
+// A record is one row written through the Data API, which answers in milliseconds. The start is
+// recorded before the tick's work and inside the route's time limit, so a database that is slow or
+// does not answer takes at most this long from the tick (SYNC_DEADLINE_MARGIN_MS in ./runner), and
+// from the route's answer after a finish, before the record is given up and logged.
+export const TICK_RECORD_TIMEOUT_MS = 3_000;
+
 /** The last tick's start, and the last finish, which belongs to an earlier tick while one runs. */
 export type TickHeartbeat = Readonly<{ lastStartedAt: Date; lastFinishedAt: Date | null }>;
 
@@ -31,14 +37,16 @@ export function tickIsRecent(heartbeat: TickHeartbeat | null, now: Date): boolea
   return heartbeat !== null && now.getTime() - heartbeat.lastStartedAt.getTime() <= SCHEDULER_STOPPED_AFTER_MS;
 }
 
-/** The production recorder: record_scheduler_tick through the service role. */
+/** The production recorder: record_scheduler_tick through the service role, each record bounded by TICK_RECORD_TIMEOUT_MS. */
 export function createSupabaseTickRecorder(): TickRecorder {
   const db = createAdminClient();
   const record = async (startedAt: Date, finishedAt: Date | null) => {
-    const { error } = await db.rpc("record_scheduler_tick", {
-      p_started_at: startedAt.toISOString(),
-      ...(finishedAt === null ? {} : { p_finished_at: finishedAt.toISOString() }),
-    });
+    const { error } = await db
+      .rpc("record_scheduler_tick", {
+        p_started_at: startedAt.toISOString(),
+        ...(finishedAt === null ? {} : { p_finished_at: finishedAt.toISOString() }),
+      })
+      .abortSignal(AbortSignal.timeout(TICK_RECORD_TIMEOUT_MS));
     if (error) throw new Error(`Recording the tick failed (code ${error.code}).`, { cause: error });
   };
   return {

@@ -198,9 +198,11 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
 
   const scheduled = await scheduleDueJobs(deps.store, new Date(startedAt));
   const leaseSeconds = options.leaseSeconds ?? TICK_LEASE_SECONDS;
-  // The route stops the tick TICK_MAX_DURATION_SECONDS after its request started, a moment before
-  // startedAt, so from this deadline to the stop is the margin less that moment: a sync's accounts
-  // end by the deadline, and what the sync does after them takes the rest (#760).
+  // The route stops the tick TICK_MAX_DURATION_SECONDS after its request started. Before startedAt
+  // come the bearer check and the heartbeat's start record (runRecordedTick), which gives up after
+  // TICK_RECORD_TIMEOUT_MS (./heartbeat, 3 s), so from this deadline to the stop is the margin less
+  // at most that: a sync's accounts end by the deadline, and what the sync does after them takes
+  // the rest (#760).
   const syncDeadline = new Date(startedAt + TICK_MAX_DURATION_SECONDS * 1000 - SYNC_DEADLINE_MARGIN_MS);
   const webhookJobs = await deps.store.claimWebhookJobs(WEBHOOK_TICK_CLAIM_LIMIT, leaseSeconds);
   const otherJobs = await deps.store.claimJobs(options.claimLimit ?? TICK_CLAIM_LIMIT, leaseSeconds);
@@ -317,8 +319,9 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
  * the instance overview and GET /api/health tell a scheduler that stopped calling from one with
  * nothing to do. The start is recorded before any of the tick's work, so a tick that dies or throws
  * part way still shows that it ran; only a tick whose work completed records a finish. A record
- * that cannot be written is logged and the tick goes on: the heartbeat is a record of the work,
- * never a reason to skip it, and the next tick writes it again.
+ * that fails, or that the database does not answer within TICK_RECORD_TIMEOUT_MS, is logged and
+ * the tick goes on: the heartbeat is a record of the work, never a reason to skip it, and the next
+ * tick writes it again.
  */
 export async function runRecordedTick(deps: SyncDeps, recorder: TickRecorder, options: TickOptions = {}): Promise<TickResult> {
   const startedAt = deps.now();
