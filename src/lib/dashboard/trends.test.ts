@@ -10,6 +10,8 @@ import {
   compareToPrevious,
   defaultSeriesKeys,
   groupTrends,
+  seriesName,
+  seriesTitle,
   toggleExpanded,
   TREND_DAYS,
   TREND_MONTHS,
@@ -310,6 +312,45 @@ describe("trendSummary", () => {
     expect(series === undefined ? "" : trendSummary(series)).toBe(
       "Spend this month (Example provider, USD), last 30 days. From $1.00 on 2026-01-13 to $1.21 on 2026-01-15. Up 10 percent from the previous day. 27 days unavailable. Includes estimated values.",
     );
+  });
+});
+
+describe("DigitalOcean SKU series", () => {
+  const digitalocean: TrendConnection[] = [{ id: "c1", provider: "digitalocean", granted_scopes: [] }];
+  const DROPLETS = "digitalocean.daily_spend.sku_1_do_drop_0109";
+  const BACKUPS = "digitalocean.daily_spend.sku_1_do_bkup_0001";
+  /** One SKU's day, labeled as the DigitalOcean adapter labels it. */
+  const sku = (metricKey: string, label: string, date = "2026-01-15") =>
+    spend({ metric_key: metricKey, label, kind: "estimated_spend", provenance_source: "derived", snapshot_date: date, amount_minor: 96 });
+
+  it("titles a SKU with its name and shows its id as detail, so two SKUs of one name keep their own names", () => {
+    const series = buildTrends(
+      [sku(DROPLETS, "Daily spend on web-1 (s-1vcpu-1gb), SKU 1-DO-DROP-0109"), sku(BACKUPS, "Daily spend on web-1 (s-1vcpu-1gb), SKU 1-DO-BKUP-0001")],
+      digitalocean,
+      "daily",
+      NOW,
+    );
+    expect(series.map((entry) => [seriesTitle(entry), entry.detail])).toEqual([
+      ["Daily spend on web-1 (s-1vcpu-1gb) (DigitalOcean, USD)", "SKU 1-DO-BKUP-0001"],
+      ["Daily spend on web-1 (s-1vcpu-1gb) (DigitalOcean, USD)", "SKU 1-DO-DROP-0109"],
+    ]);
+    expect(series.map(seriesName)).toEqual([
+      "Daily spend on web-1 (s-1vcpu-1gb) (DigitalOcean, USD), SKU 1-DO-BKUP-0001",
+      "Daily spend on web-1 (s-1vcpu-1gb) (DigitalOcean, USD), SKU 1-DO-DROP-0109",
+    ]);
+    // The chart's image is named by its summary, which opens with the same full name.
+    expect(series.map((entry) => trendSummary(entry).startsWith(`${seriesName(entry)}, last 30 days.`))).toEqual([true, true]);
+  });
+
+  it("keeps a label with no name whole as the title, and takes the name from the latest day once a sync stores one (boundary)", () => {
+    const stored = sku(DROPLETS, "Daily spend on SKU 1-DO-DROP-0109", "2026-01-14");
+    const [before] = buildTrends([stored], digitalocean, "daily", NOW);
+    expect(before === undefined ? null : [seriesTitle(before), before.detail]).toEqual(["Daily spend on SKU 1-DO-DROP-0109 (DigitalOcean, USD)", null]);
+    const [after] = buildTrends([stored, sku(DROPLETS, "Daily spend on web-1 (s-1vcpu-1gb), SKU 1-DO-DROP-0109")], digitalocean, "daily", NOW);
+    expect(after === undefined ? null : [seriesTitle(after), after.detail]).toEqual([
+      "Daily spend on web-1 (s-1vcpu-1gb) (DigitalOcean, USD)",
+      "SKU 1-DO-DROP-0109",
+    ]);
   });
 });
 
