@@ -1,8 +1,8 @@
 import { Geist, Geist_Mono } from "next/font/google";
 
-// Loaded once and shared by the two documents the app renders: the root layout and the global
-// not-found page, which renders its own <html> ("Using a font definitions file" in the next/font
-// reference).
+// Loaded once and shared by the three documents the app renders: the root layout, the global
+// not-found page, and the global error page, which each render their own <html> ("Using a font
+// definitions file" in the next/font reference).
 const geistSans = Geist({
   variable: "--font-geist-sans",
   subsets: ["latin"],
