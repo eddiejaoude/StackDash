@@ -12,7 +12,8 @@
  *
  * Reads `.env.local` when present; otherwise NEXT_PUBLIC_SUPABASE_URL and
  * SUPABASE_SERVICE_ROLE_KEY must already be in the environment (hosted: run it where the
- * production variables are set). Prints only the outcome and the email.
+ * production variables are set). Prints the outcome, the email, and the Supabase project host with
+ * where its URL came from (#785), never a key.
  */
 import { existsSync } from "node:fs";
 import { userInfo } from "node:os";
@@ -20,7 +21,9 @@ import { parseArgs } from "node:util";
 
 import { z } from "zod";
 
+import { publicEnv } from "@/lib/env";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { describeTarget, scriptTarget } from "@/lib/supabase/script-target";
 
 const USAGE = "Usage: npm run invite -- someone@example.com [--remove]";
 
@@ -40,13 +43,15 @@ async function main(): Promise<number> {
   }
   const email = parsed.data;
 
+  const shellUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   if (existsSync(".env.local")) process.loadEnvFile(".env.local");
   const supabase = createAdminClient();
+  const target = describeTarget(scriptTarget(shellUrl, publicEnv().NEXT_PUBLIC_SUPABASE_URL));
 
   if (values.remove) {
     const { error } = await supabase.from("access_invites").delete().eq("email", email);
     if (error) throw new Error(`Removing the invite failed (code ${error.code}).`);
-    console.log(`Removed ${email}`);
+    console.log(`Removed ${email} ${target}`);
     return 0;
   }
 
@@ -56,7 +61,7 @@ async function main(): Promise<number> {
     .from("access_invites")
     .upsert({ email, invited_at: new Date().toISOString(), invited_by: `cli:${userInfo().username}` });
   if (error) throw new Error(`Saving the invite failed (code ${error.code}).`);
-  console.log(`Invited ${email}`);
+  console.log(`Invited ${email} ${target}`);
   return 0;
 }
 

@@ -240,14 +240,18 @@ Supabase's Docker setup writes rows to `auth.audit_log_entries` until you set th
 
 ## 4. Invite testers
 
-The invite list lives in `public.access_invites`, which only the service role can write. Run the invite script with the **production** variables in the environment. It reads `.env.local` when that file exists, so run it from a directory where `.env.local` does not point at production by accident, or export the variables in a shell that has no `.env.local` to pick up:
+The invite list lives in `public.access_invites`, which only the service role can write. Run the invite script with the **production** variables in the environment. It reads `.env.local` when that file exists, so run it from a directory where `.env.local` does not point at production by accident, or export the variables in a shell that has no `.env.local` to pick up. The `Invited` and `Removed` lines end with the Supabase project host and whether the URL came from `.env.local` or the shell, for example `Invited tester@example.com on project <project-ref>.supabase.co (URL from the shell environment)`; check it names production:
 
 ```bash
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
 SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
 npm run invite -- tester@example.com
 
-npm run invite -- tester@example.com --remove     # same variables; stops new sign-ups only
+NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
+SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
+npm run invite -- tester@example.com --remove     # stops new sign-ups only
 ```
 
 Start the line with a space if your shell is set to skip such lines in history, or export the key from your password manager instead of typing it. Invite the email that the tester's GitHub account exposes as its primary verified email, because that is what Supabase passes to the hook. Removing an invite does not delete an account that already signed up. Deleting an account on the account page removes its invite, so a tester who deletes their account needs a new invite to come back.
@@ -365,7 +369,7 @@ The procedure:
 1. Generate a new key with `openssl rand -base64 32`.
 2. Work out the id of the key in use now, the first 8 hex characters of its SHA-256: `printf '%s' "$OLD_KEY" | openssl base64 -d -A | shasum -a 256 | cut -c1-8` (the script also prints the current key id on every run).
 3. Set `STACKDASH_ENCRYPTION_KEY` to the new key, add the old one to `STACKDASH_ENCRYPTION_KEYS_PREVIOUS` as `oldKeyId:oldBase64Key`, and deploy. New credentials use the new key and old rows still decrypt.
-4. Once every running instance has the new configuration, run `npm run keys:rotate` with that environment's variables. It prints counts only and is safe to re-run; repeat until "remaining" is 0 for every table.
+4. Once every running instance has the new configuration, run `npm run keys:rotate` with that environment's variables. It prints counts only, each line ending with the Supabase project host it wrote to, and is safe to re-run; repeat until "remaining" is 0 for every table.
 5. After pending OAuth states sealed with the old key have expired, remove the old entry from `STACKDASH_ENCRYPTION_KEYS_PREVIOUS` and deploy again. The unsubscribe links in alert emails are signed with a key derived from the encryption key, so links in emails sent before the rotation stop working at this step; every newer email works.
 
 Rows that cannot be decrypted are counted as unreadable and left untouched (exit code 1). Those connections need reconnecting, and those alert channels need removing and adding again with their URL (alert settings marks them as needing attention after their next message). Those connections' webhooks need their secret again, because every delivery to them is refused with `404` until then:
@@ -404,10 +408,16 @@ Run every check against the production address, not a deployment's own URL or a 
 - [ ] **An invited address cannot sign up with a password.** Ask Supabase Auth for a password sign-up with an address that is invited but has no account, so only the email provider setting can refuse it. Never use a tester's address: when the address already has an account, the sign-up creates nothing, and the only user under it is that person's real account. Invite a check address nobody signs in with first, with the production variables as in step 4:
 
   ```bash
+  NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
+  SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
   npm run invite -- signup-check@example.com
   curl -s -w '\n%{http_code}\n' -X POST https://<project-ref>.supabase.co/auth/v1/signup \
     -H 'apikey: <publishable key>' -H 'Content-Type: application/json' \
     -d '{"email":"signup-check@example.com","password":"<a long random value>"}'
+  NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co \
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=<production publishable key> \
+  SUPABASE_SERVICE_ROLE_KEY=<production service role key> \
   npm run invite -- signup-check@example.com --remove
   ```
 
