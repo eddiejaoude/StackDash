@@ -20,7 +20,7 @@ The steps, with the buttons as StackDash names them, are in [Getting started, co
 | Provider | What you grant | Before you connect | Provider page |
 |---|---|---|---|
 | DigitalOcean | Five read-only scopes | One connection covers one DigitalOcean team; connect once per team. Billing figures need a team role that can read billing | [DigitalOcean](providers/digitalocean.md) |
-| GitHub | A GitHub App with six read-only permissions | For an organization, an organization owner installs the app. A member without owner rights sends the owner a request instead | [GitHub](providers/github.md) |
+| GitHub | A GitHub App with six read-only permissions | Only the account's owner connects it: for an organization, an organization owner both installs the app and connects it, so they also need to be an owner or admin of the workspace. A member without owner rights sends the owner a request instead | [GitHub](providers/github.md) |
 | GitLab | The read-only `read_api` and `read_user` scopes | GitLab.com only, not a self-managed GitLab. StackDash lists only the namespaces you own | [GitLab](providers/gitlab.md) |
 | Polar | Six read-only scopes | StackDash never writes to Polar | [Polar](providers/polar.md) |
 | PostHog | Four read-only scopes | Spend and billing limits need `billing:read`. If PostHog does not grant it, signups still sync and the connection page lists the missing permission | [PostHog](providers/posthog.md) |
