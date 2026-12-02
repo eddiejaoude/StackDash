@@ -347,15 +347,32 @@ Losing `STACKDASH_ENCRYPTION_KEY` makes every stored provider credential unreada
 
 ### Key rotation
 
-Rotate `STACKDASH_ENCRYPTION_KEY` without downtime with `npm run keys:rotate`, which re-encrypts stored credentials under the current key. Run it with the production variables in the environment, the same way as `npm run invite`. The full procedure is also in the header comment of `scripts/rotate-encryption-key.ts`:
+Rotate `STACKDASH_ENCRYPTION_KEY` without downtime with `npm run keys:rotate`, which re-encrypts every stored secret sealed with it under the current key. Run it with the production variables in the environment, the same way as `npm run invite`. The full procedure is also in the header comment of `scripts/rotate-encryption-key.ts`.
+
+The tables sealed with the key, and what happens to each:
+
+| Table | What it holds | On rotation |
+| --- | --- | --- |
+| `connection_credentials` | Provider tokens and keys of each connection | Re-encrypted by `npm run keys:rotate` |
+| `notification_destination_secrets` | Webhook URLs of alert channels | Re-encrypted by `npm run keys:rotate` |
+| `webhook_endpoints` | The secret that verifies deliveries to a connection's own webhook URL (GitLab, Polar, Resend) | Re-encrypted by `npm run keys:rotate` |
+| `oauth_states` | The PKCE code verifier of a sign-in to a provider still in progress | Not re-encrypted: each row expires 10 minutes after it is written, so step 5 waits for them |
+
+`sealedTables` in `src/lib/crypto/rotation.ts` is the list the script rotates. A new table sealed with the key belongs there and in this table, or its rows stay on the old key while the script reports nothing remaining.
+
+The procedure:
 
 1. Generate a new key with `openssl rand -base64 32`.
 2. Work out the id of the key in use now, the first 8 hex characters of its SHA-256: `printf '%s' "$OLD_KEY" | openssl base64 -d -A | shasum -a 256 | cut -c1-8` (the script also prints the current key id on every run).
 3. Set `STACKDASH_ENCRYPTION_KEY` to the new key, add the old one to `STACKDASH_ENCRYPTION_KEYS_PREVIOUS` as `oldKeyId:oldBase64Key`, and deploy. New credentials use the new key and old rows still decrypt.
-4. Once every running instance has the new configuration, run `npm run keys:rotate` with that environment's variables. It prints counts only and is safe to re-run; repeat until "remaining" is 0.
+4. Once every running instance has the new configuration, run `npm run keys:rotate` with that environment's variables. It prints counts only and is safe to re-run; repeat until "remaining" is 0 for every table.
 5. After pending OAuth states sealed with the old key have expired, remove the old entry from `STACKDASH_ENCRYPTION_KEYS_PREVIOUS` and deploy again. The unsubscribe links in alert emails are signed with a key derived from the encryption key, so links in emails sent before the rotation stop working at this step; every newer email works.
 
-Rows that cannot be decrypted are counted as unreadable and left untouched (exit code 1). Those connections need reconnecting, and those alert channels need removing and adding again with their URL (alert settings marks them as needing attention after their next message).
+Rows that cannot be decrypted are counted as unreadable and left untouched (exit code 1). Those connections need reconnecting, and those alert channels need removing and adding again with their URL (alert settings marks them as needing attention after their next message). Those connections' webhooks need their secret again, because every delivery to them is refused with `404` until then:
+
+- Set up by hand, GitLab: choose **Make a new secret** on the connection's webhook panel and replace the secret in GitLab.
+- Set up by hand, Polar or Resend: copy the webhook's signing secret from the provider, paste it into **Signing secret from Polar** (or **Signing secret from Resend**) on the connection's webhook panel, and choose **Save signing secret**.
+- Set up automatically: the panel has no control that replaces an automatic webhook's secret, and a reconnect alone leaves the webhook as it is. If the connection's credential was unreadable too, reconnect it first, so StackDash can delete its webhooks in the provider. Then disconnect it, which deletes them, reconnect it, and set up the webhook again.
 
 To rotate `CRON_SECRET`, set the new value in Vercel, deploy, then update the cron job as described in [Jobs](jobs.md#register-the-pg_cron-job). Ticks fail with `401` between the two steps, and the next tick after the update catches up.
 
