@@ -6,6 +6,7 @@ import {
   bucketLabel,
   comparisonText,
   formatTrendValue,
+  seriesName,
   seriesTitle,
   trendSummary,
   trendWindowLabel,
@@ -29,7 +30,9 @@ const ESTIMATE_DASH = "6 4";
  * which reduced motion turns into a static ring. Meaning never rests on color: estimated values
  * use a dashed line and hollow points, gaps break the line and carry a mark on the baseline, and
  * `TrendLegend`, shared by every chart in the section (#263), says so in words. The chart is one
- * image whose accessible name summarizes the trend; the table holds every value.
+ * image whose accessible name summarizes the trend; the table holds every value. A series' detail
+ * (a DigitalOcean SKU's id, #271) sits under the title and is part of the figure's name, so two
+ * charts whose titles match never share one.
  *
  * `markers` are the event markers drawn under the chart and listed in the table's "Events"
  * column (#168); null when every marker category is hidden, which drops the column too.
@@ -45,6 +48,7 @@ export function TrendChart({
   markSimulated: boolean;
 }) {
   const titleId = useId();
+  const detailId = useId();
   const tableId = useId();
   const { points, measure, granularity } = series;
   const values = points.flatMap((point) => (point.value === null ? [] : [point.value]));
@@ -90,13 +94,18 @@ export function TrendChart({
   const lastSegment = segment(lastIndex);
 
   return (
-    <figure aria-labelledby={titleId} className="rounded-xl border border-line bg-panel p-5">
+    <figure aria-labelledby={series.detail === null ? titleId : `${titleId} ${detailId}`} className="rounded-xl border border-line bg-panel p-5">
       <div className="flex flex-wrap items-center gap-2">
         <h4 id={titleId} className="font-semibold">
           {seriesTitle(series)}
         </h4>
         {markSimulated && series.simulated ? <SimulatedBadge /> : null}
       </div>
+      {series.detail === null ? null : (
+        <p id={detailId} className="mt-1 font-mono text-xs text-muted">
+          {series.detail}
+        </p>
+      )}
       <p className="mt-1 text-sm text-muted">{comparisonText(series.comparison, measure, granularity)}</p>
 
       <div className={lanes.length === 0 ? "mt-4" : "mt-4 overflow-x-auto px-2"}>
@@ -170,7 +179,7 @@ export function TrendChart({
         <div className="mt-3">
           <table className="w-full text-left text-sm">
             <caption className="mb-2 text-left text-xs text-muted">
-              {`${seriesTitle(series)}: ${granularity === "daily" ? "daily" : "monthly"} values for the ${trendWindowLabel(granularity)}`}
+              {`${seriesName(series)}: ${granularity === "daily" ? "daily" : "monthly"} values for the ${trendWindowLabel(granularity)}`}
             </caption>
             <thead>
               <tr className="border-b border-line text-xs text-muted">

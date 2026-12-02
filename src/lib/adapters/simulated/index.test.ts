@@ -1087,6 +1087,8 @@ describe("simulated numbers", () => {
       expect(item.timeframe).toEqual({ type: "period", start: new Date("2026-11-19T00:00:00Z"), end: new Date("2026-11-20T00:00:00Z") });
       expect(item.provenance.endpoint).toMatch(/^simulated:digitalocean\//);
     }
+    // Every simulated SKU names the resources it billed, so no demo chart falls back to its id.
+    expect(daily.filter((item) => item.label.startsWith("Daily spend on SKU ")).map((item) => item.label)).toEqual([]);
     expect(metric(morning, "digitalocean.invoice.latest").timeframe).toEqual({
       type: "period",
       start: new Date("2026-10-01T00:00:00Z"),

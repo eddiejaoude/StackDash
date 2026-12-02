@@ -33,24 +33,46 @@ import {
 /*
  * Simulated DigitalOcean team: two App Platform apps deploy about 35 times a day (one or two minutes
  * to build, some fail), Droplets are created, resized, power cycled, and deleted a dozen times a
- * day, usage grows hour by hour through the month, yesterday's spend is split by SKU, and an
- * invoice for the month before lands at 00:00 UTC on the 1st. A higher event volume (#383) multiplies
- * the deployments and Droplet actions; the invoice keeps its date. Everything goes through the real
- * adapter's metric and event builders, so keys, titles, severities, and dedupe keys match a real
- * sync; only the provenance endpoints say "simulated".
+ * day, usage grows hour by hour through the month, yesterday's spend is split by SKU and by the
+ * resources each SKU billed, and an invoice for the month before lands at 00:00 UTC on the 1st. A
+ * higher event volume (#383) multiplies the deployments and Droplet actions; the invoice keeps its
+ * date. Everything goes through the real adapter's metric and event builders, so keys, labels,
+ * titles, severities, and dedupe keys match a real sync; only the provenance endpoints say
+ * "simulated".
  */
 
 const PROVIDER = "digitalocean";
 const APPS = ["storefront", "admin"] as const;
 const DROPLETS = ["web-1", "web-2", "worker-1", "db-proxy"] as const;
 const REGIONS = ["nyc3", "ams3", "lon1"] as const;
-// Cents a day per SKU before the per-day wobble, with the product the invoice names it under.
+// Cents a day per SKU before the per-day wobble, with the product the invoice names it under and
+// the resources Billing Insights bills it for, as their invoice items describe them (a database's
+// nodes sit in its cluster's group). The resources of a SKU share its day evenly, being one size;
+// they are sorted by name, so the first, which takes any cent left over, is the one that names it.
 const SKUS = [
-  { sku: "1-DO-DROP-0109", product: "Droplets", baseMinor: 96, wobbleMinor: 8 },
-  { sku: "1-DO-DROP-0112", product: "Droplets", baseMinor: 192, wobbleMinor: 12 },
-  { sku: "1-AP-PRO-0002", product: "App Platform", baseMinor: 40, wobbleMinor: 10 },
-  { sku: "1-SP-SUB-0001", product: "Spaces Subscription", baseMinor: 16, wobbleMinor: 0 },
-  { sku: "1-DB-PG-0003", product: "Managed Databases", baseMinor: 50, wobbleMinor: 4 },
+  {
+    sku: "1-DO-DROP-0109",
+    product: "Droplets",
+    baseMinor: 96,
+    wobbleMinor: 8,
+    resources: [{ description: "db-proxy (s-1vcpu-1gb)" }, { description: "web-1 (s-1vcpu-1gb)" }, { description: "web-2 (s-1vcpu-1gb)" }],
+  },
+  { sku: "1-DO-DROP-0112", product: "Droplets", baseMinor: 192, wobbleMinor: 12, resources: [{ description: "worker-1 (s-2vcpu-4gb)" }] },
+  {
+    sku: "1-AP-PRO-0002",
+    product: "App Platform",
+    baseMinor: 40,
+    wobbleMinor: 10,
+    resources: [{ description: "admin (apps-s-1vcpu-1gb)" }, { description: "storefront (apps-s-1vcpu-1gb)" }],
+  },
+  { sku: "1-SP-SUB-0001", product: "Spaces Subscription", baseMinor: 16, wobbleMinor: 0, resources: [{ description: "Spaces subscription" }] },
+  {
+    sku: "1-DB-PG-0003",
+    product: "Managed Databases",
+    baseMinor: 50,
+    wobbleMinor: 4,
+    resources: [{ group_description: "orders-db", description: "Primary node (db-s-1vcpu-1gb)" }],
+  },
 ] as const;
 const DEPLOYMENT_CHANCE = 0.004;
 const DEPLOYMENT_FAILURE_CHANCE = 0.12;
@@ -117,8 +139,14 @@ function metrics(accountId: string, at: Date): AdapterMetric[] {
   if (latest !== undefined) result.push(withSimulatedEndpoint(latest, "/v2/customers/my/invoices"));
 
   const yesterday = utcDayStart(at.getTime()) - DAY_MS;
-  const daily = new Map(SKUS.map((sku) => [sku.sku, cents(skuDayMinor(accountId, sku, yesterday))] as const));
-  for (const metric of skuSpendMetrics(daily, new Date(yesterday), accountId, at)) {
+  // One Billing Insights data point per resource, as the real API sends them.
+  const points = SKUS.flatMap((sku) => {
+    const dayMinor = skuDayMinor(accountId, sku, yesterday);
+    const shareMinor = Math.floor(dayMinor / sku.resources.length);
+    const leftMinor = dayMinor - shareMinor * sku.resources.length;
+    return sku.resources.map((resource, index) => ({ sku: sku.sku, total_amount: cents(shareMinor + (index < leftMinor ? 1 : 0)), ...resource }));
+  });
+  for (const metric of skuSpendMetrics(points, new Date(yesterday), accountId, at)) {
     result.push(withSimulatedEndpoint(metric, "/v2/billing/{account_urn}/insights/{start_date}/{end_date}"));
   }
   return result;
