@@ -39,7 +39,10 @@ import {
  *   stored once, its retry acknowledged as a duplicate, unsigned, wrongly signed, stale, and
  *   replayed deliveries refused, the last delivery's time, and disconnect with the removal steps.
  * - Automatic: the write access warning before the consent screen, the write access held after it,
- *   the webhook created, and disconnect deleting it.
+ *   the connection still including its one organization after the consent's reconnect, the webhook
+ *   created, and disconnect deleting it.
+ * - Refused: with a second organization included, automatic setup is refused before any consent
+ *   screen, from the panel and from a disclosure page opened while the connection had one.
  *
  * Deliveries are posted from a context with no session, as Polar sends them. No job tick runs, so
  * this spec stays in the `chromium` project; webhooks-polar.spec.ts puts a delivered order on the
@@ -51,6 +54,8 @@ const POLAR_AUTOMATIC =
 const POLAR_MANUAL = "StackDash stays read-only. You add the webhook in Polar yourself, using the address below.";
 const REMOVAL_STEP =
   "In Polar, open the organization's Settings, then Webhooks, open the endpoint whose URL is StackDash's address, and delete it.";
+const ONE_ACCOUNT_NEEDED =
+  "Polar adds a webhook to one account at a time, so automatic setup needs this connection to include exactly one account. Under Accounts on this page, include only the account you want events from, then choose automatic setup again. Or set up the webhook by hand in that account.";
 
 async function storedDeliveryIds(endpointId: string): Promise<string[]> {
   const { data, error } = await adminClient().from("webhook_deliveries").select("delivery_id").eq("endpoint_id", endpointId);
@@ -175,6 +180,7 @@ ownerTest.describe("Polar webhook setup", () => {
       await connectSimulated(page, workspace.slug, "Polar");
       await makeConnectionsNotDue(page, workspace.id);
       const connection = await connectionId(page);
+      const organizationId = await connectedOrganizationId(workspace);
       await expect(panel(page).getByRole("radio", { name: /Set up automatically/ })).toHaveAccessibleDescription(POLAR_AUTOMATIC);
       await expect(panel(page).getByText("Write access", { exact: true })).toBeVisible();
       expect(await endpointCount(connection)).toBe(0);
@@ -213,6 +219,8 @@ ownerTest.describe("Polar webhook setup", () => {
       await expect(panel(page).getByRole("heading", { name: "Write access StackDash holds in Polar" })).toBeVisible();
       await expect(panel(page).getByLabel("Signing secret from Polar")).toHaveCount(0);
       expect(await grantedScopes(connection)).toEqual([SIMULATED_SCOPE, SIMULATED_WEBHOOK_WRITE_SCOPE]);
+      // The consent was a reconnect, which kept the grant's organization (#529): still the only one.
+      expect(await connectedOrganizationId(workspace)).toBe(organizationId);
       const endpoint = await endpointOf(connection);
       expect(endpoint.setup_mode).toBe("automatic");
       expect(endpoint.provider_webhook_id).toMatch(/^simulated-webhook-/);
@@ -239,28 +247,53 @@ ownerTest.describe("Polar webhook setup", () => {
     }
   });
 
-  ownerTest("the one account needed result says why and what to do", async ({ page }) => {
+  ownerTest("refused: two organizations included, so automatic setup asks for no write access", async ({ page }) => {
+    ownerTest.slow();
     if (EVIDENCE) await page.emulateMedia({ reducedMotion: "reduce" });
     await connectSimulated(page, workspace.slug, "Polar");
     await makeConnectionsNotDue(page, workspace.id);
-    await connectionId(page);
-    // The page's wording and focus for the `one_account_needed` result, the code the start route
-    // sends a refused automatic setup back with. Nothing is refused here: the refusal before the
-    // consent (panel action and start route) has no end to end test until #529, because each
-    // simulated grant names a new organization, so Polar's twin cannot carry the limit. Until then
-    // `setupRefusal` is unit tested (src/lib/connections/webhook-setup.test.ts) and its `automatic`
-    // parameter is required, so a caller cannot drop it.
-    const url = new URL(page.url());
-    url.search = "";
-    url.searchParams.set("webhook", "one_account_needed");
-    await page.goto(url.toString());
+    const connection = await connectionId(page);
+    const pageUrl = new URL(page.url());
+    pageUrl.search = "";
+    const connectionUrl = pageUrl.toString();
+
+    // A disclosure page opened while the connection included one organization: the start route
+    // checks again, so a second one included since sends the user back before Polar's consent.
+    await chooseWithKeyboard(page, "Set up automatically");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Set up Polar webhooks automatically");
+    const { error } = await adminClient().from("external_accounts").insert({
+      workspace_id: workspace.id,
+      connection_id: connection,
+      external_id: `sim-org-${randomUUID().slice(0, 8)}`,
+      display_name: "Second example organization",
+      kind: "organization",
+    });
+    if (error) throw new Error(`Adding the second organization failed (code ${error.code}).`);
+    await tabTo(page, page.getByRole("checkbox", { name: "I understand StackDash gets full access to my Polar account" }));
+    await page.keyboard.press("Space");
+    await tabTo(page, page.getByRole("button", { name: "Continue to Polar" }));
+    await page.keyboard.press("Enter");
+
+    await expect(page).toHaveURL(/[?&]webhook=one_account_needed(&|$)/);
+    expect(page.url().startsWith(`${connectionUrl}?`)).toBe(true);
     const banner = page.getByRole("alert").filter({ hasText: "Webhook not set up" });
-    await expect(banner).toContainText(
-      "Polar adds a webhook to one account at a time, so automatic setup needs this connection to include exactly one account. Under Accounts on this page, include only the account you want events from, then choose automatic setup again. Or set up the webhook by hand in that account.",
-    );
+    await expect(banner).toContainText(ONE_ACCOUNT_NEEDED);
     await expect(banner).toBeFocused();
-    await expect(panel(page).getByRole("radio", { name: "Set up by hand" })).toBeVisible();
+    expect(await grantedScopes(connection)).toEqual([SIMULATED_SCOPE]);
+    expect(await endpointCount(connection)).toBe(0);
     await expectAccessiblePanel(page);
     await evidence(banner, "polar-automatic-refused-one-organization");
+
+    // From the panel: refused in place, with no disclosure page and no consent screen.
+    await page.goto(connectionUrl);
+    await chooseWithKeyboard(page, "Set up automatically");
+    await expect(panel(page).getByRole("alert").filter({ hasText: ONE_ACCOUNT_NEEDED })).toBeVisible();
+    await expect(page).toHaveURL(connectionUrl);
+    await expect(page.getByRole("heading", { level: 1, name: "Set up Polar webhooks automatically" })).toHaveCount(0);
+    await expect(panel(page).getByRole("radio", { name: "Set up by hand" })).toBeVisible();
+    expect(await grantedScopes(connection)).toEqual([SIMULATED_SCOPE]);
+    expect(await endpointCount(connection)).toBe(0);
+    await expectAccessiblePanel(page);
+    await evidence(panel(page), "polar-panel-refused-one-organization");
   });
 });
