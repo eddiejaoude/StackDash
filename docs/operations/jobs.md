@@ -153,9 +153,11 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
 1. Store the app URL and the secret in Vault. Use the same `CRON_SECRET` value as the deployment.
 
    ```sql
-   select vault.create_secret('https://stackdash.example.com', 'stackdash_app_url');
+   select vault.create_secret('https://<production-host>', 'stackdash_app_url');
    select vault.create_secret('<CRON_SECRET value>', 'stackdash_cron_secret');
    ```
+
+   The app URL is the production address from [Deploy, the production address](deploy.md#the-production-address), with no trailing slash: for the hosted instance `https://www.stackda.sh`. Never an address that redirects to it, such as `https://stackda.sh`: pg_net follows the redirect, but libcurl does not send the `Authorization` header on to another host, so every tick reaches the app with no bearer and answers `401`.
 
 2. Schedule the tick every minute:
 
@@ -194,7 +196,10 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
    limit 5;
    ```
 
-   `status_code` 200 means the tick ran; 401 means the Vault secret does not match the deployment's `CRON_SECRET`. `net._http_response` keeps responses for about 6 hours.
+   `status_code` 200 means the tick ran. `net._http_response` keeps responses for about 6 hours.
+
+   - **401** means the tick reached the app without the right bearer. Either the Vault secret does not match the deployment's `CRON_SECRET`, or `stackdash_app_url` redirects: check the second before rotating anything. `curl -sI <stackdash_app_url>/` must print `HTTP/2 200` and no `location` header.
+   - **301, 302, 307, or 308** means `stackdash_app_url` redirects and the request stopped there. Set it to the address in the `location` header (see [Change or remove the job](#change-or-remove-the-job)).
 
 ### Change or remove the job
 

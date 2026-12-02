@@ -4,6 +4,23 @@ Steps only Eddie performs on the hosted StackDash instance. This folder stays in
 
 Agents prepare configuration and preview deployments. They never trigger or promote a production deployment.
 
+## Production address
+
+The hosted instance's production address is `https://www.stackda.sh`, chosen by Eddie on 2026-12-02 (#756). `https://stackda.sh` is not an address for any setting: it answers `308` to `https://www.stackda.sh/`. Check both before changing any registration:
+
+```bash
+curl -sI https://www.stackda.sh/ | grep -iE '^(HTTP|location)'   # HTTP/2 200, no location
+curl -sI https://stackda.sh/ | grep -iE '^(HTTP|location)'       # HTTP/2 308, location: https://www.stackda.sh/
+```
+
+Every setting in [Deploy, the production address](../operations/deploy.md#the-production-address) uses `https://www.stackda.sh`:
+
+- `NEXT_PUBLIC_SITE_URL` for Production in Vercel.
+- The production Supabase project's **Site URL**, and `https://www.stackda.sh/**` in its redirect list.
+- Every provider callback and webhook URL in [OAuth apps](../operations/oauth-apps.md), such as `https://www.stackda.sh/api/connections/github/callback` and `https://www.stackda.sh/api/webhooks/github`.
+- `POSTHOG_OAUTH_CLIENT_ID`, exactly `https://www.stackda.sh/oauth/posthog/client-metadata`.
+- The Vault secret `stackdash_app_url` in the production Supabase project, exactly `https://www.stackda.sh` ([Jobs, register the pg_cron job](../operations/jobs.md#register-the-pg_cron-job)).
+
 ## Promote production (Eddie)
 
 1. Merge to `main` after CI passes and the preview has been checked. Vercel builds a production deployment.
