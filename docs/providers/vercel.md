@@ -53,7 +53,7 @@ Rules for the callback:
 
 Both documentation pages show `user_id` in the code exchange response and in the client credentials response (checked 2026-12-02). Vercel's reference integration accepts a code exchange without it (`vercel/example-marketplace-integration` at `a06457a4`, `lib/vercel/external-api.ts`), so StackDash does not depend on it:
 
-- A team install is identified by `team_id`. StackDash neither needs nor stores the user id for it, so a team connects and syncs with or without `user_id`. Team connections made before #799 also stored the user id; it is not read.
+- A team install is identified by `team_id`. StackDash neither needs nor stores the user id for it, so a team connects and syncs with or without `user_id`. Team connections made while StackDash still required `user_id` also stored it; it is not read.
 - A Hobby install (`team_id` null) is identified by its user id, from the code exchange or, when that has none, from the client credentials response StackDash requests right after it.
 - A Hobby install whose responses name no user is refused as an invalid response, and nothing is stored. So is a Hobby install whose code exchange returns a long-lived token without `user_id`, since no client credentials request follows a long-lived token.
 
@@ -568,7 +568,7 @@ Could not be confirmed from documentation on 2026-10-31. Check each with a test 
 - Whether the external installation flow also runs in a popup, and whether redirecting to `next` or straight to StackDash gives the better result.
 - The status code and error body an API call returns for a long-lived token whose installation was uninstalled (as opposed to disabled). Renewing a short-lived token then answers `400 invalid_grant` (Migrating to Short-Lived Access Tokens, checked 2026-12-02).
 - Whether a new integration's console shows **Issue Only Short-Lived Access Tokens** or issues short-lived tokens with no setting at all: Building Integrations with Vercel REST API says to turn it on at creation, and Migrating to Short-Lived Access Tokens says new integrations always issue them and it cannot be turned off (both checked 2026-12-02). Check when registering the integration.
-- Whether a Hobby install's code exchange or client credentials response always names the user. StackDash no longer needs `user_id` for a team, and refuses a Hobby install only when neither response carries it (see [When `user_id` is missing](#when-user_id-is-missing)). No real code exchange has been observed yet: check a team and a Hobby install on the first test install (#88).
+- Whether a Hobby install's code exchange or client credentials response always names the user. StackDash no longer needs `user_id` for a team, and refuses a Hobby install only when neither response carries it (see [When `user_id` is missing](#when-user_id-is-missing)). No real code exchange has been observed yet: check a team and a Hobby install on the first test install.
 - Whether any endpoint can revoke an integration token. `DELETE /v3/user/tokens/{tokenId}` exists for user tokens; its use with integration tokens is not documented.
 - Whether installing with the `billing` scope on a Hobby account succeeds (with billing calls failing), or is blocked.
 - Whether `team_id` is always null for Hobby installs now that Vercel calls them "Hobby teams" in places.
