@@ -405,8 +405,8 @@ async function readEarlierCharges(
   try {
     return await readCharges(scope, input, ctx, from, to);
   } catch (error) {
-    // Documented as "no billing costs exist for it in the requested range". The month request
-    // just succeeded for the same team, so the endpoint is enabled: every earlier day is 0.
+    // Documented as "no billing costs exist for it in the requested range", as on the month
+    // request: every earlier day is 0.
     if (error instanceof InvalidResponseError && error.status === 404) return [];
     if (error instanceof PermissionMissingError) {
       ctx.logger.warn("vercel.billing.backfill_refused", { status: error.status });
@@ -463,15 +463,21 @@ async function syncBilling(
   try {
     charges = usdCharges(await readCharges(scope, input, ctx, from, to), ctx);
   } catch (error) {
-    // Hobby plans and installers outside the billing roles get 403 here.
-    if (error instanceof PermissionMissingError) {
+    // Documented as "the endpoint is not enabled for this team, or no billing costs exist for it in
+    // the requested range". A Pro team with no charges yet this month gets it, so it reads as a
+    // month to date of 0 rather than failing the sync.
+    if (error instanceof InvalidResponseError && error.status === 404) {
+      charges = [];
+    } else if (error instanceof PermissionMissingError) {
+      // Hobby plans and installers outside the billing roles get 403 here.
       return new PermissionMissingError(BILLING_ROLE_MESSAGE, ["billing:read"], {
         cause: error,
         ...(error.status === undefined ? {} : { status: error.status }),
         endpoint,
       });
+    } else {
+      throw error;
     }
-    throw error;
   }
 
   // A row belongs to the month when its billing day starts in it: the previous month's last

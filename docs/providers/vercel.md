@@ -138,6 +138,7 @@ Mapping to StackDash's money rules:
 - `Credit` and `Adjustment` rows can be negative [inference from FOCUS semantics, not stated by Vercel], so they count only toward the total. A negative usage, purchase, or tax sum fails the sync as an invalid response; a negative total is left out and logged as `vercel.billing.negative_total`.
 - Rows whose `BillingCurrency` is not `USD` are skipped, never summed as dollars, and counted in a `vercel.billing.non_usd_rows_skipped` log line.
 - StackDash does not break spend down by service, SKU, or project.
+- A `404` on the month request is read as no costs in the month so far: the month to date is 0 in every category and the sync carries on. Any other invalid response there fails the sync.
 
 Past days on a team's first sync:
 
@@ -492,8 +493,8 @@ Could not be confirmed from documentation on 2026-10-31. Check each with a test 
 - Whether `team_id` is always null for Hobby installs now that Vercel calls them "Hobby teams" in places.
 - Billing data freshness, and how long a past day can still change, including the days before the month a team's first sync reads once.
 - That every charge period is exactly one Los Angeles day, as the reference says, and whether `from` and `to` select rows by `ChargePeriodStart` or by any overlap with the range. StackDash handles either: a row that starts before the month is left out of the month, and a row that is not one Los Angeles day leaves its days out.
-- Whether a `404` for a range before the month only ever means no costs in that range, once the month's own request has succeeded.
-- Whether the month request answers `200` with no rows or `404` between 00:00 UTC on the 1st and the start of the month's first Vercel day (07:00 or 08:00 UTC), when no charge period starts in the range. That depends on whether `from` and `to` select by `ChargePeriodStart` or by overlap. StackDash reads a `404` on the month request as an invalid response, so a `404` there fails the whole sync, deployments included, for 7 or 8 hours every month, and fails any first sync in that window. Check the first live sync on the 1st of a month before 08:00 UTC.
+- Whether a `404` on a billing request only ever means no costs in that range, and never that the endpoint is not enabled for the team. StackDash reads it as no costs on both the month request and the request for the days before it.
+- Whether the month request answers `200` with no rows or `404` between 00:00 UTC on the 1st and the start of the month's first Vercel day (07:00 or 08:00 UTC), when no charge period starts in the range. That depends on whether `from` and `to` select by `ChargePeriodStart` or by overlap. Either way the month to date is 0, because StackDash reads a `404` on the month request as no costs. Check the first live sync on the 1st of a month before 08:00 UTC.
 - Decimal precision of `BilledCost` and `EffectiveCost` (sub-cent values or not), and whether they arrive as JSON numbers or strings in practice.
 - Exact key names inside `Tags` for the project id and name.
 - Whether `GET /v1/billing/contract-commitments` returns the $20 Pro commitment or an empty body for Pro.

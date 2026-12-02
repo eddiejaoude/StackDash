@@ -527,6 +527,28 @@ describe("vercelAdapter.sync", () => {
     expect(partial?.message).not.toContain(ACCESS_TOKEN);
   });
 
+  it("reads a 404 on the month request, documented as no costs in the range, as a month to date of 0", async () => {
+    const api = fakeVercel({ "/v1/billing/charges": () => new Response(null, { status: 404 }) });
+
+    const result = await vercelAdapter.sync(teamSync, makeCtx(api.fetch).ctx);
+
+    expect(amounts(result.metrics)).toEqual({
+      "vercel.spend.usage": 0,
+      "vercel.spend.purchase": 0,
+      "vercel.spend.tax": 0,
+      "vercel.spend.total": 0,
+    });
+    expect(result.events).toHaveLength(3);
+    expect(result.partialErrors).toBeUndefined();
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, result)).toEqual([]);
+  });
+
+  it("still fails the whole sync on any other invalid month response (400, boundary)", async () => {
+    const api = fakeVercel({ "/v1/billing/charges": () => new Response(null, { status: 400 }) });
+
+    await expect(vercelAdapter.sync(teamSync, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(InvalidResponseError);
+  });
+
   it("skips billing for a Hobby account and reports it as a partial error, without teamId on requests", async () => {
     const api = fakeVercel();
     const { ctx } = makeCtx(api.fetch);
