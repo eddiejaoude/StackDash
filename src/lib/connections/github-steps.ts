@@ -42,7 +42,7 @@ export async function githubCallbackStep({
       return { kind: "error", code: "approval_pending" };
     case "installed": {
       // Leg 1 done. A new single-use state remembers the pending installation for leg 2, where the
-      // adapter checks that the authorizing user can access it before trusting it.
+      // adapter trusts it only once the authorizing user is shown to own its account.
       const state = newStateToken();
       const pkce = createPkcePair();
       await createOAuthState({

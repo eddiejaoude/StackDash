@@ -1,0 +1,7 @@
+{
+  "login": "example-user",
+  "id": 9000002,
+  "url": "https://api.github.com/users/example-user",
+  "type": "User",
+  "site_admin": false
+}

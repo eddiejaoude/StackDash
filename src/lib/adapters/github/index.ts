@@ -19,6 +19,7 @@ import {
   assertNotSuspended,
   getInstallation,
   getJson,
+  grantsRead,
   installationIdOf,
   metadataKeys,
   mintInstallationToken,
@@ -27,9 +28,12 @@ import {
 import { collectBilling, CURRENCY } from "./billing";
 import { collectRepositories, CursorSchema, eventTypes, POLL_INTERVAL_SECONDS, starMetricNames, type Cursor } from "./repositories";
 import {
+  AuthenticatedUserSchema,
+  OrgMembershipSchema,
   TokenResponseSchema,
   UserInstallationsPageSchema,
   type Installation,
+  type OrgMembership,
   type TokenSuccess,
 } from "./schemas";
 import { githubWebhooks } from "./webhooks";
@@ -42,7 +46,8 @@ import { githubWebhooks } from "./webhooks";
  *    (see `readCallback`), which is untrusted.
  * 2. `buildUserAuthorizeUrl` starts the user authorization (PKCE). Its callback carries `code`;
  *    the route passes the pending `installation_id` from leg 1 in `callbackParams`, and
- *    `exchangeCode` verifies the authorizing user can access that installation before trusting it.
+ *    `exchangeCode` trusts that installation only once the authorizing user owns its account: an
+ *    active owner of the organization, or the personal account itself.
  *
  * Sync mints a short-lived installation token from the app JWT every run. Personal accounts keep
  * the user token as well, because personal billing endpoints only accept user tokens.
@@ -65,6 +70,7 @@ const MAX_INSTALLATION_PAGES = 10;
 const appPermissions = {
   metadata: "metadata:read",
   organizationAdministration: "organization_administration:read",
+  organizationMembers: "members:read",
   plan: "plan:read",
   pullRequests: "pull_requests:read",
   issues: "issues:read",
@@ -125,6 +131,18 @@ async function requestToken(ctx: OAuthContext, params: Record<string, string>): 
   return response;
 }
 
+/**
+ * The authorizing user does not own the installation's account (#753), which the callback route
+ * shows as `owner_required`. An installation missing from `GET /user/installations` gets the same
+ * refusal, so the answer never tells a made-up id from an installation the user reaches through one
+ * repository.
+ */
+export class InstallationOwnerRequiredError extends PermissionMissingError {
+  constructor() {
+    super("The authorizing user does not own the GitHub installation's account", []);
+  }
+}
+
 /** `GET /user/installations`, paginated and bounded, looking for one installation id. */
 async function findUserInstallation(
   ctx: OAuthContext,
@@ -146,9 +164,56 @@ async function findUserInstallation(
 }
 
 /**
- * Organizations do not need the user token after verification, so it is revoked
- * (`DELETE /applications/{client_id}/token`, 204 No Content). A failed revocation is logged and
- * not fatal: the token expires within 8 hours either way and StackDash never sends it again.
+ * `GET /user/memberships/orgs/{org}` with the user token: the authorizing user's own membership in
+ * one organization. It needs Organization Members read. GitHub answers `404` when the user "is not
+ * affiliated with the organization" and `403` when the organization blocks the app; neither is a
+ * membership, so both return undefined and the owner check fails closed. A `403` is logged with
+ * `membersRead`, whether the installation holds Members read: without it, its owners are refused too.
+ */
+async function findOrganizationMembership(
+  ctx: OAuthContext,
+  userToken: Secret,
+  installation: Installation,
+): Promise<OrgMembership | undefined> {
+  const organizationLogin = installation.account.login;
+  try {
+    return await getJson(ctx, `/user/memberships/orgs/${encodeURIComponent(organizationLogin)}`, userToken, OrgMembershipSchema);
+  } catch (error) {
+    if (error instanceof InvalidResponseError && error.status === 404) return undefined;
+    if (error instanceof PermissionMissingError && error.status === 403) {
+      ctx.logger.warn("github.owner_check_forbidden", { status: error.status, membersRead: grantsRead(installation, "members") });
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * `GET /user/installations` lists every installation the user reaches through any repository, as
+ * an organization member or an outside collaborator too, while a connection reads the whole
+ * account: its billing and every repository the installation covers. So the authorizing user must
+ * own the account: an `active` organization membership with role `admin` (an owner), or, for a
+ * personal account, the account's own id from `GET /user`.
+ */
+async function assertOwnsAccount(ctx: OAuthContext, userToken: Secret, installation: Installation): Promise<void> {
+  const { account } = installation;
+  if (account.type === "Organization") {
+    const membership = await findOrganizationMembership(ctx, userToken, installation);
+    // Asked by login, matched by id: the answer must be about this organization, whatever the login names now.
+    if (membership?.organization.id === account.id && membership.state === "active" && membership.role === "admin") return;
+  } else {
+    const user = await getJson(ctx, "/user", userToken, AuthenticatedUserSchema);
+    if (user.id === account.id) return;
+  }
+  throw new InstallationOwnerRequiredError();
+}
+
+/**
+ * The user token is revoked once the connect no longer needs it
+ * (`DELETE /applications/{client_id}/token`, 204 No Content): right after an organization's
+ * verification, and when verification refuses or fails, since nothing stores it then. A failed
+ * revocation is logged and not fatal: the token expires within 8 hours either way and StackDash
+ * never sends it again.
  */
 async function revokeUserToken(ctx: OAuthContext, userToken: Secret): Promise<void> {
   const endpoint = `${API_ORIGIN}/applications/${encodeURIComponent(ctx.client.clientId)}/token`;
@@ -168,6 +233,25 @@ async function revokeUserToken(ctx: OAuthContext, userToken: Secret): Promise<vo
     if (!response.ok) ctx.logger.warn("github.user_token_revoke_failed", { status: response.status });
   } catch (error) {
     ctx.logger.warn("github.user_token_revoke_failed", { reason: error instanceof Error ? error.name : "unknown" });
+  }
+}
+
+/**
+ * The installation behind the callback's `installation_id`, which arrived on the query string and
+ * can be spoofed: trusted only once the authorizing user can access it and owns its account, and
+ * while it is not suspended.
+ */
+async function verifyInstallation(ctx: OAuthContext, userToken: Secret, installationId: string): Promise<Installation> {
+  try {
+    const installation = await findUserInstallation(ctx, userToken, installationId);
+    if (installation === undefined) throw new InstallationOwnerRequiredError();
+    // Before the suspension check, so a refused user learns nothing about the installation.
+    await assertOwnsAccount(ctx, userToken, installation);
+    assertNotSuspended(installation);
+    return installation;
+  } catch (error) {
+    await revokeUserToken(ctx, userToken);
+    throw error;
   }
 }
 
@@ -319,6 +403,12 @@ export const githubAdapter: ProviderAdapter = {
         "Organization administration: billing usage for Actions, Copilot, and other metered products. It can also read organization settings, runners, and Copilot seat assignments; StackDash reads only billing. Needs an organization owner to install.",
     },
     {
+      scope: appPermissions.organizationMembers,
+      access: "read",
+      description:
+        "Organization members: whether you are an owner of the organization you connect, checked once while you connect it. It can also read the organization's members, teams, and outside collaborators; StackDash reads only your own membership, and its syncs never use this permission.",
+    },
+    {
       scope: appPermissions.plan,
       access: "read",
       description: "Account plan (personal accounts): your own billing usage. Held through a refresh token that lasts 6 months.",
@@ -384,14 +474,7 @@ export const githubAdapter: ProviderAdapter = {
       code_verifier: input.codeVerifier,
     });
     const userToken = new Secret(token.access_token);
-
-    // `installation_id` arrived on the query string and can be spoofed: it is trusted only if the
-    // authorizing user can access that installation.
-    const installation = await findUserInstallation(ctx, userToken, installationId);
-    if (installation === undefined) {
-      throw new PermissionMissingError("The GitHub installation does not belong to the authorizing user", []);
-    }
-    assertNotSuspended(installation);
+    const installation = await verifyInstallation(ctx, userToken, installationId);
 
     const scopes = Object.entries(installation.permissions)
       .map(([permission, level]) => `${permission}:${level}`)

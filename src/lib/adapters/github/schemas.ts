@@ -58,6 +58,22 @@ export const UserInstallationsPageSchema = z.object({
   installations: z.array(InstallationSchema),
 });
 
+// `GET /user`, with the user access token: the authorizing user's own account id.
+export const AuthenticatedUserSchema = z.object({
+  id: z.int().positive(),
+});
+
+// `GET /user/memberships/orgs/{org}`: the authorizing user's own membership in one organization.
+// GitHub's reference lists `state` as `active` or `pending` and `role` as `admin` (an organization
+// owner), `member`, or `billing_manager`. Both stay strings, so a value GitHub adds later is refused
+// as not an owner instead of failing the parse.
+export const OrgMembershipSchema = z.object({
+  state: z.string(),
+  role: z.string(),
+  organization: z.object({ id: z.int().positive() }),
+});
+export type OrgMembership = z.infer<typeof OrgMembershipSchema>;
+
 export const InstallationTokenSchema = z.object({
   token: z.string().min(1),
   expires_at: z.iso.datetime({ offset: true }),

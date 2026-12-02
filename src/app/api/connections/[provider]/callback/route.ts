@@ -2,6 +2,7 @@ import { notFound, unstable_rethrow } from "next/navigation";
 import { NextResponse, type NextRequest } from "next/server";
 
 import { AdapterError } from "@/lib/adapters/errors";
+import { InstallationOwnerRequiredError } from "@/lib/adapters/github";
 import {
   createOAuthContext,
   getAdapter,
@@ -181,6 +182,10 @@ export async function GET(request: NextRequest, ctx: RouteContext<"/api/connecti
     }
     if (error instanceof ReconnectMismatchError) {
       return withFeedback(connectionsPath, { error: error.code, provider });
+    }
+    if (error instanceof InstallationOwnerRequiredError) {
+      // An expected refusal with its own next step (#753), so no reference: nothing failed.
+      return withFeedback(connectionsPath, { error: "owner_required", provider });
     }
     if (error instanceof AdapterError) {
       // The provider refused or answered badly; the log keeps the detail, the user gets a reference.

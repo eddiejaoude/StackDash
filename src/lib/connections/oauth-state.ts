@@ -201,6 +201,7 @@ export const connectErrorCodes = [
   "consent_required",
   "forbidden",
   "approval_pending",
+  "owner_required",
   "provider_error",
   "failed",
   "reconnect_real_connection",
@@ -259,7 +260,9 @@ export function connectErrorMessage(code: ConnectErrorCode, providerName: string
     case "forbidden":
       return "Only owners and admins can connect providers. Ask one of them to connect it.";
     case "approval_pending":
-      return `Waiting for an organization owner to approve the StackDash ${providerName} App. Connect again once they approve it.`;
+      return `Waiting for an organization owner to approve the StackDash ${providerName} App. Once they approve it, ask an organization owner who is also an owner or admin of this workspace to connect the organization here.`;
+    case "owner_required":
+      return `Only an owner of that ${providerName} account can connect it, so nothing was saved. Ask an organization owner who is also an owner or admin of this workspace to connect it, or sign in to ${providerName} as the account's owner and connect again.`;
     case "provider_error":
       return `${providerName} did not finish connecting, so nothing was saved. Try again, and if it keeps failing, check the app registration.`;
     case "failed":

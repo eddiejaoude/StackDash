@@ -20,7 +20,7 @@ import { declaredEventTypes, declaredProjectedSpend, declaredSignupDailyTotals, 
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential, type SyncResult, type WebhookDescriptor, type WebhookRequest } from "../types";
 import { monthsToSync } from "./billing";
 import { releasePublishedEvent, TAG_MAX } from "./activity";
-import { buildUserAuthorizeUrl, githubAdapter, readCallback, type GitHubCallback } from "./index";
+import { buildUserAuthorizeUrl, githubAdapter, InstallationOwnerRequiredError, readCallback, type GitHubCallback } from "./index";
 import { activitySince, CursorSchema, starMetricNames, starMilestones, type Cursor } from "./repositories";
 import { githubWebhookSignature } from "./webhooks";
 
@@ -41,7 +41,9 @@ import starHistory from "./fixtures/stargazers-history.json";
 // with synthetic ids and people.
 import repositoryEvents from "./fixtures/repository-events.json";
 import userInstallations from "./fixtures/user-installations.json";
+import orgMembership from "./fixtures/user-org-membership.json";
 import userToken from "./fixtures/user-token.json";
+import authenticatedUser from "./fixtures/user.json";
 // Webhook bodies: GitHub's documented example payloads (docs.github.com, "Webhook events and
 // payloads", and the octokit/webhooks examples it is generated from), trimmed, with the
 // repository, accounts, and people replaced by the synthetic ones above.
@@ -106,6 +108,9 @@ function orgRoutes(): Routes {
     [`GET ${api(`${orgBilling}/premium_request/usage`)}`]: json(premiumRequestUsage),
     "POST github.com/login/oauth/access_token": json(userToken),
     [`GET ${api("/user/installations")}`]: json(userInstallations),
+    // The authorizing user is example-user (the personal account below) and an active owner of example-org.
+    [`GET ${api("/user/memberships/orgs/example-org")}`]: json(orgMembership),
+    [`GET ${api("/user")}`]: json(authenticatedUser),
     [`DELETE ${api(`/applications/${CLIENT_ID}/token`)}`]: () => new Response(null, { status: 204 }),
   };
 }
@@ -222,6 +227,7 @@ describe("githubAdapter descriptor", () => {
     expect(githubAdapter.permissions.map((permission) => [permission.scope, permission.access])).toEqual([
       ["metadata:read", "read"],
       ["organization_administration:read", "read"],
+      ["members:read", "read"],
       ["plan:read", "read"],
       ["pull_requests:read", "read"],
       ["issues:read", "read"],
@@ -230,7 +236,8 @@ describe("githubAdapter descriptor", () => {
     expect(descriptionOf("metadata:read")).toMatch(/published releases from each repository's event feed/);
     expect(descriptionOf("pull_requests:read")).toMatch(/keeps only the number/);
     expect(descriptionOf("issues:read")).toMatch(/keeps only the number/);
-    // The activity permissions are optional: a grant without them is not missing anything at connect.
+    // The activity permissions are optional, and Members read serves only the owner check while
+    // connecting: a grant without them is not missing anything.
     expect(githubAdapter.detectMissingPermissions({ scopes: ["metadata:read", "organization_administration:read"] })).toEqual([]);
   });
 });
@@ -308,7 +315,7 @@ describe("exchangeCode", () => {
     callbackParams: { code: "code-123", state: "s", installation_id: INSTALLATION_ID },
   };
 
-  it("verifies the installation, revokes the user token, and stores no refresh token for an organization", async () => {
+  it("verifies an organization owner's installation, revokes the user token, and stores no refresh token", async () => {
     const { ctx, callsTo } = harness();
     const credential = await githubAdapter.exchangeCode(exchangeInput, ctx);
 
@@ -322,6 +329,9 @@ describe("exchangeCode", () => {
     });
     expect(tokenCall?.headers.get("accept")).toBe("application/json");
     expect(callsTo("GET", api("/user/installations"))[0]?.headers.get("authorization")).toBe(
+      `Bearer ${userToken.access_token}`,
+    );
+    expect(callsTo("GET", api("/user/memberships/orgs/example-org"))[0]?.headers.get("authorization")).toBe(
       `Bearer ${userToken.access_token}`,
     );
 
@@ -357,9 +367,10 @@ describe("exchangeCode", () => {
   });
 
   it("rejects an installation id the user cannot access (boundary: spoofed callback param)", async () => {
-    const { ctx } = harness();
+    const { ctx, callsTo } = harness();
     const spoofed = { ...exchangeInput, callbackParams: { ...exchangeInput.callbackParams, installation_id: "999" } };
-    await expect(githubAdapter.exchangeCode(spoofed, ctx)).rejects.toBeInstanceOf(PermissionMissingError);
+    await expect(githubAdapter.exchangeCode(spoofed, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    expect(callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`))).toHaveLength(1);
   });
 
   it.each<{ name: string; params: Record<string, string> }>([
@@ -393,7 +404,7 @@ describe("exchangeCode", () => {
     const { ctx, callsTo } = harness({
       [`GET ${api("/user/installations")}`]: json({ total_count: 5000, installations: filler }),
     });
-    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(PermissionMissingError);
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
     expect(callsTo("GET", api("/user/installations"))).toHaveLength(10);
   });
 
@@ -403,13 +414,86 @@ describe("exchangeCode", () => {
   });
 
   it("rejects a suspended installation", async () => {
-    const { ctx } = harness({
+    const { ctx, callsTo } = harness({
       [`GET ${api("/user/installations")}`]: json({
         total_count: 1,
         installations: [{ ...installation, suspended_at: "2026-10-01T00:00:00Z" }],
       }),
     });
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(AuthRevokedError);
+    expect(callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`))).toHaveLength(1);
+  });
+
+  // Shaped like GitHub's "Get an organization membership for the authenticated user" example: its
+  // answer for example-org, naming the organization by `organizationId`.
+  const membership = (state: string, role: string, organizationId = Number(ACCOUNT_ID)) => ({
+    ...orgMembership,
+    state,
+    role,
+    organization: { ...orgMembership.organization, id: organizationId },
+  });
+  const membershipAnswer = (answer: Handler): Routes => ({ [`GET ${api("/user/memberships/orgs/example-org")}`]: answer });
+
+  it.each<{ name: string; answer: Handler }>([
+    { name: "a member", answer: json(membership("active", "member")) },
+    { name: "a billing manager", answer: json(membership("active", "billing_manager")) },
+    { name: "a pending owner invitation", answer: json(membership("pending", "admin")) },
+    { name: "a role GitHub adds later", answer: json(membership("active", "moderator")) },
+    // GitHub answers 404 to a user "not affiliated with the organization": an outside collaborator
+    // reaches the installation through a repository and has no membership.
+    { name: "an outside collaborator", answer: json({ message: "Not Found" }, { status: 404 }) },
+    // The login is asked and the id decides: an owner's answer about another organization does not count.
+    { name: "the owner of an organization with another id", answer: json(membership("active", "admin", 8000000)) },
+  ])("refuses an organization installation to $name and revokes the user token (boundary: not an active owner)", async ({ answer }) => {
+    const { ctx, callsTo } = harness(membershipAnswer(answer));
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    const revocations = callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`));
+    expect(revocations.map((call) => JSON.parse(call.body ?? "{}"))).toEqual([{ access_token: userToken.access_token }]);
+  });
+
+  it("refuses an organization installation when GitHub forbids the membership read, and logs it (boundary: 403)", async () => {
+    // An organization that blocks the app answers 403, and so does an installation without Members read,
+    // which the fixture installation lacks: the log tells the two apart.
+    const { ctx } = harness(
+      membershipAnswer(json({ message: "Resource not accessible by integration" }, { status: 403 })),
+    );
+    const logged: { event: string; fields: unknown }[] = [];
+    const loggingCtx: OAuthContext = { ...ctx, logger: { ...ctx.logger, warn: (event, fields) => logged.push({ event, fields }) } };
+    await expect(githubAdapter.exchangeCode(exchangeInput, loggingCtx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    expect(logged).toEqual([{ event: "github.owner_check_forbidden", fields: { status: 403, membersRead: false } }]);
+  });
+
+  it.each<{ name: string; answer: Handler; error: typeof RateLimitedError | typeof ProviderUnavailableError }>([
+    {
+      name: "a rate limited 403",
+      answer: json({ message: "API rate limit exceeded" }, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+      error: RateLimitedError,
+    },
+    { name: "an outage", answer: json({ message: "Server Error" }, { status: 502 }), error: ProviderUnavailableError },
+  ])("does not read $name on the membership read as a refusal, and still revokes the user token", async ({ answer, error }) => {
+    const { ctx, callsTo } = harness(membershipAnswer(answer));
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(error);
+    expect(callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`))).toHaveLength(1);
+  });
+
+  it("refuses a personal installation to a GitHub user other than its account (boundary: personal mismatch)", async () => {
+    const { ctx } = harness({
+      [`GET ${api("/user/installations")}`]: json({ total_count: 1, installations: [personalInstallation] }),
+      // A collaborator on one of example-user's repositories, who can see the installation.
+      [`GET ${api("/user")}`]: json({ ...authenticatedUser, login: "example-collaborator", id: 9000003 }),
+    });
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+  });
+
+  it("refuses a non-owner before saying that the installation is suspended", async () => {
+    const { ctx } = harness({
+      [`GET ${api("/user/installations")}`]: json({
+        total_count: 1,
+        installations: [{ ...installation, suspended_at: "2026-10-01T00:00:00Z" }],
+      }),
+      ...membershipAnswer(json(membership("active", "member"))),
+    });
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
   });
 });
 
