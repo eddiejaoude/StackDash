@@ -17,6 +17,7 @@ import { supabaseAdapter } from "@/lib/adapters/supabase";
 import {
   liveProviderIds,
   Secret,
+  type ExternalAccount,
   type LiveProviderId,
   type OAuthContext,
   type OAuthCredential,
@@ -41,6 +42,7 @@ import {
   simulatedAdapters,
   simulatedAuthorizationCode,
   simulatedAdaptersAtVolume,
+  simulatedSeedOfAccounts,
   SIMULATED_WEBHOOK_SECRET_ENV,
 } from "./index";
 import { everySimulated, isSimulatedConnection, isSimulatedCredential, SIMULATED_SCOPE } from "./marker";
@@ -404,6 +406,40 @@ describe("simulated connect", () => {
       const credential = await exchange(code);
       expect(credential.metadata?.seed).toMatch(/^[0-9a-f]{8}$/);
       expect(credential.metadata?.seed).not.toBe("12345678");
+    });
+
+    describe.each(liveProviderIds)("recovered from %s's stored accounts, with no credential", (provider) => {
+      const grantAccounts = async (seed: string) => {
+        const adapter = simulatedAdapters[provider];
+        const credential = await adapter.exchangeCode(
+          { code: simulatedAuthorizationCode(seed), redirectUri: "http://localhost:3000/cb", callbackParams: {} },
+          makeCtx(SPAN_START),
+        );
+        return adapter.listAccounts(credential, makeCtx(SPAN_START));
+      };
+
+      it.each(["00000000", "5290abcd", "ffffffff"])("is seed %s from any one account its grant lists", async (seed) => {
+        const accounts = await grantAccounts(seed);
+        expect(accounts.length).toBeGreaterThan(0);
+        for (const account of accounts) expect(simulatedSeedOfAccounts(provider, [account]), account.externalId).toBe(seed);
+      });
+
+      it("is the first seed that round-trips, past accounts no grant listed", async () => {
+        const [account] = await grantAccounts("5290abcd");
+        if (account === undefined) throw new Error("expected an account");
+        const unlisted = [{ externalId: `x${account.externalId}`, displayName: account.displayName }];
+        expect(simulatedSeedOfAccounts(provider, [...unlisted, account])).toBe("5290abcd");
+      });
+
+      it.each([
+        ["no accounts", () => []],
+        ["an id no seed makes", (account: ExternalAccount) => [{ ...account, externalId: `x${account.externalId}` }]],
+        ["the grant's id under another name", (account: ExternalAccount) => [{ ...account, displayName: `${account.displayName} (real)` }]],
+      ])("is none for %s (boundary)", async (_title, stored) => {
+        const [account] = await grantAccounts("5290abcd");
+        if (account === undefined) throw new Error("expected an account");
+        expect(simulatedSeedOfAccounts(provider, stored(account))).toBeNull();
+      });
     });
   });
 

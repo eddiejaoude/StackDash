@@ -16,6 +16,7 @@ import {
   instantInSlot,
   unit,
   utcMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -178,6 +179,7 @@ function metrics(accountId: string, at: Date, ctx: AdapterContext): AdapterMetri
 export const stripeProfile: SimulatedProfile = {
   real: stripeAdapter,
   accounts: (seed) => [{ externalId: `acct_sim${seed}`, displayName: "Example Stripe account (test mode)", kind: "account" }],
+  seedOfAccount: seedAfter("acct_sim"),
   metrics,
   eventsInSlot,
 };

@@ -7,7 +7,9 @@ import { SIMULATED_SCOPE, simulatedCredentialMetadata } from "@/lib/adapters/sim
 import { SIMULATED_WEBHOOK_WRITE_SCOPE } from "@/lib/adapters/simulated/webhooks";
 import { Secret, type OAuthCredential } from "@/lib/adapters/types";
 import { newStateToken } from "@/lib/connections/oauth-state";
+import { DecryptionFailedError, UnknownEncryptionKeyError } from "@/lib/crypto/credentials";
 import { loadCredential } from "@/lib/data/credentials";
+import { logError } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Database } from "@/lib/supabase/database.types";
 
@@ -15,6 +17,7 @@ import { GET } from "./route";
 
 vi.mock("@/lib/supabase/admin");
 vi.mock("@/lib/data/credentials", () => ({ loadCredential: vi.fn() }));
+vi.mock("@/lib/log/logger", () => ({ logError: vi.fn(() => "ref-529") }));
 
 const ORIGIN = "http://localhost:3000";
 const CALLBACK = `${ORIGIN}/api/connections/fake/callback`;
@@ -271,19 +274,31 @@ describe("GET /api/dev/fake-provider/authorize?provider=<live id> on a reconnect
     metadata: simulatedCredentialMetadata(SEED),
   };
   const reconnectRow = { workspace_id: WORKSPACE_ID, provider: "polar", reconnect_connection_id: CONNECTION_ID };
+  const organization = { external_id: `sim-org-${SEED}`, display_name: "Example organization" };
+  type Rows = readonly Readonly<Record<string, string | null>>[];
 
-  /** An admin client whose oauth_states lookup answers `rows` for `state` (none for any other), recording each lookup. */
-  function statesClient(state: string, rows: readonly Readonly<Record<string, string | null>>[] | "error") {
+  /**
+   * An admin client whose oauth_states lookup answers `states` for `state`, and whose
+   * external_accounts lookup answers `accounts` for the reconnected connection (none for any other
+   * filter), recording each table read.
+   */
+  function adminClient(state: string, states: Rows | "error", accounts: Rows | "error" = [organization]) {
     const lookups: string[] = [];
     const db = createClient<Database>("http://postgrest.test", "test-key", {
       auth: { persistSession: false, autoRefreshToken: false },
       global: {
         fetch: async (input, init) => {
           const url = new URL(input instanceof Request ? input.url : String(input));
-          if (init?.method !== undefined && init.method !== "GET") throw new Error(`unexpected ${init.method}: the state is only read`);
-          lookups.push(url.pathname.split("/").at(-1) ?? "");
+          if (init?.method !== undefined && init.method !== "GET") throw new Error(`unexpected ${init.method}: the route only reads`);
+          const table = url.pathname.split("/").at(-1) ?? "";
+          lookups.push(table);
+          const rows = table === "oauth_states" ? states : accounts;
           if (rows === "error") return Response.json({ code: "42501", message: "permission denied" }, { status: 401 });
-          return Response.json(url.searchParams.get("state") === `eq.${state}` ? rows : []);
+          const matches =
+            table === "oauth_states"
+              ? url.searchParams.get("state") === `eq.${state}`
+              : url.searchParams.get("workspace_id") === `eq.${WORKSPACE_ID}` && url.searchParams.get("connection_id") === `eq.${CONNECTION_ID}`;
+          return Response.json(matches ? rows : []);
         },
       },
     });
@@ -291,10 +306,14 @@ describe("GET /api/dev/fake-provider/authorize?provider=<live id> on a reconnect
     return lookups;
   }
 
-  async function consent(state: string): Promise<Record<string, string>> {
+  function consentResponse(state: string): Promise<Response> {
     vi.stubEnv("STACKDASH_SIMULATE_PROVIDERS", "1");
     const authorizeUrl = simulatedAdapters.polar.buildAuthorizeUrl({ client, state, redirectUri: POLAR_CALLBACK });
-    return Object.fromEntries(location(await GET(new Request(authorizeUrl))).searchParams);
+    return GET(new Request(authorizeUrl));
+  }
+
+  async function consent(state: string): Promise<Record<string, string>> {
+    return Object.fromEntries(location(await consentResponse(state)).searchParams);
   }
 
   async function accountsOf(callbackParams: Record<string, string>): Promise<string[]> {
@@ -305,7 +324,7 @@ describe("GET /api/dev/fake-provider/authorize?provider=<live id> on a reconnect
 
   it("names the replaced grant's seed in the code, so the reconnected connection keeps its organization", async () => {
     const state = newStateToken();
-    const lookups = statesClient(state, [reconnectRow]);
+    const lookups = adminClient(state, [reconnectRow]);
     vi.mocked(loadCredential).mockResolvedValue(simulatedCredential);
     const callbackParams = await consent(state);
     expect(lookups).toEqual(["oauth_states"]);
@@ -316,14 +335,43 @@ describe("GET /api/dev/fake-provider/authorize?provider=<live id> on a reconnect
   });
 
   it.each([
-    ["a first connect", [{ ...reconnectRow, reconnect_connection_id: null }], simulatedCredential],
-    ["an unknown or used state", [], simulatedCredential],
-    ["a state started for another provider", [{ ...reconnectRow, provider: "stripe" }], simulatedCredential],
-    ["a connection with no stored credential", [reconnectRow], null],
-    ["a connection whose credential the simulator did not mint", [reconnectRow], { ...simulatedCredential, metadata: { seed: SEED } }],
-  ] as const)("mints a fresh seed for %s (boundary)", async (_title, rows, credential) => {
+    ["Disconnect deleted", () => vi.mocked(loadCredential).mockResolvedValue(null)],
+    ["a key no longer configured sealed", () => vi.mocked(loadCredential).mockRejectedValue(new UnknownEncryptionKeyError("k-old"))],
+    ["a damaged row holds", () => vi.mocked(loadCredential).mockRejectedValue(new DecryptionFailedError("k-1"))],
+  ])("keeps the organization of a connection whose credential %s, from the seed in its stored accounts", async (_title, arrange) => {
     const state = newStateToken();
-    statesClient(state, rows);
+    // An account of an earlier grant's seed would decode too; the first that round-trips wins.
+    const lookups = adminClient(state, [reconnectRow], [{ external_id: "org_real", display_name: "Acme" }, organization]);
+    arrange();
+    const callbackParams = await consent(state);
+    expect(lookups).toEqual(["oauth_states", "external_accounts"]);
+    expect(callbackParams.code).toMatch(new RegExp(`^${SIMULATED_CODE_PREFIX}${SEED}\\.[0-9a-f-]{36}$`));
+    expect(await accountsOf(callbackParams)).toEqual([`sim-org-${SEED}`]);
+  });
+
+  it.each([
+    ["a first connect", [{ ...reconnectRow, reconnect_connection_id: null }], simulatedCredential, [organization]],
+    ["an unknown or used state", [], simulatedCredential, [organization]],
+    ["a state started for another provider", [{ ...reconnectRow, provider: "stripe" }], simulatedCredential, [organization]],
+    ["a connection with no credential and no accounts", [reconnectRow], null, []],
+    [
+      "a connection with no credential whose accounts no simulated grant listed",
+      [reconnectRow],
+      null,
+      [
+        { external_id: "org_real", display_name: "Acme" },
+        { external_id: `sim-org-${SEED}`, display_name: "Acme" },
+      ],
+    ],
+    [
+      "a connection whose credential the simulator did not mint",
+      [reconnectRow],
+      { ...simulatedCredential, metadata: { seed: SEED } },
+      [organization],
+    ],
+  ] as const)("mints a fresh seed for %s (boundary)", async (_title, rows, credential, accounts) => {
+    const state = newStateToken();
+    adminClient(state, rows, accounts);
     vi.mocked(loadCredential).mockResolvedValue(credential);
     const callbackParams = await consent(state);
     expect(callbackParams.code).toMatch(new RegExp(`^${SIMULATED_CODE_PREFIX}[0-9a-f-]{36}$`));
@@ -331,19 +379,29 @@ describe("GET /api/dev/fake-provider/authorize?provider=<live id> on a reconnect
   });
 
   it("never reads the database for a state this server could not have made (boundary)", async () => {
-    const lookups = statesClient("state-sim", [reconnectRow]);
+    const lookups = adminClient("state-sim", [reconnectRow]);
     const callbackParams = await consent("state-sim");
     expect(lookups).toEqual([]);
     expect(loadCredential).not.toHaveBeenCalled();
     expect(callbackParams.code).toMatch(new RegExp(`^${SIMULATED_CODE_PREFIX}[0-9a-f-]{36}$`));
   });
 
-  it("fails rather than minting a fresh seed when the state cannot be read", async () => {
-    vi.stubEnv("STACKDASH_SIMULATE_PROVIDERS", "1");
+  it.each([
+    ["the state cannot be read", "error", null, [organization]],
+    ["the credential cannot be selected", [reconnectRow], new Error("connection_credentials select failed (code 42501)."), [organization]],
+    ["the accounts cannot be read", [reconnectRow], null, "error"],
+  ] as const)("fails with a reference rather than minting a fresh seed when %s", async (_title, rows, loaded, accounts) => {
     const state = newStateToken();
-    statesClient(state, "error");
-    const authorizeUrl = simulatedAdapters.polar.buildAuthorizeUrl({ client, state, redirectUri: POLAR_CALLBACK });
-    await expect(GET(new Request(authorizeUrl))).rejects.toThrow(/oauth_states lookup failed \(code 42501\)/);
-    expect(loadCredential).not.toHaveBeenCalled();
+    adminClient(state, rows, accounts);
+    if (loaded === null) vi.mocked(loadCredential).mockResolvedValue(null);
+    else vi.mocked(loadCredential).mockRejectedValue(loaded);
+    const response = await consentResponse(state);
+    expect(response.status).toBe(500);
+    expect(response.headers.get("location")).toBeNull();
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await response.text()).toBe(
+      "The simulated consent screen could not read this connect flow. Go back to Connections and connect again. Reference ref-529.",
+    );
+    expect(logError).toHaveBeenCalledWith("dev.simulated_consent_failed", expect.any(Error), { provider: "polar" });
   });
 });

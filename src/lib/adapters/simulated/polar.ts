@@ -23,6 +23,7 @@ import {
   unit,
   utcDayStart,
   utcMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -223,6 +224,7 @@ function metrics(accountId: string, at: Date, ctx: AdapterContext): AdapterMetri
 export const polarProfile: SimulatedProfile = {
   real: polarAdapter,
   accounts: (seed) => [{ externalId: `sim-org-${seed}`, displayName: "Example organization", kind: "organization" }],
+  seedOfAccount: seedAfter("sim-org-"),
   metrics,
   eventsInSlot,
   // No `webhooks`: the live adapter's declaration (#429) is forwarded, with automatic setup kept in

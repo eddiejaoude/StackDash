@@ -5,6 +5,7 @@ import type { ActivityEvent } from "@/lib/adapters/events";
 import { FAKE_AUTHORIZE_PATH } from "@/lib/adapters/fake";
 import {
   Secret,
+  type ExternalAccount,
   type LiveProviderId,
   type OAuthContext,
   type OAuthCredential,
@@ -304,6 +305,41 @@ export function simulatedAdaptersAtVolume(volume: number): Readonly<Record<LiveP
     railway: createSimulatedAdapter(railwayProfile, "railway", options),
     gitlab: createSimulatedAdapter(gitlabProfile, "gitlab", options),
   };
+}
+
+const PROFILES: Readonly<Record<LiveProviderId, SimulatedProfile>> = {
+  vercel: vercelProfile,
+  github: githubProfile,
+  resend: resendProfile,
+  stripe: stripeProfile,
+  supabase: supabaseProfile,
+  digitalocean: digitaloceanProfile,
+  posthog: postHogProfile,
+  polar: polarProfile,
+  sentry: sentryProfile,
+  railway: railwayProfile,
+  gitlab: gitlabProfile,
+};
+
+/**
+ * The seed of the simulated grant that listed one of a connection's `accounts`, tried in order, or
+ * null when none of them came from one (#529). A reconnect whose connection has no readable
+ * credential (Disconnect deleted it, or its key is gone) keeps its accounts this way. An account
+ * counts only when the seed's grant lists it again with the same id and name, so a real account
+ * whose id a seed would also decode (a GitHub organization's number) is not taken for a simulated
+ * one unless it also has the simulated name.
+ */
+export function simulatedSeedOfAccounts(
+  provider: LiveProviderId,
+  accounts: readonly Pick<ExternalAccount, "externalId" | "displayName">[],
+): string | null {
+  const profile = PROFILES[provider];
+  for (const { externalId, displayName } of accounts) {
+    const seed = profile.seedOfAccount(externalId);
+    if (seed === null || !SEED_PATTERN.test(seed)) continue;
+    if (profile.accounts(seed).some((account) => account.externalId === externalId && account.displayName === displayName)) return seed;
+  }
+  return null;
 }
 
 export const simulatedAdapters = simulatedAdaptersAtVolume(DEFAULT_EVENT_VOLUME);
