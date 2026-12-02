@@ -37,6 +37,7 @@ import {
   type PageLinks,
   type TokenResponse,
 } from "./schemas";
+import { SKU_ID_SEPARATOR, SKU_METRIC_PREFIX } from "./sku-label";
 
 /**
  * DigitalOcean adapter (adapter pattern over the DigitalOcean API), per
@@ -97,9 +98,6 @@ const INVOICE_PRODUCTS_SHOWN = 5;
 export const MONTH_TO_DATE_METRIC_KEY = "digitalocean.spend.month_to_date";
 export const CREDIT_BALANCE_METRIC_KEY = "digitalocean.credit.balance";
 export const LATEST_INVOICE_METRIC_KEY = "digitalocean.invoice.latest";
-const SKU_METRIC_PREFIX = "digitalocean.daily_spend.sku_";
-// Ends a SKU's name in its label, before the SKU id; `skuLabelParts` splits a label at the last one.
-const SKU_ID_SEPARATOR = ", SKU ";
 
 export const INSIGHTS_PRICING_SOURCE =
   "DigitalOcean Billing Insights estimates from nightly invoice items (https://docs.digitalocean.com/platform/billing/insights/, checked 2026-11-05)";
@@ -636,21 +634,6 @@ function skuSpendLabel(sku: string, resources: ReadonlyMap<string, readonly Deci
   const end = `${resources.size > 1 ? ` and ${resources.size - 1} more` : ""}${SKU_ID_SEPARATOR}${id}`;
   // `clip` keeps up to its limit and adds one character, the ellipsis.
   return `${start}${clip(costliest.name, LABEL_MAX - start.length - end.length - 1)}${end}`;
-}
-
-/**
- * A SKU label's two parts, which the trend chart shows apart: the name, as its title, and the SKU
- * id, as secondary text. Null for any other metric, and for a SKU label with no name ("Daily spend
- * on SKU 1-DO-DROP-0109", also what a stored day says until a sync stores it again), whose title
- * already shows the id. Only `skuSpendLabel` writes these labels, and it puts the separator and
- * the SKU id after the name, so the last separator is its own even when a description holds one.
- */
-export function skuLabelParts(metricKey: string, label: string): Readonly<{ name: string; sku: string }> | null {
-  if (!metricKey.startsWith(SKU_METRIC_PREFIX)) return null;
-  const at = label.lastIndexOf(SKU_ID_SEPARATOR);
-  if (at <= 0) return null;
-  const sku = label.slice(at + SKU_ID_SEPARATOR.length);
-  return sku === "" ? null : { name: label.slice(0, at), sku };
 }
 
 /**

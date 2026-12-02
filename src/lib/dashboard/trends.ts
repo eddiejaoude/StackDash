@@ -46,7 +46,7 @@
  *   revenue cards, by the rules those cards and the headline strip apply. Every other series opens
  *   on demand, one disclosure per provider.
  */
-import { skuLabelParts } from "@/lib/adapters/digitalocean";
+import { skuLabelParts } from "@/lib/adapters/digitalocean/sku-label";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { formatMoney, formatQuantity, formatUtcMonth } from "@/lib/format";
 import { providerName } from "@/lib/providers";

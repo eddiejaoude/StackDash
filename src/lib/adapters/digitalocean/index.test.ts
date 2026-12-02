@@ -17,9 +17,9 @@ import {
   MAX_SKU_METRICS,
   MONTH_TO_DATE_METRIC_KEY,
   SCOPES,
-  skuLabelParts,
   skuSpendMetrics,
 } from "./index";
+import { skuLabelParts } from "./sku-label";
 
 // Every fixture below is from documentation, not recorded: the response examples in the
 // DigitalOcean OpenAPI specification (github.com/digitalocean/openapi, commit ace42c4, checked
