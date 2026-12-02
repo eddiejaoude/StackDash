@@ -2,7 +2,16 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { ID_FILTER_CHUNK_SIZE, ID_FILTER_CONCURRENCY, MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "./paging";
+import {
+  foldByIdChunks,
+  ID_FILTER_CHUNK_SIZE,
+  ID_FILTER_CONCURRENCY,
+  instantMicroseconds,
+  MAX_ROWS_PER_REQUEST,
+  readAllByIdChunks,
+  readAllPages,
+  type PagedRows,
+} from "./paging";
 
 /** A query of `count` rows behind PostgREST's `.range`, which never returns more than max_rows. */
 function table(count: number) {
@@ -167,5 +176,77 @@ describe("readAllByIdChunks", () => {
     };
     await expect(readAllByIdChunks(query.ids, failing, byKey, 10_000)).rejects.toThrow("list failed");
     expect(asked).toHaveLength(ID_FILTER_CONCURRENCY);
+  });
+});
+
+describe("foldByIdChunks", () => {
+  /** Each id's count is its index plus one, so a sum over lists that drops or repeats an id is off. */
+  function counts(count: number) {
+    const ids = Array.from({ length: count }, (_, index) => `account-${index}`);
+    const lists: (readonly string[])[] = [];
+    let inFlight = 0;
+    let mostInFlight = 0;
+    const readChunk = async (list: readonly string[]) => {
+      lists.push(list);
+      inFlight += 1;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      // A list started beside this one starts before this one resumes.
+      await Promise.resolve();
+      inFlight -= 1;
+      return list.reduce((sum, id) => sum + ids.indexOf(id) + 1, 0);
+    };
+    return { ids, lists, readChunk, mostInFlight: () => mostInFlight };
+  }
+  const sum = (total: number, reads: readonly number[]) => reads.reduce((acc, read) => acc + read, total);
+
+  it.each([
+    { name: "no ids", count: 0, lists: [], mostInFlight: 0 },
+    { name: "one under the list size", count: ID_FILTER_CHUNK_SIZE - 1, lists: [ID_FILTER_CHUNK_SIZE - 1], mostInFlight: 1 },
+    { name: "exactly the list size", count: ID_FILTER_CHUNK_SIZE, lists: [ID_FILTER_CHUNK_SIZE], mostInFlight: 1 },
+    { name: "one over the list size", count: ID_FILTER_CHUNK_SIZE + 1, lists: [ID_FILTER_CHUNK_SIZE, 1], mostInFlight: 2 },
+    {
+      name: "one list over a batch",
+      count: ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1,
+      lists: [...Array.from({ length: ID_FILTER_CONCURRENCY }, () => ID_FILTER_CHUNK_SIZE), 1],
+      mostInFlight: ID_FILTER_CONCURRENCY,
+    },
+  ])("folds one read of every id, in lists of at most ID_FILTER_CHUNK_SIZE, at most ID_FILTER_CONCURRENCY at once (boundary: $name)", async ({ count, lists, mostInFlight }) => {
+    const read = counts(count);
+    // The sum of 1..count: what one read of every id would count.
+    expect(await foldByIdChunks(read.ids, read.readChunk, sum, 0)).toBe((count * (count + 1)) / 2);
+    expect(read.lists.map((list) => list.length)).toEqual(lists);
+    expect(read.lists.flat()).toEqual(read.ids);
+    expect(read.mostInFlight()).toBe(mostInFlight);
+  });
+
+  it("folds the batches in list order (boundary: one list over a batch)", async () => {
+    const read = counts(ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1);
+    const order = await foldByIdChunks<readonly string[], string[]>(read.ids, async (list) => list, (seen, reads) => [...seen, ...reads.flat()], []);
+    expect(order).toEqual(read.ids);
+  });
+
+  it("passes on the error of one list and starts no further batch (boundary: a failed request)", async () => {
+    const read = counts(ID_FILTER_CHUNK_SIZE * ID_FILTER_CONCURRENCY + 1);
+    const failing = async (list: readonly string[]) => {
+      if (read.lists.length === 0) {
+        read.lists.push(list);
+        throw new Error("list failed");
+      }
+      return read.readChunk(list);
+    };
+    await expect(foldByIdChunks(read.ids, failing, sum, 0)).rejects.toThrow("list failed");
+    expect(read.lists).toHaveLength(ID_FILTER_CONCURRENCY);
+  });
+});
+
+describe("instantMicroseconds", () => {
+  it.each([
+    { name: "same instant, another offset", a: "2026-01-01T00:00:00.123456+00:00", b: "2026-01-01T01:00:00.123456+01:00", order: 0 },
+    { name: "same instant, Z and trailing zeros", a: "2026-01-01T00:00:00.1Z", b: "2026-01-01T00:00:00.100000+00:00", order: 0 },
+    { name: "one microsecond apart in the same millisecond", a: "2026-01-01T00:00:00.123456+00:00", b: "2026-01-01T00:00:00.123457+00:00", order: -1 },
+    { name: "no fraction against a fraction", a: "2026-01-01T00:00:00+00:00", b: "2026-01-01T00:00:00.000001+00:00", order: -1 },
+    { name: "a shorter fraction that is later", a: "2026-01-01T00:00:00.45+00:00", b: "2026-01-01T00:00:00.5+00:00", order: -1 },
+  ])("orders instants as Postgres does, to the microsecond (boundary: $name)", ({ a, b, order }) => {
+    expect(Math.sign(instantMicroseconds(a) - instantMicroseconds(b))).toBe(order);
   });
 });

@@ -10,6 +10,7 @@ import { log } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { Constants, type Database } from "@/lib/supabase/database.types";
 import { fakeSupabase, MAX_ROWS, type Cell, type Row } from "@/lib/supabase/fake-postgrest";
+import { ID_FILTER_CHUNK_SIZE, MAX_REQUEST_TARGET_BYTES } from "@/lib/supabase/paging";
 
 import { BACKOFF_CAP_MS } from "./backoff";
 import {
@@ -682,5 +683,41 @@ describe("createSupabaseJobStore webhook deliveries (#28)", () => {
 describe("connection modes (#481)", () => {
   it("are the database's connection_mode enum, in order, so a mode the app names is one Postgres stores", () => {
     expect(connectionModes).toEqual(Constants.public.Enums.connection_mode);
+  });
+});
+
+describe("createSupabaseJobStore clearSyncCursors (#735)", () => {
+  /** One account with a cursor per connection, one in another workspace on the first connection's id, and one on a connection not listed. */
+  function cursors(connectionCount: number) {
+    const connectionIds = Array.from({ length: connectionCount }, (_, index) => uuid(73501, index));
+    const accounts: Row[] = [
+      ...connectionIds.map((connectionId, index) => ({ id: uuid(73502, index), workspace_id: WORKSPACE_ID, connection_id: connectionId, sync_cursor: "page-2" })),
+      { id: uuid(73503, 0), workspace_id: OTHER_WORKSPACE_ID, connection_id: uuid(73501, 0), sync_cursor: "page-2" },
+      { id: uuid(73503, 1), workspace_id: WORKSPACE_ID, connection_id: uuid(73504, 0), sync_cursor: "page-2" },
+    ];
+    const { db, requests, tables } = fakeSupabase({ external_accounts: accounts });
+    vi.mocked(createAdminClient).mockReturnValue(db);
+    return { connectionIds, requests, tables };
+  }
+
+  it.each([
+    { name: "no connections", count: 0 },
+    { name: "one under the list size", count: ID_FILTER_CHUNK_SIZE - 1 },
+    { name: "exactly the list size", count: ID_FILTER_CHUNK_SIZE },
+    { name: "one over the list size", count: ID_FILTER_CHUNK_SIZE + 1 },
+    // Far past the simulated connections a sample data build passes, so the bound holds whatever the caller.
+    { name: "1,000 connections", count: 1_000 },
+  ])("clears the cursor of every account of the connections, and only those, in requests the gateway accepts (boundary: $name)", async ({ count }) => {
+    const { connectionIds, requests, tables } = cursors(count);
+
+    await createSupabaseJobStore().clearSyncCursors(WORKSPACE_ID, connectionIds);
+
+    const cleared = new Set(connectionIds);
+    for (const account of tables.external_accounts ?? []) {
+      const ours = account.workspace_id === WORKSPACE_ID && cleared.has(String(account.connection_id));
+      expect(account.sync_cursor, String(account.id)).toBe(ours ? null : "page-2");
+    }
+    expect(requests).toHaveLength(Math.ceil(count / ID_FILTER_CHUNK_SIZE));
+    for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
   });
 });

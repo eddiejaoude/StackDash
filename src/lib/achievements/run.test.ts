@@ -328,4 +328,37 @@ describe("evaluateConnectionAchievements", () => {
     expect(requests.filter((request) => request.table === "usage_snapshots")).toHaveLength(2);
     for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
   });
+
+  it.each([
+    { name: "one under the list size", connections: ID_FILTER_CHUNK_SIZE - 1 },
+    { name: "exactly the list size", connections: ID_FILTER_CHUNK_SIZE },
+    { name: "one over the list size", connections: ID_FILTER_CHUNK_SIZE + 1 },
+    // The most connections of one provider an evaluation reads (CONNECTIONS_MAX_ROWS in store.ts).
+    { name: "500 connections", connections: 500 },
+  ])("reads the project's accounts on every connection of the provider in lists the gateway accepts (boundary: $name, #735)", async ({ connections }) => {
+    const ids = Array.from({ length: connections }, (_, index) => uuid(3, index));
+    const accounts = ids.map((_, index) => uuid(1, index));
+    const start = Date.parse("2026-01-01T00:00:00.000Z");
+    const { calls, requests } = database({
+      // Only the last connection, alone in the last list once there are two, is simulated.
+      connections: ids.map((id, index) => connection(id, "railway", index === ids.length - 1 ? [SIMULATED_SCOPE] : [])),
+      external_accounts: accounts.map((id, index) => account(id, ids[index] ?? "", PROJECT)),
+      // One deployment each, the last accounts' first, so the earliest ten are on the last connections.
+      activity_events: accounts.map((id, index) => ({
+        id: uuid(2, index),
+        workspace_id: WORKSPACE,
+        external_account_id: id,
+        type_id: "railway.deployment.succeeded",
+        occurred_at: new Date(start + (accounts.length - 1 - index) * HOUR_MS).toISOString(),
+      })),
+      usage_snapshots: [],
+    });
+    // 500 connections fill the connection read's bound, which warns that more may exist.
+    vi.spyOn(log, "warn").mockImplementation(() => {});
+    expect(await evaluateConnectionAchievements(WORKSPACE, ids.at(-1) ?? "", NOW)).toBe(1);
+    expect(calls[0]?.achievements.map((row) => [row.achievement_id, row.earned_at, row.simulated])).toEqual([
+      ["railway.deployments.10", new Date(start + 9 * HOUR_MS).toISOString(), true],
+    ]);
+    for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
+  });
 });
