@@ -215,19 +215,35 @@ function apiUrl(path: string, scope: VercelScope, params: Record<string, string>
 /**
  * One request to the token endpoint: the code exchange, or a client credentials request. Vercel
  * refuses one with `{ "error": { "code", "message" } }` (Migrating to Short-Lived Access Tokens,
- * "Handle token request errors", checked 2026-12-02). Only `invalid_grant` (the installation does
- * not exist, is not this integration's, or is disabled or removed, which Vercel says to treat as an
- * uninstall) becomes auth revoked and asks the user to reconnect. `invalid_client` (a wrong client
- * id or secret, or a disabled or deleted integration) is this instance's configuration, not the
- * user's grant: it stays an invalid response, logged and retried, even as a `401`, which `fetchJson`
- * alone would call auth revoked. Any other `400` is an invalid response too; `fetchJson` maps a `429`
- * to a rate limit and a `5xx` to an outage.
+ * "Handle token request errors", checked 2026-12-02). The mapping is an allow list: only `400
+ * invalid_grant` is about the grant itself, and only it becomes auth revoked and asks the user to
+ * connect again. On a renewal it means the installation does not exist, is not this integration's,
+ * or is disabled or removed, which Vercel says to treat as an uninstall; on the code exchange it
+ * means the authorization code was refused (RFC 6749 section 5.2: used, expired, or sent with
+ * another `redirect_uri`).
+ *
+ * Every other refusal (a `4xx` other than a rate limit), whatever its status and code, becomes one
+ * invalid response that names the code when Vercel sent one, so the log says which setting to check
+ * (`invalid_client` for the client secret, `unauthorized_client` for the **Access Tokens** setting).
+ * That includes a `401` and a `403`, which `fetchJson` alone would call auth revoked and permission
+ * missing: Vercel's `401` is only ever client authentication, it documents no `403` here, and the
+ * request is authenticated with this instance's client secret, so either would otherwise take every
+ * Vercel connection on the instance to needs attention, one renewal at a time.
+ *
+ * Vercel says not to retry `invalid_client` until the credentials are fixed. StackDash retries it
+ * anyway, with the job's backoff and then hourly as a failed connection: there is no instance-wide
+ * switch to stop on, the volume is one request per connection per hour, and retrying is what lets
+ * every connection heal by itself once the corrected secret is deployed, without asking anyone to
+ * reconnect. `fetchJson` maps a `429` (or a rate limited `403`) to a rate limit and a `5xx` to an
+ * outage, both retried.
  */
 async function requestToken<T>(ctx: OAuthContext, form: Readonly<Record<string, string>>, schema: z.ZodType<T>): Promise<T> {
-  let errorCode: string | undefined;
+  let refusal: Readonly<{ status: number; code: string | undefined }> | undefined;
   const capturingFetch: FetchLike = async (input, init) => {
     const response = await ctx.fetch(input, init);
-    if (response.status === 400 || response.status === 401) errorCode = await readApiErrorCode(response.clone());
+    if (response.status >= 400 && response.status < 500) {
+      refusal = { status: response.status, code: await readApiErrorCode(response.clone()) };
+    }
     return response;
   };
   try {
@@ -238,21 +254,14 @@ async function requestToken<T>(ctx: OAuthContext, form: Readonly<Record<string, 
       schema,
     );
   } catch (error) {
-    if (error instanceof InvalidResponseError && error.status === 400 && errorCode === "invalid_grant") {
-      throw new AuthRevokedError("Vercel no longer recognizes the installation (invalid_grant); reconnect Vercel", {
-        cause: error,
-        status: 400,
-        endpoint: TOKEN_URL,
-      });
+    const refused = error instanceof AuthRevokedError || error instanceof PermissionMissingError || error instanceof InvalidResponseError;
+    if (refusal === undefined || !refused) throw error;
+    const options = { cause: error, status: refusal.status, endpoint: TOKEN_URL };
+    if (refusal.status === 400 && refusal.code === "invalid_grant") {
+      throw new AuthRevokedError("Vercel rejected the authorization grant (invalid_grant); connect Vercel again", options);
     }
-    if (error instanceof AuthRevokedError && error.status === 401 && errorCode === "invalid_client") {
-      throw new InvalidResponseError("Vercel rejected this instance's integration credentials (invalid_client)", {
-        cause: error,
-        status: 401,
-        endpoint: TOKEN_URL,
-      });
-    }
-    throw error;
+    const reason = refusal.code === undefined ? `${refusal.status}` : `${refusal.status} ${refusal.code}`;
+    throw new InvalidResponseError(`Vercel refused the token request (${reason})`, options);
   }
 }
 

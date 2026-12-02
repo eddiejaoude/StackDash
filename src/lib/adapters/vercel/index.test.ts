@@ -436,12 +436,26 @@ describe("vercelAdapter.refreshTokens", () => {
     { name: "401 invalid_client, as Vercel answers a failed HTTP Basic login", status: 401, code: "invalid_client", error: InvalidResponseError },
     { name: "400 unauthorized_client: the integration cannot use the grant", status: 400, code: "unauthorized_client", error: InvalidResponseError },
     { name: "400 invalid_request", status: 400, code: "invalid_request", error: InvalidResponseError },
+    { name: "401 with no body (boundary)", status: 401, code: undefined, error: InvalidResponseError },
+    { name: "401 with a code other than invalid_client (boundary)", status: 401, code: "unauthorized", error: InvalidResponseError },
+    { name: "401 invalid_grant, which Vercel only documents as a 400 (boundary)", status: 401, code: "invalid_grant", error: InvalidResponseError },
+    { name: "403 with no body, which Vercel does not document here (boundary)", status: 403, code: undefined, error: InvalidResponseError },
     { name: "429 rate_limit_exceeded", status: 429, code: "rate_limit_exceeded", error: RateLimitedError },
     { name: "503 with no body", status: 503, code: undefined, error: ProviderUnavailableError },
   ])("maps a refused renewal to its error: $name", async ({ status, code, error }) => {
     const refusal = code === undefined ? new Response(null, { status }) : Response.json({ error: { code, message: "Refused." } }, { status });
     const api = fakeVercel({ "/v2/oauth/access_token": () => refusal });
     await expect(vercelAdapter.refreshTokens?.(expiring, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(error);
+  });
+
+  it.each([
+    { status: 400, code: "invalid_client", message: "Vercel refused the token request (400 invalid_client)" },
+    { status: 400, code: "unauthorized_client", message: "Vercel refused the token request (400 unauthorized_client)" },
+    { status: 401, code: undefined, message: "Vercel refused the token request (401)" },
+  ])("names the status and code of a refused renewal in the error it logs: $status $code", async ({ status, code, message }) => {
+    const refusal = code === undefined ? new Response(null, { status }) : Response.json({ error: { code, message: "Refused." } }, { status });
+    const api = fakeVercel({ "/v2/oauth/access_token": () => refusal });
+    await expect(vercelAdapter.refreshTokens?.(expiring, makeCtx(api.fetch).ctx)).rejects.toMatchObject({ message, status });
   });
 
   it.each([
@@ -482,7 +496,7 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
     const expiresAt = new Map<string, number>();
     const lockHeld: boolean[] = [];
     let issued = 0;
-    let refusal: Readonly<{ status: number; code: string }> | undefined;
+    let refusal: Readonly<{ status: number; code: string | undefined }> | undefined;
     const api = fakeVercel({
       "/v2/oauth/access_token": (_url, init) => {
         if (formOf(init)["grant_type"] !== "client_credentials") {
@@ -490,7 +504,10 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
           return Response.json(exchange);
         }
         lockHeld.push(store.refreshLocks.size > 0);
-        if (refusal !== undefined) return Response.json({ error: { code: refusal.code, message: "Refused." } }, { status: refusal.status });
+        if (refusal !== undefined) {
+          const { status, code } = refusal;
+          return code === undefined ? new Response(null, { status }) : Response.json({ error: { code, message: "Refused." } }, { status });
+        }
         issued += 1;
         const accessToken = `test-installation-access-token-${issued}`;
         expiresAt.set(accessToken, clock.getTime() + tokenClientCredentials.expires_in * 1000);
@@ -533,7 +550,7 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
       connection,
       credential,
       lockHeld,
-      refuseRenewals(status: number, code: string) {
+      refuseRenewals(status: number, code: string | undefined) {
         refusal = { status, code };
       },
       /** Runs the job tick at `at` and returns the connection's latest sync job. */
@@ -619,6 +636,13 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
       name: "401 invalid_client, a wrong client secret",
       status: 401,
       code: "invalid_client",
+      job: { status: "queued", error_code: "invalid_response" },
+      connection: { status: "active", last_error_code: "invalid_response" },
+    },
+    {
+      name: "401 with no body",
+      status: 401,
+      code: undefined,
       job: { status: "queued", error_code: "invalid_response" },
       connection: { status: "active", last_error_code: "invalid_response" },
     },
