@@ -107,11 +107,23 @@ export async function saveCredential({
 }
 
 /**
- * Loads and decrypts a connection's credential, or returns null when none is stored.
+ * Loads and decrypts a connection's credential, or returns null when none is stored. A row it
+ * cannot decrypt throws `DecryptionFailedError` or `UnknownEncryptionKeyError`.
  *
- * Only the sync and connection validation paths may call this. Never call it from a page, a
- * Server Action response, or anything that renders, and never log the result: the tokens stay
- * wrapped in `Secret` until an adapter calls `reveal()` to build a provider request.
+ * Only these callers may use it, each handing the tokens to an adapter that calls the provider:
+ * - the sync and connection validation paths (`jobs/store.ts`);
+ * - Disconnect's revoke at the provider (`connections/revoke.ts`);
+ * - webhook setup, adding missing source webhooks, and webhook removal
+ *   (`connections/webhook-setup.ts`).
+ *
+ * One exception reads no token: the simulated consent screen (`api/dev/fake-provider/authorize`),
+ * served only while provider simulation is on, reads `metadata.seed` of a credential the simulator
+ * minted and nothing else, so a reconnect keeps the connection's accounts (#529). The seed is not
+ * secret: every account id of the simulated grant is made from it.
+ *
+ * Never call it from a page, a Server Action response, or anything that renders, and never log the
+ * result: the tokens stay wrapped in `Secret` until an adapter calls `reveal()` to build a provider
+ * request.
  */
 export async function loadCredential({
   workspaceId,
