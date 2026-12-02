@@ -192,14 +192,21 @@ function withNoncePolicy(
  *
  * resolve_workspace_address() runs as the member, among their own workspaces only, so an address
  * nobody holds and another workspace's address both get no row and carry on to the page, which
- * answers not found exactly as before, with no Location header to tell them apart. Only GET and
- * HEAD of a document cost the read: a client navigation (RSC header) and a prefetch skip it, and
- * the page resolves any address itself. A failed read carries on too, and the page's own read
- * reports it.
+ * answers not found exactly as before, with no Location header to tell them apart. A failed read
+ * carries on too, and the page's own read reports it.
+ *
+ * Only a document load of GET or HEAD costs the read, because an old address arrives as one: a
+ * bookmark, an email, a typed or pasted URL. Links inside the app already use the current address.
+ * The proxy cannot see the `rsc` header (Next strips its Flight headers from the request it hands
+ * the proxy), so the browser's `Sec-Fetch-Dest` tells them apart instead: a client navigation and a
+ * `<Link>` prefetch send `empty`, an image under the address sends `image`, and those skip the read,
+ * since the page and the image route resolve any address themselves. A request without the header
+ * (an older browser, curl, a link checker) is read as a document, so it still gets the 307.
  */
 async function currentWorkspacePath(request: NextRequest, supabase: SupabaseClient<Database>, userId: string): Promise<string | null> {
   if (request.method !== "GET" && request.method !== "HEAD") return null;
-  if (request.headers.has("rsc")) return null;
+  const destination = request.headers.get("sec-fetch-dest");
+  if (destination !== null && destination !== "document") return null;
   const path = parseWorkspacePath(request.nextUrl.pathname);
   if (path === null) return null;
   const { data, error } = await supabase

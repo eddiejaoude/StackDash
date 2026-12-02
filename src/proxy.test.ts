@@ -360,8 +360,22 @@ describe("proxy for workspace addresses (#703)", () => {
     expect(response.headers.get("Location")).toBeNull();
   });
 
+  // Next strips `rsc` before the proxy runs, so Sec-Fetch-Dest tells a document load apart. A
+  // request without the header (curl, a link checker, an older browser) counts as a document.
+  it.each<[string, Record<string, string>]>([
+    ["a document load (Sec-Fetch-Dest: document)", { "Sec-Fetch-Dest": "document" }],
+    ["a request without Sec-Fetch-Dest", {}],
+  ])("reads the address for %s and sends it on with 307", async (_title, headers) => {
+    const response = await proxy(documentRequest("/w/k3j4h5g6f7/timeline", { headers }));
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("Location")).toBe("http://localhost/w/acme-labs/timeline");
+    expect(rpc).toHaveBeenCalledOnce();
+  });
+
   it.each<[string, string, { method?: string; headers?: Record<string, string> }]>([
-    ["a client navigation (RSC header)", "/w/k3j4h5g6f7/timeline", { headers: { RSC: "1" } }],
+    ["a client navigation or prefetch (Sec-Fetch-Dest: empty)", "/w/k3j4h5g6f7/timeline", { headers: { "Sec-Fetch-Dest": "empty" } }],
+    ["a slide image (Sec-Fetch-Dest: image)", "/w/k3j4h5g6f7/year/2026/card.png", { headers: { "Sec-Fetch-Dest": "image" } }],
     ["a Server Action post", "/w/k3j4h5g6f7/settings", { method: "POST" }],
     ["a segment no address can be", "/w/acme--labs/timeline", {}],
     ["a path outside /w/", "/app", {}],
