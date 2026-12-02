@@ -1222,7 +1222,11 @@ export const vercelAdapter: ProviderAdapter = {
     // uses it.
     if (token.expires_in === undefined) {
       // A long-lived token, from an integration created before Vercel issued short-lived ones:
-      // stored as it is, with no `expiresAt`, so it is never renewed.
+      // stored as it is, with no `expiresAt`, so it is never renewed. A Hobby install whose code
+      // exchange has no `user_id` is refused here by `installationMetadata`, with no client
+      // credentials request made only to read the id: an integration on long-lived tokens is not
+      // guaranteed that grant, and Vercel answers one without the Access Tokens setting with
+      // `400 unauthorized_client` (Migrating to Short-Lived Access Tokens, checked 2026-12-02).
       return {
         accessToken: new Secret(token.access_token),
         tokenType: "Bearer",

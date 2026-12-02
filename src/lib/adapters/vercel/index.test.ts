@@ -397,6 +397,13 @@ describe("vercelAdapter.exchangeCode", () => {
       requests: 2,
     },
     { name: "a long-lived token", exchange: { ...tokenTeam, user_id: undefined }, installation: tokenClientCredentials, requests: 1 },
+    {
+      name: "a short-lived token, both responses with user_id null",
+      exchange: { ...tokenTeamShortLived, user_id: null },
+      installation: { ...tokenClientCredentials, user_id: null },
+      requests: 2,
+    },
+    { name: "a long-lived token with user_id empty", exchange: { ...tokenTeam, user_id: "" }, installation: tokenClientCredentials, requests: 1 },
   ])("connects a team whose code exchange has no user_id, identified by its team id: $name", async ({ exchange, installation, requests }) => {
     const api = fakeVercel({ "/v2/oauth/access_token": tokenEndpoint(exchange, installation) });
     const { ctx } = makeCtx(api.fetch);
@@ -411,10 +418,20 @@ describe("vercelAdapter.exchangeCode", () => {
   });
 
   it.each([
-    { name: "both token responses name it", exchange: { ...tokenHobby, expires_in: 3600 }, installation: hobbyClientCredentials },
+    // A different id in each response, so the code exchange's is shown to win.
+    {
+      name: "both token responses name it",
+      exchange: { ...tokenHobby, expires_in: 3600 },
+      installation: { ...hobbyClientCredentials, user_id: "user_from_client_credentials" },
+    },
     {
       name: "only the client credentials response names it",
       exchange: { ...tokenHobby, user_id: undefined, expires_in: 3600 },
+      installation: hobbyClientCredentials,
+    },
+    {
+      name: "the code exchange's user_id is null and the client credentials response names it",
+      exchange: { ...tokenHobby, user_id: null, expires_in: 3600 },
       installation: hobbyClientCredentials,
     },
     {
@@ -436,10 +453,26 @@ describe("vercelAdapter.exchangeCode", () => {
   });
 
   it.each([
-    { name: "a short-lived token, neither response naming the user", exchange: { ...tokenHobby, user_id: undefined, expires_in: 3600 }, requests: 2 },
-    { name: "a long-lived token whose code exchange has no user_id", exchange: { ...tokenHobby, user_id: undefined }, requests: 1 },
-  ])("refuses a Hobby install it cannot identify as invalid_response (boundary): $name", async ({ exchange, requests }) => {
-    const api = fakeVercel({ "/v2/oauth/access_token": tokenEndpoint(exchange, { ...hobbyClientCredentials, user_id: undefined }) });
+    {
+      name: "a short-lived token, neither response naming the user",
+      exchange: { ...tokenHobby, user_id: undefined, expires_in: 3600 },
+      installation: { ...hobbyClientCredentials, user_id: undefined },
+      requests: 2,
+    },
+    {
+      name: "a short-lived token, user_id null in both responses",
+      exchange: { ...tokenHobby, user_id: null, expires_in: 3600 },
+      installation: { ...hobbyClientCredentials, user_id: null },
+      requests: 2,
+    },
+    {
+      name: "a long-lived token whose code exchange has no user_id",
+      exchange: { ...tokenHobby, user_id: undefined },
+      installation: hobbyClientCredentials,
+      requests: 1,
+    },
+  ])("refuses a Hobby install it cannot identify as invalid_response (boundary): $name", async ({ exchange, installation, requests }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": tokenEndpoint(exchange, installation) });
 
     await expect(vercelAdapter.exchangeCode(hobbyExchangeInput, makeCtx(api.fetch).ctx)).rejects.toMatchObject({
       code: "invalid_response",
@@ -497,6 +530,19 @@ describe("vercelAdapter.refreshTokens", () => {
     expect(renewed?.refreshToken).toBeUndefined();
     expect(renewed?.tokenType).toBe("Bearer");
     expect(renewed?.scopes).toEqual(expiring.scopes);
+    expect(renewed?.metadata).toEqual(expiring.metadata);
+  });
+
+  it.each([
+    { name: "null", userId: null },
+    { name: "empty", userId: "" },
+    { name: "not a string", userId: 42 },
+  ])("still renews when the response's user_id is $name, which counts as missing", async ({ userId }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": () => Response.json({ ...tokenClientCredentials, user_id: userId }) });
+
+    const renewed = await vercelAdapter.refreshTokens?.(expiring, makeCtx(api.fetch).ctx);
+
+    expect(renewed?.accessToken.reveal()).toBe(tokenClientCredentials.access_token);
     expect(renewed?.metadata).toEqual(expiring.metadata);
   });
 
