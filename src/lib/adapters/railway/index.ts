@@ -1,4 +1,4 @@
-import type { z } from "zod";
+import { z } from "zod";
 import {
   addDecimals,
   InvalidDecimalError,
@@ -16,6 +16,7 @@ import {
   PermissionMissingError,
   readOAuthErrorCode,
 } from "../errors";
+import { eventsBackfillFrom, utcDayStartMs } from "../backfill";
 import type { ActivityEvent, EventSeverity, EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
 import {
@@ -77,7 +78,8 @@ const CODE_VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
 const MAX_PROJECTS = 50;
 const PROJECT_PAGE_SIZE = MAX_PROJECTS;
 const DEPLOYMENT_PAGE_SIZE = 50;
-// 250 deployments per project per sync: a week of the first sync's lookback at about 35 a day.
+// 250 deployments per project per sync, about a week at 35 a day: a first sync's 62 days (#724) of
+// a busier project catch up over the next syncs.
 const MAX_DEPLOYMENT_PAGES = 5;
 // Aliased `deployments` fields per request, so a large workspace costs a handful of requests
 // against plans with 100 requests per hour, without one very large query.
@@ -85,7 +87,6 @@ const PROJECTS_PER_DEPLOYMENTS_REQUEST = 10;
 // Re-read an hour before the cursor so a deployment whose status changed just before the last
 // poll is seen again; dedupe keys make the re-read idempotent.
 const DEPLOYMENT_OVERLAP_MS = 60 * 60 * 1000;
-const FIRST_SYNC_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 const NAME_MAX = 60;
 
 const BILLING_CURRENCY = "USD";
@@ -654,32 +655,80 @@ async function listProjects(ctx: OAuthContext, input: SyncInput): Promise<Railwa
   return data.workspace.projects.edges.map((edge) => edge.node);
 }
 
-/** The cursor is the latest deployment status time seen, as an ISO timestamp. */
-function parseCursor(cursor: string | undefined, ctx: OAuthContext): number | undefined {
+/**
+ * Where the deployment read goes on from. The cursor is the latest deployment status time seen, as
+ * an ISO timestamp. While a read from the workspace's backfill start that stopped at a project's
+ * page cap catches up (#724), it is JSON instead, with the same time as `latest` and, for each
+ * project still to read back to 00:00 UTC on `backfill.from`, the `endCursor` its read stopped at.
+ */
+const BackfillCursorSchema = z.strictObject({
+  v: z.literal(2),
+  latest: z.iso.datetime(),
+  backfill: z.strictObject({ from: z.iso.date(), projects: z.record(z.string(), z.string()) }),
+});
+type DeploymentsCursor = Readonly<{
+  latest: number;
+  backfill?: Readonly<{ from: string; projects: Readonly<Record<string, string>> }> | undefined;
+}>;
+
+function parseCursor(cursor: string | undefined, ctx: OAuthContext): DeploymentsCursor | undefined {
   if (cursor === undefined) return undefined;
   const at = Date.parse(cursor);
-  if (/^\d{4}-\d{2}-\d{2}T/.test(cursor) && !Number.isNaN(at)) return at;
-  ctx.logger.warn("railway.deployments.cursor_ignored", { reason: "not an ISO timestamp" });
+  if (/^\d{4}-\d{2}-\d{2}T/.test(cursor) && !Number.isNaN(at)) return { latest: at };
+  let json: unknown;
+  try {
+    json = JSON.parse(cursor);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  const parsed = BackfillCursorSchema.safeParse(json);
+  if (parsed.success) return { latest: Date.parse(parsed.data.latest), backfill: parsed.data.backfill };
+  ctx.logger.warn("railway.deployments.cursor_ignored", { reason: "not an ISO timestamp or a backfill position" });
   return undefined;
 }
 
-type DeploymentPage = Readonly<{ project: RailwayProject; after: string | undefined; page: number }>;
+type DeploymentWalk = Readonly<{
+  project: RailwayProject;
+  after: string | undefined;
+  // The project's pages this sync, this one included: a newer read and a backfill share the cap.
+  page: number;
+  // A deployment created before this ends the walk; one that entered its status before it is dropped.
+  since: number;
+  // A walk down to the backfill start, which a sync goes on with when it stops at the cap.
+  backfill: boolean;
+}>;
 
-async function syncDeployments(
-  ctx: OAuthContext,
-  input: SyncInput,
-  projects: readonly RailwayProject[],
-): Promise<{ events: ActivityEvent[]; latest: number | undefined }> {
+type DeploymentsSync = Readonly<{ events: ActivityEvent[]; cursor: string | undefined; coveredFrom: string | undefined }>;
+
+/**
+ * An account's first sync, or one whose cursor came back unreadable, reads every project from its
+ * backfill start (#724), and the workspace's events are covered from that day once every project
+ * has reached it. A project whose read stops at the page cap keeps its `endCursor` in the cursor:
+ * each later sync reads its deployments since the cursor first, then goes on from there in the
+ * pages left. A project no longer listed (deleted, or past MAX_PROJECTS) is read no more, so its
+ * backfill is dropped with it.
+ */
+async function syncDeployments(ctx: OAuthContext, input: SyncInput, projects: readonly RailwayProject[]): Promise<DeploymentsSync> {
   const previous = parseCursor(input.cursor, ctx);
-  const since =
-    previous === undefined ? ctx.now().getTime() - FIRST_SYNC_LOOKBACK_MS : Math.max(0, previous - DEPLOYMENT_OVERLAP_MS);
+  let since: number;
+  let backfill: Readonly<{ from: string; floor: number; projects: Readonly<Record<string, string>> }> | undefined;
+  if (previous === undefined) {
+    const from = eventsBackfillFrom(input.backfillFrom, ctx.now());
+    since = utcDayStartMs(from);
+    backfill = { from, floor: since, projects: {} };
+  } else {
+    since = Math.max(0, previous.latest - DEPLOYMENT_OVERLAP_MS);
+    backfill = previous.backfill === undefined ? undefined : { ...previous.backfill, floor: utcDayStartMs(previous.backfill.from) };
+  }
   const events = new Map<string, ActivityEvent>();
-  let latest = previous;
-  const pending: DeploymentPage[] = projects.map((project) => ({ project, after: undefined, page: 1 }));
+  let latest = previous?.latest;
+  // Projects whose read down to the backfill start stopped at the cap, and the `endCursor` it stopped at.
+  const cut = new Map<string, string>();
+  const queue: DeploymentWalk[] = projects.map((project) => ({ project, after: undefined, page: 1, since, backfill: previous === undefined }));
 
   // Sequential on purpose: the plan's hourly request budget is shared with the user's own tokens.
-  while (pending.length > 0) {
-    const chunk = pending.splice(0, PROJECTS_PER_DEPLOYMENTS_REQUEST);
+  while (queue.length > 0) {
+    const chunk = queue.splice(0, PROJECTS_PER_DEPLOYMENTS_REQUEST);
     const variables: Record<string, string> = {};
     chunk.forEach(({ project, after }, index) => {
       variables[`p${index}`] = project.id;
@@ -693,7 +742,7 @@ async function syncDeployments(
       variables,
       DeploymentsDataSchema,
     );
-    chunk.forEach(({ project, page }, index) => {
+    chunk.forEach((walk, index) => {
       const connection = data[`d${index}`];
       if (connection === undefined) {
         throw new InvalidResponseError("Railway left out a project's deployments", { status: 200, endpoint: GRAPHQL_URL });
@@ -701,30 +750,47 @@ async function syncDeployments(
       let reachedOlder = false;
       for (const { node } of connection.edges) {
         latest = Math.max(latest ?? 0, statusTime(node).getTime());
-        if (node.createdAt.getTime() < since) reachedOlder = true;
+        if (node.createdAt.getTime() < walk.since) reachedOlder = true;
         // Kept or dropped as a whole, by when it entered its current status: a deployment that sat
         // queued for longer than the overlap still gets its "building" event with its final one.
-        if (statusTime(node).getTime() < since) continue;
-        for (const event of deploymentEvents(node, project.name, input.externalAccountId)) {
+        if (statusTime(node).getTime() < walk.since) continue;
+        for (const event of deploymentEvents(node, walk.project.name, input.externalAccountId)) {
           events.set(event.dedupeKey, event);
         }
       }
       const { hasNextPage, endCursor } = connection.pageInfo;
-      if (!hasNextPage || reachedOlder) return;
+      if (!hasNextPage || reachedOlder) {
+        // A newer read that reached its window: a project still catching up goes on from where its
+        // backfill stopped, if the cap leaves it a page.
+        const stopped = walk.backfill ? undefined : backfill?.projects[walk.project.id];
+        if (stopped === undefined || backfill === undefined) return;
+        if (walk.page >= MAX_DEPLOYMENT_PAGES) cut.set(walk.project.id, stopped);
+        else queue.push({ project: walk.project, after: stopped, page: walk.page + 1, since: backfill.floor, backfill: true });
+        return;
+      }
       if (endCursor === null || endCursor === undefined) {
         throw new InvalidResponseError("Railway reported more deployments without a page cursor", {
           status: 200,
           endpoint: GRAPHQL_URL,
         });
       }
-      if (page >= MAX_DEPLOYMENT_PAGES) {
+      if (walk.page >= MAX_DEPLOYMENT_PAGES) {
         ctx.logger.warn("railway.deployments.page_cap_reached", { maxPages: MAX_DEPLOYMENT_PAGES });
+        // While a backfill is pending, the project goes on from here next time, down to its start,
+        // so nothing between here and where an earlier read stopped is skipped.
+        if (backfill !== undefined) cut.set(walk.project.id, endCursor);
         return;
       }
-      pending.push({ project, after: endCursor, page: page + 1 });
+      queue.push({ ...walk, after: endCursor, page: walk.page + 1 });
     });
   }
-  return { events: [...events.values()], latest };
+
+  const result = (cursor: string | undefined, coveredFrom?: string): DeploymentsSync => ({ events: [...events.values()], cursor, coveredFrom });
+  const latestIso = latest === undefined ? undefined : new Date(latest).toISOString();
+  if (backfill === undefined) return result(latestIso);
+  if (cut.size === 0) return result(latestIso, backfill.from);
+  const pending = { from: backfill.from, projects: Object.fromEntries(cut) };
+  return result(JSON.stringify({ v: 2, latest: new Date(latest ?? since).toISOString(), backfill: pending }));
 }
 
 /**
@@ -893,13 +959,14 @@ export const railwayAdapter: ProviderAdapter = {
     // Deployments first, Eddie's priority for the timeline: a workspace the grant no longer covers
     // fails here, as a permission gap, instead of being read as billing being unavailable.
     const projects = await listProjects(ctx, input);
-    const { events, latest } = await syncDeployments(ctx, input, projects);
+    const { events, cursor, coveredFrom } = await syncDeployments(ctx, input, projects);
     const billing = await syncBilling(ctx, input);
     const result: SyncResult =
       billing instanceof PermissionMissingError
         ? { metrics: [], events, partialErrors: [billing] }
         : { metrics: billing, events };
-    if (latest !== undefined) result.cursor = new Date(latest).toISOString();
+    if (cursor !== undefined) result.cursor = cursor;
+    if (coveredFrom !== undefined) result.eventsCoveredFrom = coveredFrom;
     return result;
   },
 };

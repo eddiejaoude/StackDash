@@ -12,7 +12,8 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 function account(provider: SourceAccount["provider"], accountId: string): SourceAccount {
-  return { accountId, provider, connectionCreatedAt: new Date("2026-01-01T00:00:00Z"), lastSyncedAt: AS_OF, simulated: false };
+  const connected = new Date("2026-01-01T00:00:00Z");
+  return { accountId, provider, connectionCreatedAt: connected, eventsHistoryLegacy: true, eventsCoveredFrom: null, lastSyncedAt: AS_OF, simulated: false };
 }
 
 const ACCOUNTS = [account("github", "gh-1"), account("github", "gh-2"), account("vercel", "vc-1")];
@@ -40,9 +41,9 @@ function deployment(at: number, failed = false): StoredEvent {
   return { accountId: "vc-1", typeId: failed ? "vercel.deployment.failed" : "vercel.deployment.succeeded", occurredAt: new Date(at) };
 }
 
-/** Deployments every 7 hours for 45 days, with a failure every 40th. */
-function deployments(): StoredEvent[] {
-  return Array.from({ length: Math.floor((45 * DAY_MS) / (7 * HOUR_MS)) }, (_, index) => deployment(AS_OF.getTime() - index * 7 * HOUR_MS - 1000, index % 40 === 39));
+/** Deployments every 7 hours for the 45 days to `asOf`, with a failure every 40th. */
+function deployments(asOf = AS_OF): StoredEvent[] {
+  return Array.from({ length: Math.floor((45 * DAY_MS) / (7 * HOUR_MS)) }, (_, index) => deployment(asOf.getTime() - index * 7 * HOUR_MS - 1000, index % 40 === 39));
 }
 
 /** A store that counts the reads it answers, by method. */
@@ -118,13 +119,38 @@ describe("computeTrend (#149)", () => {
   });
 
   it("takes where history starts from the database's oldest event, not the oldest event read (boundary: a backfilled event older than every window)", async () => {
-    // Connected 20 days ago with one deployment backfilled from 100 days ago, which no window reaches.
-    const vercel = { ...account("vercel", "vc-1"), connectionCreatedAt: new Date(AS_OF.getTime() - 20 * DAY_MS) };
+    // First synced before coverage was recorded, 20 days ago, with one deployment backfilled from 100 days ago, which no window reaches.
+    const connected = new Date(AS_OF.getTime() - 20 * DAY_MS);
+    const vercel = { ...account("vercel", "vc-1"), connectionCreatedAt: connected };
     const backfilled = new MemoryMetricStore([vercel], [], [deployment(AS_OF.getTime() - 100 * DAY_MS), ...deployments().slice(0, 60)]);
     const moments = days(30);
     const trend = await computeTrend(backfilled, "vercel-deployments-30d", moments);
     expect(trend).toEqual(await direct(backfilled, "vercel-deployments-30d", moments));
     expect(trend.every((point) => point?.result.status === "available")).toBe(true);
+  });
+
+  it("takes where history starts from the coverage of an account first synced once it was recorded, not the oldest event read (boundary: covered from before every event read)", async () => {
+    // Connected 20 days before LATER and first synced once coverage was recorded: its first sync
+    // read back to 00:00 UTC 62 days before (#724), and the read holds the last 60 deployments only.
+    const LATER = new Date("2027-01-05T12:00:00Z");
+    const connected = new Date(LATER.getTime() - 20 * DAY_MS);
+    const vercel = {
+      ...account("vercel", "vc-1"),
+      connectionCreatedAt: connected,
+      eventsHistoryLegacy: false,
+      eventsCoveredFrom: new Date("2026-10-15T00:00:00Z"),
+      lastSyncedAt: LATER,
+    };
+    const covered = new MemoryMetricStore([vercel], [], deployments(LATER).slice(0, 60));
+    const moments = days(30, LATER);
+    const trend = await computeTrend(covered, "vercel-deployments-30d", moments);
+    expect(trend).toEqual(await direct(covered, "vercel-deployments-30d", moments));
+    expect(trend.every((point) => point?.result.status === "available")).toBe(true);
+    // Not covered, the same connection has no 30 day window yet, whatever old event its read stored.
+    const cut = new MemoryMetricStore([{ ...vercel, eventsCoveredFrom: null }], [], [deployment(LATER.getTime() - 75 * DAY_MS), ...deployments(LATER).slice(0, 60)]);
+    const uncovered = await computeTrend(cut, "vercel-deployments-30d", moments);
+    expect(uncovered).toEqual(await direct(cut, "vercel-deployments-30d", moments));
+    expect(uncovered.every((point) => point?.result.status === "unavailable")).toBe(true);
   });
 
   it("gives no value where a cut event read cannot hold a count's window (boundary: TREND_EVENTS_LIMIT events)", async () => {

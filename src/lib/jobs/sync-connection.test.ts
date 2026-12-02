@@ -5,7 +5,7 @@ import { gitlabAdapter } from "@/lib/adapters/gitlab";
 import type { AdapterMetric } from "@/lib/adapters/metrics";
 import { simulatedAdapters } from "@/lib/adapters/simulated";
 import { simulatedCredentialMetadata, SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
-import { Secret, type OAuthClient, type OAuthCredential, type ProviderAdapter, type SyncInput } from "@/lib/adapters/types";
+import { Secret, type OAuthClient, type OAuthCredential, type ProviderAdapter, type SyncInput, type SyncResult } from "@/lib/adapters/types";
 import { TOKEN_REFRESH_SKEW_MS } from "@/lib/connections/credential-refresh";
 import type { LogFields, Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
@@ -1141,5 +1141,92 @@ describe("sync job: past days on the first sync (#706)", () => {
     expect(connectionOf(harness).last_error_code).toBe("invalid_response");
     expect(harness.store.snapshots).toEqual([]);
     expect(harness.store.accounts[0]?.first_synced_at).toBe(firstSyncedAt);
+  });
+});
+
+describe("sync job: events covered from (#724)", () => {
+  /**
+   * The fake adapter's metrics and events with the cursor and coverage `report` gives for each
+   * input, recording the inputs. The fake adapter reads no cursor of this shape, so it gets none.
+   */
+  function covering(inputs: SyncInput[], report: (input: SyncInput) => Pick<SyncResult, "cursor" | "eventsCoveredFrom">): ProviderAdapter {
+    return {
+      ...fakeAdapter,
+      sync: async (input, ctx) => {
+        inputs.push(input);
+        const { metrics, events } = await fakeAdapter.sync({ credential: input.credential, externalAccountId: input.externalAccountId }, ctx);
+        return { metrics, events, ...report(input) };
+      },
+    };
+  }
+
+  /** A first sync stopped by a page cap keeps its start in the cursor; the next sync reaches it. */
+  const catchingUp = (input: SyncInput): Pick<SyncResult, "cursor" | "eventsCoveredFrom"> => {
+    if (input.backfillFrom !== undefined) return { cursor: `catching-up:${input.backfillFrom}` };
+    const pending = input.cursor?.match(/^catching-up:(.+)$/)?.[1];
+    return pending === undefined ? { cursor: "caught-up" } : { cursor: "caught-up", eventsCoveredFrom: pending };
+  };
+
+  const coveredLogs = (harness: Harness) => harness.infos.filter((line) => line.event === "sync.events_covered").map((line) => line.fields?.coveredFrom);
+
+  async function syncAgain(harness: Harness) {
+    harness.advance(60 * 60_000);
+    await harness.store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId: harness.connectionId });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+  }
+
+  it("stores the backfill start a first sync reports as covered, with its cursor, and logs it", async () => {
+    const harness = setup({ accounts: 1, adapter: covering([], (input) => ({ cursor: "read", ...(input.backfillFrom === undefined ? {} : { eventsCoveredFrom: input.backfillFrom }) })) });
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(harness.store.accounts[0]).toMatchObject({ sync_cursor: "read", events_covered_from: "2026-08-13" });
+    expect(coveredLogs(harness)).toEqual(["2026-08-13"]);
+  });
+
+  it("keeps events_covered_from null while a backfill cut at a page cap catches up, then stores its start (acceptance)", async () => {
+    const inputs: SyncInput[] = [];
+    const harness = setup({ accounts: 1, adapter: covering(inputs, catchingUp) });
+    await harness.tick();
+    expect(harness.store.accounts[0]).toMatchObject({ sync_cursor: "catching-up:2026-08-13", events_covered_from: null });
+    expect(coveredLogs(harness)).toEqual([]);
+
+    await syncAgain(harness);
+    // The later sync gets no backfillFrom: the cursor carries the first sync's start.
+    expect(inputs[1]).toMatchObject({ cursor: "catching-up:2026-08-13" });
+    expect(inputs[1] !== undefined && "backfillFrom" in inputs[1]).toBe(false);
+    expect(harness.store.accounts[0]).toMatchObject({ sync_cursor: "caught-up", events_covered_from: "2026-08-13" });
+    expect(coveredLogs(harness)).toEqual(["2026-08-13"]);
+  });
+
+  it("never moves a stored coverage date (boundary: a later sync reports another)", async () => {
+    const harness = setup({ accounts: 1, adapter: covering([], () => ({ cursor: "read", eventsCoveredFrom: "2026-09-01" })) });
+    for (const account of harness.store.accounts) {
+      account.first_synced_at = "2026-08-01T00:00:00.000Z";
+      account.events_covered_from = "2026-05-31";
+    }
+    await harness.tick();
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(harness.store.accounts[0]?.events_covered_from).toBe("2026-05-31");
+    expect(coveredLogs(harness)).toEqual([]);
+  });
+
+  it("stores a coverage date on the day of the sync itself, as Supabase's retention allows (boundary: today)", async () => {
+    const harness = setup({ accounts: 1, adapter: covering([], () => ({ cursor: "read", eventsCoveredFrom: "2026-10-14" })) });
+    await harness.tick();
+    expect(harness.store.accounts[0]?.events_covered_from).toBe("2026-10-14");
+  });
+
+  it.each([
+    ["a day after the sync's own (boundary: tomorrow)", "2026-10-15"],
+    ["a date that does not exist", "2026-02-30"],
+    ["a timestamp instead of a date", "2026-08-13T00:00:00.000Z"],
+  ])("fails the sync as an invalid response and stores nothing for %s", async (_case, eventsCoveredFrom) => {
+    const harness = setup({ accounts: 1, adapter: covering([], () => ({ cursor: "read", eventsCoveredFrom })) });
+    await harness.tick();
+    expect(connectionOf(harness).last_error_code).toBe("invalid_response");
+    expect(harness.store.snapshots).toEqual([]);
+    expect(harness.store.events.filter((event) => event.provider === "fake")).toEqual([]);
+    expect(harness.store.accounts[0]).toMatchObject({ sync_cursor: null, first_synced_at: null, events_covered_from: null });
   });
 });

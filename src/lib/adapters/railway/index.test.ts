@@ -6,8 +6,9 @@ import {
   PermissionMissingError,
   RateLimitedError,
 } from "../errors";
+import { backfillFrom } from "../backfill";
 import { validateAdapterEvents, type ActivityEvent } from "../events";
-import { dashboardSpendAfterSync } from "../harness";
+import { checkSyncResult, dashboardSpendAfterSync } from "../harness";
 import { validateAdapterMetrics, type AdapterMetric } from "../metrics";
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential } from "../types";
 import { billingMetrics, deploymentEvents, GRAPHQL_URL, PRICING_SOURCE, railwayAdapter } from "./index";
@@ -33,6 +34,8 @@ import projectsFixture from "./fixtures/projects.json";
 import notAuthorizedFixture from "./fixtures/not-authorized.json";
 
 const NOW = new Date("2026-11-05T12:00:00.000Z");
+// Where a sync with no cursor reads deployments from: 00:00 UTC on 2026-09-04, 62 days back (#724).
+const EVENTS_FROM = backfillFrom(NOW);
 const CLIENT_ID = "client-railway-1";
 const CLIENT_SECRET = "synthetic-client-secret";
 const WORKSPACE = "ws-synthetic-1";
@@ -421,6 +424,7 @@ describe("railwayAdapter.sync", () => {
       "railway.deployment:dep-docs-crashed:crashed",
       "railway.deployment:dep-preview-sleeping:building",
       "railway.deployment:dep-preview-sleeping:deployed",
+      "railway.deployment:dep-web-old:removed",
       "railway.deployment:dep-web-removed:building",
       "railway.deployment:dep-web-removed:removed",
       "railway.deployment:dep-web-success:building",
@@ -453,9 +457,12 @@ describe("railwayAdapter.sync", () => {
     // Nothing personal from the deployment reaches an event.
     expect(JSON.stringify(result.events)).not.toMatch(/someone@example\.com|Someone|synthetic commit/);
     expect(result.cursor).toBe("2026-11-05T11:59:30.000Z");
+    // Both projects read back to 00:00 UTC 62 days before, where the shop page reaches dep-web-ancient.
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(checkSyncResult(railwayAdapter, WORKSPACE, result, { now: NOW })).toEqual([]);
 
     // One request each: projects, deployments for both projects, billing. Never a mutation. The
-    // shop page reports more, but it already reaches deployments older than the window.
+    // shop page reports more, but it already reaches a deployment older than the 62 days.
     expect(graphqlCalls("StackDashDeployments")).toHaveLength(1);
     const [deployments] = graphqlCalls("StackDashDeployments");
     if (deployments === undefined) throw new Error("expected a deployments call");
@@ -525,12 +532,13 @@ describe("railwayAdapter.sync", () => {
     expect(result.cursor).toBe("2026-11-05T13:00:00.000Z");
   });
 
-  it("ignores an unreadable cursor with a warning and falls back to the last 7 days", async () => {
+  it("ignores an unreadable cursor with a warning and reads again from 62 days back", async () => {
     const { ctx, warnings } = harness(syncRoutes());
     const result = await railwayAdapter.sync({ credential, externalAccountId: WORKSPACE, cursor: "1730800000000" }, ctx);
     expect(warnings).toContain("railway.deployments.cursor_ignored");
-    expect(result.events.some((event) => event.dedupeKey.includes("dep-web-old"))).toBe(false);
-    expect(result.events).toHaveLength(11);
+    expect(result.events.some((event) => event.dedupeKey.includes("dep-web-ancient"))).toBe(false);
+    expect(result.events).toHaveLength(12);
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
   });
 
   it.each([
@@ -540,7 +548,7 @@ describe("railwayAdapter.sync", () => {
     const { ctx, warnings } = harness(syncRoutes({ StackDashBilling: billingRoute }));
     const result = await railwayAdapter.sync({ credential, externalAccountId: WORKSPACE }, ctx);
     expect(result.metrics).toEqual([]);
-    expect(result.events).toHaveLength(11);
+    expect(result.events).toHaveLength(12);
     expect(result.cursor).toBe("2026-11-05T11:59:30.000Z");
     const [gap] = result.partialErrors ?? [];
     expect(gap).toBeInstanceOf(PermissionMissingError);
@@ -655,7 +663,7 @@ describe("railwayAdapter.sync", () => {
     ]);
   });
 
-  it("reads at most five pages per project and warns when it stops there", async () => {
+  it("reads at most five pages per project, warns when it stops there, and keeps where it stopped", async () => {
     let served = 0;
     const { ctx, warnings, graphqlCalls } = harness(
       syncRoutes({
@@ -672,6 +680,12 @@ describe("railwayAdapter.sync", () => {
     expect(graphqlCalls("StackDashDeployments")).toHaveLength(5);
     expect(warnings).toContain("railway.deployments.page_cap_reached");
     expect(result.events).toHaveLength(10);
+    expect(JSON.parse(result.cursor ?? "")).toEqual({
+      v: 2,
+      latest: "2026-11-05T11:05:00.000Z",
+      backfill: { from: EVENTS_FROM, projects: { "prj-shop": "after-5" } },
+    });
+    expect(result.eventsCoveredFrom).toBeUndefined();
   });
 
   it("fails as an invalid response when a page reports more deployments without a cursor", async () => {
@@ -704,6 +718,102 @@ describe("railwayAdapter.sync", () => {
   it("fails as an invalid response when Railway leaves out a project's deployments", async () => {
     const { ctx } = harness(syncRoutes({ StackDashDeployments: () => json({ data: { d0: deploymentsFixture.data.d0 } }) }));
     await expect(railwayAdapter.sync({ credential, externalAccountId: WORKSPACE }, ctx)).rejects.toBeInstanceOf(InvalidResponseError);
+  });
+
+  describe("deployments from the backfill start (#724)", () => {
+    const HOUR_MS = 3_600_000;
+    const iso = (at: number) => new Date(at).toISOString();
+    const projectList = (ids: readonly string[]) => () =>
+      json({ data: { workspace: { projects: { edges: ids.map((id) => ({ node: { id, name: id } })), pageInfo: { hasNextPage: false } } } } });
+
+    /**
+     * Every listed project's history: deployments that succeeded a minute after they were created
+     * at `times`, newest first, 50 a page, each page's `endCursor` naming the oldest one on it.
+     */
+    function history(times: () => readonly number[]): Route {
+      return (call) => {
+        const { variables } = graphqlBody(call);
+        const all = [...times()].sort((a, b) => b - a);
+        const data: Record<string, unknown> = {};
+        for (const key of Object.keys(variables).filter((name) => name.startsWith("p"))) {
+          const index = key.slice(1);
+          const after = variables[`a${index}`];
+          const older = typeof after === "string" ? all.filter((at) => at < Number(after.slice("before-".length))) : all;
+          const page = older.slice(0, 50);
+          const oldest = page.at(-1);
+          data[`d${index}`] = {
+            edges: page.map((at) => ({ node: node(`dep-${at}`, "SUCCESS", iso(at), iso(at + 60_000)) })),
+            pageInfo: { hasNextPage: older.length > 50, endCursor: oldest === undefined ? null : `before-${oldest}` },
+          };
+        }
+        return json({ data });
+      };
+    }
+    const hourly = (count: number) => Array.from({ length: count }, (_, index) => NOW.getTime() - (index + 1) * HOUR_MS);
+    const deployed = (events: readonly ActivityEvent[]) => events.filter((event) => event.typeId === "railway.deployment.deployed").map((event) => event.dedupeKey);
+
+    function syncAt(at: Date, times: () => readonly number[], cursor: string | undefined, projects: readonly string[] = ["prj-shop"]) {
+      const { ctx, graphqlCalls } = harness(syncRoutes({ StackDashProjects: projectList(projects), StackDashDeployments: history(times) }));
+      const input = { credential, externalAccountId: WORKSPACE, ...(cursor === undefined ? { backfillFrom: EVENTS_FROM } : { cursor }) };
+      return { graphqlCalls, result: railwayAdapter.sync(input, { ...ctx, now: () => at }) };
+    }
+
+    it("keeps a project cut at the page cap uncovered, then is covered once a later sync reads it back to the start", async () => {
+      // 300 deployments an hour apart: five pages of 50 hold 250.
+      const times = hourly(300);
+      const first = await syncAt(NOW, () => times, undefined).result;
+      expect(first.eventsCoveredFrom).toBeUndefined();
+      const stoppedAt = `before-${NOW.getTime() - 250 * HOUR_MS}`;
+      expect(JSON.parse(first.cursor ?? "")).toEqual({
+        v: 2,
+        latest: iso(NOW.getTime() - HOUR_MS + 60_000),
+        backfill: { from: EVENTS_FROM, projects: { "prj-shop": stoppedAt } },
+      });
+
+      const later = new Date(NOW.getTime() + HOUR_MS);
+      const { graphqlCalls, result } = syncAt(later, () => times, first.cursor);
+      const second = await result;
+      // The last hour first, then the rest of the backfill from where the first sync stopped.
+      expect(graphqlCalls("StackDashDeployments").map((call) => graphqlBody(call).variables)).toEqual([
+        { p0: "prj-shop" },
+        { p0: "prj-shop", a0: stoppedAt },
+      ]);
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+      expect(second.cursor).toBe(iso(NOW.getTime() - HOUR_MS + 60_000));
+      expect(checkSyncResult(railwayAdapter, WORKSPACE, second, { now: later })).toEqual([]);
+      expect(new Set([...deployed(first.events), ...deployed(second.events)]).size).toBe(300);
+    });
+
+    it("goes on from where newer deployments stopped when they fill the project's pages (boundary)", async () => {
+      const times = hourly(300);
+      const first = await syncAt(NOW, () => times, undefined).result;
+      // 260 deployments in the hours the second sync reads from its cursor: more than its five pages hold.
+      times.push(...Array.from({ length: 260 }, (_, index) => NOW.getTime() - 2 * HOUR_MS + 1 + index * 40_000));
+      const second = await syncAt(new Date(NOW.getTime() + HOUR_MS), () => times, first.cursor).result;
+      expect(second.eventsCoveredFrom).toBeUndefined();
+      const newest = [...times].sort((a, b) => b - a);
+      expect(JSON.parse(second.cursor ?? "")).toMatchObject({ backfill: { projects: { "prj-shop": `before-${newest[249] ?? 0}` } } });
+
+      const read = new Set([...deployed(first.events), ...deployed(second.events)]);
+      let { cursor } = second;
+      let coveredFrom: string | undefined;
+      for (let hour = 2; coveredFrom === undefined && hour < 6; hour += 1) {
+        const next = await syncAt(new Date(NOW.getTime() + hour * HOUR_MS), () => times, cursor).result;
+        for (const key of deployed(next.events)) read.add(key);
+        cursor = next.cursor;
+        coveredFrom = next.eventsCoveredFrom;
+      }
+      expect(coveredFrom).toBe(EVENTS_FROM);
+      expect(read.size).toBe(times.length);
+    });
+
+    it("drops the backfill of a project no longer listed, and is covered without it (boundary)", async () => {
+      const times = hourly(300);
+      const first = await syncAt(NOW, () => times, undefined).result;
+      const second = await syncAt(new Date(NOW.getTime() + HOUR_MS), () => times, first.cursor, ["prj-docs"]).result;
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+      expect(second.cursor).toBe(iso(NOW.getTime() - HOUR_MS + 60_000));
+    });
   });
 });
 

@@ -44,11 +44,12 @@ export type SyncConnection = Pick<
 
 export type SyncAccount = Pick<
   Tables<"external_accounts">,
-  "id" | "external_id" | "display_name" | "sync_cursor" | "first_synced_at"
+  "id" | "external_id" | "display_name" | "sync_cursor" | "first_synced_at" | "events_covered_from"
 >;
 
-// What a sync writes back to an account: its cursor, and when its first sync completed (#677).
-export type AccountPatch = Pick<TablesUpdate<"external_accounts">, "sync_cursor" | "first_synced_at">;
+// What a sync writes back to an account: its cursor, when its first sync completed (#677), and the
+// first day its events are all read from (#724).
+export type AccountPatch = Pick<TablesUpdate<"external_accounts">, "sync_cursor" | "first_synced_at" | "events_covered_from">;
 
 export type ConnectionPatch = Pick<
   TablesUpdate<"connections">,
@@ -602,7 +603,7 @@ export function createSupabaseJobStore(): JobStore {
       // provider grant comes close.
       const { data, error } = await db
         .from("external_accounts")
-        .select("id, external_id, display_name, sync_cursor, first_synced_at")
+        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from")
         .eq("workspace_id", workspaceId)
         .eq("connection_id", connectionId)
         .eq("included", true)

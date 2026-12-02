@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { backfillFrom } from "@/lib/adapters/backfill";
 import { AuthRevokedError, PermissionMissingError, RateLimitedError } from "@/lib/adapters/errors";
 import {
   checkAdapterDeclaration,
@@ -19,7 +20,6 @@ import {
   type WebhookRequest,
 } from "@/lib/adapters/types";
 import {
-  EVENT_BACKFILL_DAYS,
   EXAMPLE_API_BASE,
   EXAMPLE_SCOPES,
   EXAMPLE_WEBHOOK_HEADERS,
@@ -45,7 +45,9 @@ import webhookEventFixture from "./fixtures/webhook-event-created.json";
 
 // Half way through the fixtures' billing period (2026-11-01 to 2026-12-01).
 const NOW = new Date("2026-11-16T00:00:00.000Z");
-const DAY_MS = 86_400_000;
+// A first sync reads events from 00:00 UTC on 2026-09-15, its backfill start 62 days back (#724).
+const EVENTS_FROM = backfillFrom(NOW);
+const EVENTS_SINCE = `${EVENTS_FROM}T00:00:00.000Z`;
 const ACCOUNT_ID = "acct_1001";
 const ACCESS_TOKEN = tokenFixture.access_token;
 const REFRESH_TOKEN = tokenFixture.refresh_token;
@@ -270,12 +272,11 @@ describe("example adapter sync", () => {
       ["example.signup", "New signup", undefined],
     ]);
     expect(result.cursor).toBe(JSON.stringify({ v: 1, since: "2026-11-15T21:10:00.000Z" }));
+    // The read got to the newest event, so every event since the backfill start is stored.
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
 
     const eventReads = harness.requests.filter((request) => request.url.pathname.endsWith("/events"));
-    expect(eventReads.map((request) => request.url.searchParams.get("created_since"))).toEqual([
-      new Date(NOW.getTime() - EVENT_BACKFILL_DAYS * DAY_MS).toISOString(),
-      new Date(NOW.getTime() - EVENT_BACKFILL_DAYS * DAY_MS).toISOString(),
-    ]);
+    expect(eventReads.map((request) => request.url.searchParams.get("created_since"))).toEqual([EVENTS_SINCE, EVENTS_SINCE]);
     expect(harness.requests.every((request) => request.headers.get("authorization") === `Bearer ${ACCESS_TOKEN}`)).toBe(true);
   });
 
@@ -333,15 +334,14 @@ describe("example adapter sync", () => {
     expect(result.partialErrors?.map((error) => error.missingScopes)).toEqual([[EXAMPLE_SCOPES.events]]);
   });
 
-  it("reads from the cursor, and from the backfill window when the cursor is unreadable (boundary)", async () => {
+  it("reads from the cursor, and from the backfill start when the cursor is unreadable (boundary)", async () => {
     const since = "2026-11-15T00:00:00.000Z";
     const fromCursor = await syncWith({}, JSON.stringify({ v: 1, since }));
     expect(fromCursor.harness.requests.find((request) => request.url.pathname.endsWith("/events"))?.url.searchParams.get("created_since")).toBe(since);
+    expect(fromCursor.result.eventsCoveredFrom).toBeUndefined();
 
     const unreadable = await syncWith({}, "not json");
-    expect(unreadable.harness.requests.find((request) => request.url.pathname.endsWith("/events"))?.url.searchParams.get("created_since")).toBe(
-      new Date(NOW.getTime() - EVENT_BACKFILL_DAYS * DAY_MS).toISOString(),
-    );
+    expect(unreadable.harness.requests.find((request) => request.url.pathname.endsWith("/events"))?.url.searchParams.get("created_since")).toBe(EVENTS_SINCE);
     expect(unreadable.harness.logs.map((entry) => entry.event)).toContain("example.sync.cursor_unreadable");
   });
 
@@ -352,19 +352,33 @@ describe("example adapter sync", () => {
     expect(result.cursor).toBe(cursor);
   });
 
-  it("stops at the page cap and goes on from the newest event read (boundary)", async () => {
+  it("stops at the page cap, goes on from the newest event read, and is covered once a later read catches up (boundary)", async () => {
     let page = 0;
-    const { result, harness } = await syncWith({
+    const capped = await syncWith({
       [accountRoute("events")]: () => {
         page += 1;
         const at = new Date(Date.UTC(2026, 10, 10, page)).toISOString();
         return { body: { data: [{ id: `evt_${page}`, type: "signup", created_at: at }], next_page_token: `page-${page + 1}` } };
       },
     });
-    expect(harness.requests.filter((request) => request.url.pathname.endsWith("/events"))).toHaveLength(MAX_EVENT_PAGES);
-    expect(result.events).toHaveLength(MAX_EVENT_PAGES);
-    expect(result.cursor).toBe(JSON.stringify({ v: 1, since: new Date(Date.UTC(2026, 10, 10, MAX_EVENT_PAGES)).toISOString() }));
-    expect(harness.logs.map((entry) => entry.event)).toContain("example.sync.event_page_cap");
+    expect(capped.harness.requests.filter((request) => request.url.pathname.endsWith("/events"))).toHaveLength(MAX_EVENT_PAGES);
+    expect(capped.result.events).toHaveLength(MAX_EVENT_PAGES);
+    // Not every event since the backfill start is stored yet, so the day waits in the cursor.
+    expect(capped.result.eventsCoveredFrom).toBeUndefined();
+    const newestRead = new Date(Date.UTC(2026, 10, 10, MAX_EVENT_PAGES)).toISOString();
+    expect(capped.result.cursor).toBe(JSON.stringify({ v: 1, since: newestRead, backfill: { from: EVENTS_FROM } }));
+    expect(capped.harness.logs.map((entry) => entry.event)).toContain("example.sync.event_page_cap");
+
+    const caughtUp = await syncWith({ [accountRoute("events")]: { body: { data: [], next_page_token: null } } }, capped.result.cursor);
+    expect(caughtUp.harness.requests.find((request) => request.url.pathname.endsWith("/events"))?.url.searchParams.get("created_since")).toBe(newestRead);
+    expect(caughtUp.result.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(caughtUp.result.cursor).toBe(JSON.stringify({ v: 1, since: newestRead }));
+  });
+
+  it("starts again from the backfill start when events are refused on a first sync (boundary)", async () => {
+    const refused = await syncWith({ [accountRoute("events")]: FORBIDDEN });
+    expect(refused.result.cursor).toBeUndefined();
+    expect(refused.result.eventsCoveredFrom).toBeUndefined();
   });
 
   it.each([

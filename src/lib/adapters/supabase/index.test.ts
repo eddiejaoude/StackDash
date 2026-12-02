@@ -8,6 +8,7 @@ import {
   RateLimitedError,
 } from "../errors";
 import { validateAdapterEvents } from "../events";
+import { checkSyncResult } from "../harness";
 import { validateAdapterMetrics } from "../metrics";
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential, type SyncResult } from "../types";
 import { supabaseAdapter } from "./index";
@@ -413,6 +414,43 @@ describe("sync", () => {
       health: "healthy",
     });
     expect(result.partialErrors).toBeUndefined();
+    // Free's hour of logs starts the read at 11:18, so the day's earlier signups were never read:
+    // the project's events are not covered, and count from its first live day as before (#724).
+    expect(result.eventsCoveredFrom).toBeUndefined();
+  });
+
+  describe("covered from the day a first read starts at 00:00 UTC (#724)", () => {
+    const pro = { organization: () => Response.json(organizationPro), entitlements: () => Response.json(entitlementsPro) };
+
+    it("covers a project on Pro from today: its first read starts at 00:00 UTC", async () => {
+      const api = fakeApi(pro);
+      const result = await supabaseAdapter.sync({ credential, externalAccountId: REF }, contextFor(api.fetch, NOW_FREE));
+      expect(api.logsRequests("counts")).toEqual([{ start: "2026-10-31T00:00:00Z", end: "2026-10-31T12:02:00Z" }]);
+      expect(result.eventsCoveredFrom).toBe("2026-10-31");
+      expect(checkSyncResult(supabaseAdapter, REF, result, { now: NOW_FREE })).toEqual([]);
+    });
+
+    it("covers a project on Free from today when its first read is in the day's first 50 minutes (boundary)", async () => {
+      const api = fakeApi({ signups: emptyLogs });
+      const result = await supabaseAdapter.sync({ credential, externalAccountId: REF }, contextFor(api.fetch, new Date("2026-10-31T00:40:00Z")));
+      expect(api.logsRequests("counts")).toEqual([{ start: "2026-10-31T00:00:00Z", end: "2026-10-31T00:35:00Z" }]);
+      expect(result.eventsCoveredFrom).toBe("2026-10-31");
+    });
+
+    it("leaves a project uncovered when a window's signups stay over the query limit after splitting (boundary)", async () => {
+      const full = (window: { start: string }) =>
+        Response.json({ result: Array.from({ length: 1000 }, (_, index) => ({ timestamp: `${window.start.slice(0, 10)} 01:00:00.${String(index).padStart(6, "0")}` })) });
+      const api = fakeApi({ ...pro, signups: full });
+      const result = await supabaseAdapter.sync({ credential, externalAccountId: REF }, contextFor(api.fetch, NOW_FREE));
+      expect(result.eventsCoveredFrom).toBeUndefined();
+    });
+
+    it("reports nothing on a later sync, whatever its window (boundary)", async () => {
+      const api = fakeApi(pro);
+      const cursor = JSON.stringify({ v: 1, windowEnd: "2026-10-31T00:00:00Z" });
+      const result = await supabaseAdapter.sync({ credential, externalAccountId: REF, cursor }, contextFor(api.fetch, NOW_FREE));
+      expect(result.eventsCoveredFrom).toBeUndefined();
+    });
   });
 
   it("day rollover on Pro: one daily summary with an exact daily active user count over exactly 24 hours", async () => {

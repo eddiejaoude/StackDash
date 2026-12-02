@@ -1,4 +1,4 @@
-import type { z } from "zod";
+import { z } from "zod";
 import type { Achievement } from "@/lib/adapters/achievements";
 import {
   AdapterError,
@@ -7,6 +7,7 @@ import {
   PermissionMissingError,
   fetchJson,
 } from "@/lib/adapters/errors";
+import { eventsBackfillFrom, utcDayStartMs } from "@/lib/adapters/backfill";
 import { titleWithAmount, type ActivityEvent, type EventSeverity, type EventType } from "@/lib/adapters/events";
 import type { AdapterMetric } from "@/lib/adapters/metrics";
 import {
@@ -369,9 +370,9 @@ async function stripeGet<T>(
   }
 }
 
-type Paged<T> = { items: T[]; truncated: boolean };
+type Paged<T> = { items: T[]; truncated: boolean; pages: number };
 
-/** Cursor pagination, newest first, capped at MAX_PAGES. */
+/** Cursor pagination, newest first, capped at `maxPages`. */
 async function listPages<T extends { id: string }>(
   ctx: AdapterContext,
   credential: OAuthCredential,
@@ -379,20 +380,21 @@ async function listPages<T extends { id: string }>(
   baseParams: URLSearchParams,
   schema: z.ZodType<StripeList<T>>,
   permission: string,
+  maxPages = MAX_PAGES,
 ): Promise<Paged<T>> {
   const items: T[] = [];
   let startingAfter: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (let page = 1; page <= maxPages; page += 1) {
     const params = new URLSearchParams(baseParams);
     params.set("limit", String(PAGE_LIMIT));
     if (startingAfter !== undefined) params.set("starting_after", startingAfter);
     const list = await stripeGet(ctx, credential, url, params, schema, permission);
     items.push(...list.data);
     const last = list.data.at(-1);
-    if (!list.has_more || last === undefined) return { items, truncated: false };
+    if (!list.has_more || last === undefined) return { items, truncated: false, pages: page };
     startingAfter = last.id;
   }
-  return { items, truncated: true };
+  return { items, truncated: true, pages: maxPages };
 }
 
 type MetricWindow = { key: "month" | "last_30_days"; label: string; start: Date; end: Date };
@@ -690,55 +692,126 @@ export function toActivityEvent(event: StripeEvent, externalAccountId: string): 
   };
 }
 
-/** The cursor is the `created` (Unix seconds) of the newest event seen. */
-function parseCursor(cursor: string | undefined, ctx: AdapterContext): number | undefined {
+/**
+ * The cursor is the `created` (Unix seconds) of the newest event seen. While a read that stopped at
+ * the page cap catches up (#724), it is JSON instead, with the same time as `newest` and the events
+ * still to read: created from `backfill.since` to `backfill.until`, both inclusive, the second the
+ * read stopped in.
+ */
+const BackfillCursorSchema = z.strictObject({
+  v: z.literal(2),
+  newest: z.int().nonnegative(),
+  backfill: z.strictObject({ since: z.int().nonnegative(), until: z.int().nonnegative() }),
+});
+type EventsCursor = Readonly<{ newest: number; backfill?: Readonly<{ since: number; until: number }> | undefined }>;
+
+function parseCursor(cursor: string | undefined, ctx: AdapterContext): EventsCursor | undefined {
   if (cursor === undefined) return undefined;
-  if (/^\d{1,12}$/.test(cursor)) return Number(cursor);
+  if (/^\d{1,12}$/.test(cursor)) return { newest: Number(cursor) };
+  let json: unknown;
+  try {
+    json = JSON.parse(cursor);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  const parsed = BackfillCursorSchema.safeParse(json);
+  if (parsed.success) return parsed.data;
   ctx.logger.warn("stripe.events.cursor_invalid", {});
   return undefined;
 }
 
-type EventsSync = { events: ActivityEvent[]; cursor: string };
+/** The first UTC date whose whole day falls at or after `seconds`: that day when it is 00:00 UTC. */
+function firstWholeUtcDay(seconds: number): string {
+  return new Date(Math.ceil((seconds * 1000) / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
+}
 
-async function syncEvents(
+type EventsSync = { events: ActivityEvent[]; cursor: string; coveredFrom: string | undefined };
+type EventsRead = Readonly<{ newest: number | undefined; oldest: number | undefined; truncated: boolean; pages: number }>;
+
+/** The timeline events created from `since`, and up to `until` when set, newest first, into `events`. */
+async function readEvents(
   credential: OAuthCredential,
   externalAccountId: string,
-  cursor: string | undefined,
+  range: Readonly<{ since: number; until?: number | undefined }>,
+  maxPages: number,
+  events: Map<string, ActivityEvent>,
   ctx: AdapterContext,
-): Promise<EventsSync> {
-  const nowSeconds = Math.floor(ctx.now().getTime() / 1000);
-  const retentionStart = nowSeconds - EVENTS_RETENTION_SECONDS;
-  const previous = parseCursor(cursor, ctx);
-  if (previous !== undefined && previous < retentionStart) {
-    // Events older than 30 days are gone from the API; the timeline has a gap.
-    ctx.logger.warn("stripe.events.gap", { cursorSeconds: previous, retentionStartSeconds: retentionStart });
-  }
-  // `gte` repeats the boundary second; the dedupe key absorbs the overlap.
-  const since = Math.max(previous ?? retentionStart, retentionStart);
-  const params = new URLSearchParams({ "created[gte]": String(since) });
+): Promise<EventsRead> {
+  // `gte` and `lte` repeat the boundary seconds; the dedupe key absorbs the overlap.
+  const params = new URLSearchParams({ "created[gte]": String(range.since) });
+  if (range.until !== undefined) params.set("created[lte]", String(range.until));
   for (const event of timelineEvents) params.append("types[]", event.stripeType);
 
-  const { items, truncated } = await listPages(
-    ctx,
-    credential,
-    EVENTS_URL,
-    params,
-    stripeListSchema(EventSchema),
-    "event_read",
-  );
+  const { items, truncated, pages } = await listPages(ctx, credential, EVENTS_URL, params, stripeListSchema(EventSchema), "event_read", maxPages);
   if (truncated) {
     // Newest first, so the oldest events of this window were not read.
-    ctx.logger.warn("stripe.events.truncated", { maxPages: MAX_PAGES, pageLimit: PAGE_LIMIT, sinceSeconds: since });
+    ctx.logger.warn("stripe.events.truncated", { maxPages: MAX_PAGES, pageLimit: PAGE_LIMIT, sinceSeconds: range.since });
+  }
+  for (const item of items) {
+    const event = toActivityEvent(item, externalAccountId);
+    if (event !== undefined) events.set(event.dedupeKey, event);
+  }
+  const created = items.map((item) => item.created);
+  return {
+    newest: created.length === 0 ? undefined : Math.max(...created),
+    oldest: created.length === 0 ? undefined : Math.min(...created),
+    truncated,
+    pages,
+  };
+}
+
+/**
+ * At most MAX_PAGES pages per sync, newest first. `GET /v1/events` keeps 30 days, so an account's
+ * first sync, or one whose cursor came back unreadable, reads those, not the 62 days other
+ * providers backfill, and its events are covered from the first whole UTC day of them once the
+ * read reaches its start (decision on #724). A read that stops at the page cap keeps where it
+ * stopped: each later sync reads the events since its cursor first, then goes on with the rest in
+ * the pages left. Days age out of the 30 days meanwhile, so the day covered from is the first
+ * whole one still kept when the read gets there.
+ */
+async function syncEvents(
+  credential: OAuthCredential,
+  input: Pick<SyncInput, "externalAccountId" | "cursor" | "backfillFrom">,
+  ctx: AdapterContext,
+): Promise<EventsSync> {
+  const now = ctx.now();
+  const retentionStart = Math.floor(now.getTime() / 1000) - EVENTS_RETENTION_SECONDS;
+  const previous = parseCursor(input.cursor, ctx);
+  const events = new Map<string, ActivityEvent>();
+  const done = (newest: number, backfill: EventsCursor["backfill"], coveredFrom?: string): EventsSync => ({
+    events: [...events.values()],
+    cursor: backfill === undefined ? String(newest) : JSON.stringify({ v: 2, newest, backfill }),
+    coveredFrom,
+  });
+
+  if (previous === undefined) {
+    const since = Math.max(utcDayStartMs(eventsBackfillFrom(input.backfillFrom, now)) / 1000, retentionStart);
+    const read = await readEvents(credential, input.externalAccountId, { since }, MAX_PAGES, events, ctx);
+    const newest = Math.max(since, read.newest ?? since);
+    return read.truncated && read.oldest !== undefined
+      ? done(newest, { since, until: read.oldest })
+      : done(newest, undefined, firstWholeUtcDay(since));
   }
 
-  const events: ActivityEvent[] = [];
-  let newest = since;
-  for (const item of items) {
-    newest = Math.max(newest, item.created);
-    const event = toActivityEvent(item, externalAccountId);
-    if (event !== undefined) events.push(event);
+  if (previous.newest < retentionStart) {
+    // Events older than 30 days are gone from the API; the timeline has a gap.
+    ctx.logger.warn("stripe.events.gap", { cursorSeconds: previous.newest, retentionStartSeconds: retentionStart });
   }
-  return { events, cursor: String(newest) };
+  const since = Math.max(previous.newest, retentionStart);
+  const forward = await readEvents(credential, input.externalAccountId, { since }, MAX_PAGES, events, ctx);
+  const newest = Math.max(since, forward.newest ?? since);
+  const { backfill } = previous;
+  if (backfill === undefined) return done(newest, undefined);
+  // New events filled every page: the backfill goes on from where they stopped instead, so none
+  // between there and the cursor is skipped.
+  if (forward.truncated && forward.oldest !== undefined) return done(newest, { since: backfill.since, until: forward.oldest });
+  const pagesLeft = MAX_PAGES - forward.pages;
+  if (pagesLeft === 0) return done(newest, backfill);
+  const restSince = Math.max(backfill.since, retentionStart);
+  const rest = await readEvents(credential, input.externalAccountId, { since: restSince, until: backfill.until }, pagesLeft, events, ctx);
+  return rest.truncated && rest.oldest !== undefined
+    ? done(newest, { since: backfill.since, until: rest.oldest })
+    : done(newest, undefined, firstWholeUtcDay(restSince));
 }
 
 /** A permission the grant lacks stops one part of the sync, not the whole sync. */
@@ -1024,7 +1097,7 @@ export const stripeAdapter: ProviderAdapter = {
     }
     const [money, timeline] = await Promise.all([
       settle(syncMoney(input.credential, input.externalAccountId, input.backfillFrom, ctx)),
-      settle(syncEvents(input.credential, input.externalAccountId, input.cursor, ctx)),
+      settle(syncEvents(input.credential, input, ctx)),
     ]);
 
     const partialErrors: PermissionMissingError[] = [];
@@ -1037,6 +1110,7 @@ export const stripeAdapter: ProviderAdapter = {
       metrics: money.ok ? money.value : [],
       events: timeline.ok ? timeline.value.events : [],
       ...(cursor === undefined ? {} : { cursor }),
+      ...(timeline.ok && timeline.value.coveredFrom !== undefined ? { eventsCoveredFrom: timeline.value.coveredFrom } : {}),
       ...(partialErrors.length === 0 ? {} : { partialErrors }),
     };
   },

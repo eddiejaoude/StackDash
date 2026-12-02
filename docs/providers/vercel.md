@@ -192,7 +192,7 @@ Fields StackDash keeps (required in schema unless noted):
 
 StackDash does not read `projectId`, `readySubstate`, `createdAt`, `buildingAt`, `errorMessage`, `source`, or `url`. Fields dropped at the boundary by never being declared include `creator.email`, `creator.username`, `creator.githubLogin`, `creator.gitlabLogin`, `meta` (Git metadata such as commit messages), and `projectSettings`. They are personal or potentially sensitive and the timeline does not need them.
 
-Freshness: live API data. The first sync reads the last 7 days. Each later sync reads from the latest `created` it has seen minus one hour, so a deployment still building at the last poll is read again once it finishes. A sync reads at most 10 pages of 100, newest first; older deployments past that are not read. Only `READY` and `ERROR` deployments become events (see [Interesting timeline events](#interesting-timeline-events)), keyed on `uid` and state, so a re-read stores nothing twice.
+Freshness: live API data. A team's first sync reads deployments from 00:00 UTC 62 days back (see [Events](../adapters.md#events)). Each later sync reads from the latest `created` it has seen minus one hour, so a deployment still building at the last poll is read again once it finishes. A sync reads at most 10 pages of 100, newest first. When a first sync's pages run out before they reach 62 days back, the cursor keeps where they stopped, and each later sync goes on from there with the pages its new deployments leave, so a busy team catches up over several syncs; once the read reaches that day, the team's deploys count from it, and until then from its first day. After that, a sync whose new deployments fill all 10 pages does not read the older ones past them. Only `READY` and `ERROR` deployments become events (see [Interesting timeline events](#interesting-timeline-events)), keyed on `uid` and state, so a re-read stores nothing twice.
 
 ### 5. Projects
 
@@ -249,7 +249,7 @@ From the Limits page (per minute unless noted; scope `user` means per Vercel use
 - On a limit, the API returns `429` with `{ "error": { "code": "rate_limited", "message", "limit": { "remaining", "reset", "resetMs", "total" } } }`. `reset` is Unix seconds, `resetMs` Unix milliseconds. StackDash does not read this body: it retries the sync after the `Retry-After` header's delay when the response has one, otherwise after its own exponential backoff.
 - Outside billing charges, `X-RateLimit-*` response headers are documented only for the analytics API, not for the general REST API.
 
-StackDash syncs each connection hourly with at most 11 calls (up to 10 deployment pages and one billing read), far below these limits. A team's first sync makes one more billing read, for the days before the month.
+StackDash syncs each connection hourly with at most 11 calls (up to 10 deployment pages, shared by new deployments and a first sync's catch up, and one billing read), far below these limits. A team's first sync makes one more billing read, for the days before the month.
 
 ## Plan restrictions
 

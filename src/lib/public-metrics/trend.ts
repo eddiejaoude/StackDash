@@ -13,13 +13,14 @@ import { MemoryMetricStore } from "./memory-store";
 /*
  * One metric at many moments, for a card's trend (#149), at a constant number of queries whatever
  * the number of moments: the accounts, one read of the snapshots or the events that cover every
- * moment's window, and for an event count the oldest stored event. The engine then computes each
- * moment against those rows in memory (MemoryMetricStore), with the same formulas and filters as a
- * published value.
+ * moment's window, and for an event count of accounts first synced before coverage was recorded,
+ * the oldest stored event. The engine then computes each moment against those rows in memory
+ * (MemoryMetricStore), with the same formulas and filters as a published value.
  *
- * - The oldest stored event, which decides "not enough history" for an event count, is asked of
- *   the database once and shared by every moment, so it means what it means for the published
- *   value, not "the oldest event in the rows read".
+ * - Where an event count's history starts, which decides "not enough history", comes from the
+ *   accounts (`eventsCoveredFrom` and the connection's creation, #724) and, for those older
+ *   accounts, the oldest stored event, asked of the database once and shared by every moment, so
+ *   it means what it means for the published value, not "the oldest event in the rows read".
  * - The event read is one request of TREND_EVENTS_LIMIT rows, newest first. When it is cut, rows
  *   at or before its oldest event may be missing, so a moment that needs them has no value rather
  *   than an understated one.

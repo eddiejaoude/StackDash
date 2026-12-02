@@ -444,10 +444,11 @@ export type SyncInput = Readonly<{
   // Opaque value from the previous sync's result. Absent on the first sync.
   cursor?: string;
   // Set only on the account's first sync: the first UTC date (`YYYY-MM-DD`) the adapter may
-  // state a past day for (`AdapterMetric.forDate`), 62 days back (src/lib/adapters/backfill.ts).
-  // A later sync gets none, and may still restate a finished day over the same 62 days: validation
-  // applies that bound when this is absent (`pastDayIssues`, src/lib/adapters/metrics.ts).
-  // Optional to use: an adapter that cannot read past days ignores it.
+  // state a past day for (`AdapterMetric.forDate`), 62 days back (src/lib/adapters/backfill.ts),
+  // and where its event read starts (#724). A later sync gets none, and may still restate a
+  // finished day over the same 62 days: validation applies that bound when this is absent
+  // (`pastDayIssues`, src/lib/adapters/metrics.ts). Optional to use for past days: an adapter that
+  // cannot read them ignores it. An adapter that reads events starts there, in bounded pages.
   backfillFrom?: string;
 }>;
 
@@ -455,6 +456,14 @@ export type SyncResult = {
   metrics: AdapterMetric[];
   events: ActivityEvent[];
   cursor?: string;
+  // The first UTC date (`YYYY-MM-DD`) from which every event the adapter polls for this account is
+  // read (#724). Set by a sync whose event read reached the start it began from without stopping at
+  // a page cap: `backfillFrom` on a first sync, or the start a cursor carried while a busy account
+  // caught up over several syncs (`eventsBackfillFrom`, src/lib/adapters/backfill.ts). Never after
+  // the sync's own UTC day. The sync stores the first one reported as the account's
+  // `events_covered_from`, which the headline and the public metrics count events from. Left out
+  // while a capped read is still catching up, and by an adapter without events.
+  eventsCoveredFrom?: string;
   // Parts of the sync the grant could not reach while the rest succeeded (for example Vercel
   // billing on a Hobby team). The sync runner records them on the connection as missing
   // scopes so the user sees what is unavailable and why, instead of failing the whole sync.

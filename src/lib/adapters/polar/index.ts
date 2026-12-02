@@ -1,4 +1,4 @@
-import type { z } from "zod";
+import { z } from "zod";
 import type { Achievement } from "@/lib/adapters/achievements";
 import {
   AuthRevokedError,
@@ -8,6 +8,7 @@ import {
   fetchNoContent,
   readOAuthErrorCode,
 } from "@/lib/adapters/errors";
+import { backfillFrom, eventsBackfillFrom } from "@/lib/adapters/backfill";
 import { titleWithAmount, type ActivityEvent, type EventSeverity, type EventType } from "@/lib/adapters/events";
 import type { AdapterMetric } from "@/lib/adapters/metrics";
 import {
@@ -80,8 +81,9 @@ import {
  * user type one, so setup by hand asks for a generated one. Deliveries are signed with Standard
  * Webhooks over the delivery id, the timestamp, and the raw body, so a captured delivery replayed
  * under a new id fails the signature, and one replayed under its own id is a duplicate. Each
- * delivery maps through the sync's own event builders and its 30 day floor, so a change seen both
- * ways has one type and dedupe key and is stored once, and no delivery stores what the sync never would.
+ * delivery maps through the sync's own event builders and its floor, 00:00 UTC 62 days back, so a
+ * change seen both ways has one type and dedupe key and is stored once, and no delivery stores what
+ * the sync never would.
  */
 
 const AUTHORIZE_URL = "https://polar.sh/oauth2/authorize";
@@ -121,10 +123,9 @@ const METRIC_SLUGS = Object.keys(MetricPeriodSchema.shape).filter((key) => key !
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 10;
 const DAY_MS = 24 * 60 * 60 * 1000;
-// The first sync reads the last 30 days of events; later syncs go back one day before the
-// previous sync, so an order paid or a refund confirmed late is still seen. Dedupe keys absorb
-// the overlap.
-const EVENTS_BACKFILL_MS = 30 * DAY_MS;
+// Later syncs read events from one day before the previous sync, so an order paid late or a refund
+// confirmed late is still seen. Dedupe keys absorb the overlap. An organization's first sync reads
+// from its backfill start, 62 days back (#724), and a sync after a longer gap no further back.
 const EVENTS_OVERLAP_MS = DAY_MS;
 
 const CODE_VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
@@ -402,11 +403,11 @@ async function polarGet<T>(
   }
 }
 
-type Paged<T> = { items: T[]; truncated: boolean };
+type Paged<T> = { items: T[]; truncated: boolean; lastPage: number };
 
 /**
- * Page and limit pagination, capped at MAX_PAGES. `stopAt` ends the walk early on a list sorted
- * newest first, at the first item older than the window.
+ * Page and limit pagination, from `firstPage` for at most `maxPages` pages. `stopAt` ends the walk
+ * early on a list sorted newest first, at the first item older than the window.
  */
 async function listPages<T>(
   ctx: AdapterContext,
@@ -416,20 +417,22 @@ async function listPages<T>(
   schema: z.ZodType<PolarList<T>>,
   scope: Scope,
   stopAt?: (item: T) => boolean,
+  { firstPage = 1, maxPages = MAX_PAGES }: Readonly<{ firstPage?: number; maxPages?: number }> = {},
 ): Promise<Paged<T>> {
   const items: T[] = [];
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
+  const lastPage = firstPage + maxPages - 1;
+  for (let page = firstPage; page <= lastPage; page += 1) {
     const params = new URLSearchParams(baseParams);
     params.set("page", String(page));
     params.set("limit", String(PAGE_LIMIT));
     const list = await polarGet(ctx, credential, url, params, schema, scope);
     for (const item of list.items) {
-      if (stopAt?.(item) === true) return { items, truncated: false };
+      if (stopAt?.(item) === true) return { items, truncated: false, lastPage: page };
       items.push(item);
     }
-    if (list.items.length === 0 || page >= list.pagination.max_page) return { items, truncated: false };
+    if (list.items.length === 0 || page >= list.pagination.max_page) return { items, truncated: false, lastPage: page };
   }
-  return { items, truncated: true };
+  return { items, truncated: true, lastPage };
 }
 
 function utcMonthStart(at: Date): Date {
@@ -806,24 +809,56 @@ export function refundEvent(refund: Refund, externalAccountId: string): Activity
   );
 }
 
-/** The cursor is the ISO time of the previous sync; events are read from a day before it. */
-function eventsSince(cursor: string | undefined, now: Date, ctx: AdapterContext): Date {
-  const floor = now.getTime() - EVENTS_BACKFILL_MS;
-  if (cursor === undefined) return new Date(floor);
+const STREAM_NAMES = ["orders", "subscriptions_started", "subscriptions_canceled", "refunds"] as const;
+type StreamName = (typeof STREAM_NAMES)[number];
+type PendingPages = Partial<Record<StreamName, number>>;
+
+/**
+ * The cursor is the ISO time of the previous sync; events are read from a day before it. While a
+ * read from an organization's backfill start that stopped at the page cap catches up (#724), it is
+ * JSON instead, with the same time as `since` and, for each stream still catching up, the page of
+ * its read from 00:00 UTC on `backfill.from` that the next sync starts at: the last one read.
+ */
+const BackfillCursorSchema = z.strictObject({
+  v: z.literal(2),
+  since: z.iso.datetime(),
+  backfill: z.strictObject({ from: z.iso.date(), pages: z.partialRecord(z.enum(STREAM_NAMES), z.int().positive()) }),
+});
+type TimelineCursor = Readonly<{ since: number; backfill?: Readonly<{ from: string; pages: PendingPages }> | undefined }>;
+
+function readCursor(cursor: string | undefined, ctx: AdapterContext): TimelineCursor | undefined {
+  if (cursor === undefined) return undefined;
   const previous = Date.parse(cursor);
-  if (Number.isNaN(previous) || new Date(previous).toISOString() !== cursor) {
-    ctx.logger.warn("polar.events.cursor_invalid", {});
-    return new Date(floor);
+  if (!Number.isNaN(previous) && new Date(previous).toISOString() === cursor) return { since: previous };
+  let json: unknown;
+  try {
+    json = JSON.parse(cursor);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
   }
+  const parsed = BackfillCursorSchema.safeParse(json);
+  if (parsed.success) return { since: Date.parse(parsed.data.since), backfill: parsed.data.backfill };
+  ctx.logger.warn("polar.events.cursor_invalid", {});
+  return undefined;
+}
+
+/** The first instant a later sync reads events from, and the webhook route accepts them from. */
+function eventsFloorMs(now: Date): number {
+  return Date.parse(`${backfillFrom(now)}T00:00:00.000Z`);
+}
+
+/** Where a later sync reads events from: a day before the previous sync, never before the floor. */
+function eventsSince(previous: number, now: Date, ctx: AdapterContext): Date {
+  const floor = eventsFloorMs(now);
   if (previous < floor) {
-    // Syncs stopped for more than 30 days; the timeline has a gap before the floor.
-    ctx.logger.warn("polar.events.gap", { cursor, floor: new Date(floor).toISOString() });
+    // Syncs stopped for longer than the floor reaches back; the timeline has a gap before it.
+    ctx.logger.warn("polar.events.gap", { cursor: new Date(previous).toISOString(), floor: new Date(floor).toISOString() });
   }
   return new Date(Math.max(previous - EVENTS_OVERLAP_MS, floor));
 }
 
 type StreamRead<T> = {
-  name: string;
+  name: StreamName;
   url: string;
   scope: Scope;
   params: URLSearchParams;
@@ -832,14 +867,17 @@ type StreamRead<T> = {
   toEvent: (item: T, externalAccountId: string) => ActivityEvent | undefined;
 };
 
+type StreamResult = Readonly<{ events: ActivityEvent[]; truncated: boolean; lastPage: number; pagesRead: number }>;
+
 async function readStream<T>(
   stream: StreamRead<T>,
   credential: OAuthCredential,
   externalAccountId: string,
   since: Date,
   ctx: AdapterContext,
-): Promise<ActivityEvent[]> {
-  const { items, truncated } = await listPages(
+  pages: Readonly<{ firstPage?: number; maxPages?: number }> = {},
+): Promise<StreamResult> {
+  const { items, truncated, lastPage } = await listPages(
     ctx,
     credential,
     stream.url,
@@ -847,6 +885,7 @@ async function readStream<T>(
     stream.schema,
     stream.scope,
     stream.stopAt,
+    pages,
   );
   if (truncated) {
     ctx.logger.warn("polar.events.truncated", { stream: stream.name, maxPages: MAX_PAGES, pageLimit: PAGE_LIMIT });
@@ -857,7 +896,7 @@ async function readStream<T>(
     // The filters are inclusive or approximate on Polar's side; the window is enforced here too.
     if (event !== undefined && event.occurredAt.getTime() >= since.getTime()) events.push(event);
   }
-  return events;
+  return { events, truncated, lastPage, pagesRead: lastPage - (pages.firstPage ?? 1) + 1 };
 }
 
 function timelineStreams(externalAccountId: string, since: Date) {
@@ -914,6 +953,105 @@ async function settle<T>(
   }
 }
 
+type StreamSync = Readonly<{ name: StreamName; events: ActivityEvent[]; pending: number | undefined }>;
+type StreamBackfill<T> = Readonly<{ stream: StreamRead<T>; from: Date; page: number | undefined }>;
+
+/**
+ * One stream's events from `since`, at most MAX_PAGES pages. On an organization's first sync that
+ * read is the one from the backfill start, so a stream it cuts at the cap is pending from its last
+ * page. On a later sync while a backfill is pending, a pending stream goes on from its page in the
+ * pages the newer read left, reading that page again so an item that left the list meanwhile moves
+ * nothing past it unread. So a catch-up needs two pages to move: with one left, it would read only
+ * the page it read last time, and it waits for a later sync instead. A stream whose newer read is
+ * cut starts its backfill again from the first page: the canceled subscriptions are filtered on one
+ * time and sorted on another, so its pages do not line up with the newer read's.
+ */
+async function syncStream<T>(
+  stream: StreamRead<T>,
+  backfill: StreamBackfill<T> | undefined,
+  firstSync: boolean,
+  read: Readonly<{ credential: OAuthCredential; externalAccountId: string; since: Date }>,
+  ctx: AdapterContext,
+): Promise<StreamSync> {
+  const forward = await readStream(stream, read.credential, read.externalAccountId, read.since, ctx);
+  const sync = (events: ActivityEvent[], pending: number | undefined): StreamSync => ({ name: stream.name, events, pending });
+  if (firstSync) return sync(forward.events, forward.truncated ? forward.lastPage : undefined);
+  if (backfill === undefined) return sync(forward.events, undefined);
+  if (forward.truncated) return sync(forward.events, 1);
+  const pagesLeft = MAX_PAGES - forward.pagesRead;
+  if (backfill.page === undefined || pagesLeft <= 1) return sync(forward.events, backfill.page);
+  const rest = await readStream(backfill.stream, read.credential, read.externalAccountId, backfill.from, ctx, {
+    firstPage: backfill.page,
+    maxPages: pagesLeft,
+  });
+  return sync([...forward.events, ...rest.events], rest.truncated ? rest.lastPage : undefined);
+}
+
+type TimelineSync = Readonly<{
+  events: ActivityEvent[];
+  partialErrors: PermissionMissingError[];
+  cursor: string | undefined;
+  coveredFrom: string | undefined;
+}>;
+
+/**
+ * Orders, subscriptions started and canceled, and refunds. An organization's first sync, or one
+ * whose cursor came back unreadable, reads every stream from its backfill start (#724), and the
+ * organization's events are covered from that day once every stream has reached it. A stream that
+ * stops at the page cap is caught up by later syncs (`syncStream`), its page kept in the cursor.
+ */
+async function syncTimeline(input: SyncInput, now: Date, ctx: AdapterContext): Promise<TimelineSync> {
+  const { credential, externalAccountId } = input;
+  const previous = readCursor(input.cursor, ctx);
+  let since: Date;
+  let backfill: Readonly<{ from: string; start: Date; pages: PendingPages }> | undefined;
+  if (previous === undefined) {
+    const from = eventsBackfillFrom(input.backfillFrom, now);
+    since = new Date(`${from}T00:00:00.000Z`);
+    backfill = { from, start: since, pages: {} };
+  } else {
+    since = eventsSince(previous.since, now, ctx);
+    backfill = previous.backfill === undefined ? undefined : { ...previous.backfill, start: new Date(`${previous.backfill.from}T00:00:00.000Z`) };
+  }
+  const read = { credential, externalAccountId, since };
+  const [orders, started, canceled, refunds] = timelineStreams(externalAccountId, since);
+  const back = backfill === undefined ? undefined : timelineStreams(externalAccountId, backfill.start);
+  const backfillOf = <T>(stream: StreamRead<T> | undefined): StreamBackfill<T> | undefined =>
+    stream === undefined || backfill === undefined ? undefined : { stream, from: backfill.start, page: backfill.pages[stream.name] };
+  const firstSync = previous === undefined;
+  const parts = await Promise.all([
+    settle(syncStream(orders, backfillOf(back?.[0]), firstSync, read, ctx)),
+    settle(syncStream(started, backfillOf(back?.[1]), firstSync, read, ctx)),
+    settle(syncStream(canceled, backfillOf(back?.[2]), firstSync, read, ctx)),
+    settle(syncStream(refunds, backfillOf(back?.[3]), firstSync, read, ctx)),
+  ]);
+
+  const events = new Map<string, ActivityEvent>();
+  const partialErrors: PermissionMissingError[] = [];
+  const pending: PendingPages = {};
+  for (const part of parts) {
+    if (!part.ok) {
+      partialErrors.push(part.error);
+      continue;
+    }
+    for (const event of part.value.events) events.set(event.dedupeKey, event);
+    if (part.value.pending !== undefined) pending[part.value.name] = part.value.pending;
+  }
+  const sorted = [...events.values()].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime() || (a.dedupeKey < b.dedupeKey ? -1 : 1));
+  // An unreadable stream keeps the previous cursor, so the next sync reads its window again.
+  if (partialErrors.length > 0) return { events: sorted, partialErrors, cursor: input.cursor, coveredFrom: undefined };
+  const nowIso = now.toISOString();
+  if (backfill === undefined) return { events: sorted, partialErrors, cursor: nowIso, coveredFrom: undefined };
+  return Object.keys(pending).length === 0
+    ? { events: sorted, partialErrors, cursor: nowIso, coveredFrom: backfill.from }
+    : {
+        events: sorted,
+        partialErrors,
+        cursor: JSON.stringify({ v: 2, since: nowIso, backfill: { from: backfill.from, pages: pending } }),
+        coveredFrom: undefined,
+      };
+}
+
 /* Webhook -------------------------------------------------------------------------------------- */
 
 // The deliveries that carry the timeline's four event types (2026-10 webhook events). Two more
@@ -922,7 +1060,7 @@ async function settle<T>(
 // succeeds later. `subscription.active` is also sent when a past-due subscription's payment is
 // recovered, and `subscription.revoked` at the end of a canceled subscription's paid period: both
 // map to the event of the subscription's original start or cancellation, which the dedupe key
-// absorbs, or which the sync's 30 day floor drops when it is older (`parseWebhook`).
+// absorbs, or which the sync's floor drops when it is older (`parseWebhook`).
 // `order.refunded` is left out: it carries the order, not the refund, so it cannot produce the
 // refund's own dedupe key, and the refund's deliveries already do.
 const WEBHOOK_SUBSCRIPTIONS = [
@@ -1012,7 +1150,7 @@ function mapDelivery(type: WebhookSubscription, raw: unknown): MappedDelivery {
 /**
  * Maps a verified delivery onto the timeline's event types, for the organization it names. Reads
  * only what the sync reads, plus that organization's id: never the embedded customer's name, email,
- * or address. An event dated before the sync's own 30 day floor is ignored, as the sync ignores it:
+ * or address. An event dated before the sync's own floor (`eventsFloorMs`) is ignored, as the sync ignores it:
  * a recovered payment or a revocation at the end of a paid period names a start or cancellation
  * from months ago, which would otherwise reach the timeline and its achievements dated then.
  */
@@ -1036,7 +1174,7 @@ function parseWebhook({ rawBody }: WebhookRequest, ctx: AdapterContext): Webhook
     return { kind: "ignored", reason: "not a delivery Polar maps" };
   }
   if (mapped.event === undefined) return { kind: "ignored", reason: "not on the timeline yet" };
-  if (mapped.event.occurredAt.getTime() < ctx.now().getTime() - EVENTS_BACKFILL_MS) {
+  if (mapped.event.occurredAt.getTime() < eventsFloorMs(ctx.now())) {
     return { kind: "ignored", reason: "older than the sync's window" };
   }
   return { kind: "events", externalAccountId: mapped.organizationId, events: [mapped.event] };
@@ -1259,36 +1397,25 @@ export const polarAdapter: ProviderAdapter = {
   async sync(input: SyncInput, ctx: OAuthContext): Promise<SyncResult> {
     const { credential, externalAccountId } = input;
     const now = ctx.now();
-    const since = eventsSince(input.cursor, now, ctx);
-    const [orders, started, canceled, refunds] = timelineStreams(externalAccountId, since);
-    const [analytics, customers, ...timeline] = await Promise.all([
+    const [analytics, customers, timeline] = await Promise.all([
       settle(syncAnalytics(credential, externalAccountId, now, input.backfillFrom, ctx)),
       settle(syncNewCustomers(credential, externalAccountId, now, ctx)),
-      settle(readStream(orders, credential, externalAccountId, since, ctx)),
-      settle(readStream(started, credential, externalAccountId, since, ctx)),
-      settle(readStream(canceled, credential, externalAccountId, since, ctx)),
-      settle(readStream(refunds, credential, externalAccountId, since, ctx)),
+      syncTimeline(input, now, ctx),
     ]);
 
     const metrics: AdapterMetric[] = [];
-    const events: ActivityEvent[] = [];
     const partialErrors: PermissionMissingError[] = [];
     for (const part of [analytics, customers]) {
       if (part.ok) metrics.push(...part.value);
       else partialErrors.push(part.error);
     }
-    for (const part of timeline) {
-      if (part.ok) events.push(...part.value);
-      else partialErrors.push(part.error);
-    }
-    events.sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime() || (a.dedupeKey < b.dedupeKey ? -1 : 1));
-    // An unreadable stream keeps the previous cursor, so the next sync reads its window again.
-    const cursor = timeline.every((part) => part.ok) ? now.toISOString() : input.cursor;
+    partialErrors.push(...timeline.partialErrors);
 
     return {
       metrics,
-      events,
-      ...(cursor === undefined ? {} : { cursor }),
+      events: timeline.events,
+      ...(timeline.cursor === undefined ? {} : { cursor: timeline.cursor }),
+      ...(timeline.coveredFrom === undefined ? {} : { eventsCoveredFrom: timeline.coveredFrom }),
       ...(partialErrors.length === 0 ? {} : { partialErrors }),
     };
   },

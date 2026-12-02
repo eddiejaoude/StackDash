@@ -116,12 +116,15 @@ describe("getHeadlineEvents first readings", () => {
     const events = await getHeadlineEvents(WORKSPACE_ID, EMPTY_SCOPE, WINDOWS, EVENT_TYPES);
 
     expect(rpcs).toEqual([]);
-    expect(events).toEqual({ current: [], previous: [], firstReadings: new Map() });
+    expect(events).toEqual({ current: [], previous: [], firstReadings: new Map(), eventsFrom: new Map() });
   });
 
   it("reads one connection's first reading on or before the current window's first day", async () => {
     seedWorkspace(1);
-    results.set("headline_first_readings", { data: [{ connection_id: connectionId(0), snapshot_date: "2026-10-01" }], error: null });
+    results.set("headline_first_readings", {
+      data: [{ connection_id: connectionId(0), snapshot_date: "2026-10-01", events_from: "2026-10-01" }],
+      error: null,
+    });
 
     const events = await getHeadlineEvents(WORKSPACE_ID, EMPTY_SCOPE, WINDOWS, EVENT_TYPES);
 
@@ -132,13 +135,41 @@ describe("getHeadlineEvents first readings", () => {
       },
     ]);
     expect(events.firstReadings).toEqual(new Map([[connectionId(0), "2026-10-01"]]));
+    expect(events.eventsFrom).toEqual(new Map([[connectionId(0), "2026-10-01"]]));
+  });
+
+  it("reads where a covered connection's events count from, apart from its first live reading (#724)", async () => {
+    seedWorkspace(2);
+    // Connection 0 was read live from 2026-10-01 and covered from 2026-07-31; connection 1 is covered
+    // from 2026-09-07 and was first read live after the window's first day.
+    results.set("headline_first_readings", {
+      data: [
+        { connection_id: connectionId(0), snapshot_date: "2026-10-01", events_from: "2026-07-31" },
+        { connection_id: connectionId(1), snapshot_date: null, events_from: "2026-09-07" },
+      ],
+      error: null,
+    });
+
+    const events = await getHeadlineEvents(WORKSPACE_ID, EMPTY_SCOPE, WINDOWS, EVENT_TYPES);
+
+    expect(events.firstReadings).toEqual(new Map([[connectionId(0), "2026-10-01"]]));
+    expect(events.eventsFrom).toEqual(
+      new Map([
+        [connectionId(0), "2026-07-31"],
+        [connectionId(1), "2026-09-07"],
+      ]),
+    );
   });
 
   it("reads every connection's first reading in one call, however many connections are in view", async () => {
     seedWorkspace(12, 2);
     // Connection 11 has no reading by the window's first day, so it has no row and no entry.
     results.set("headline_first_readings", {
-      data: Array.from({ length: 11 }, (_, index) => ({ connection_id: connectionId(index), snapshot_date: `2026-10-${String(10 + index)}` })),
+      data: Array.from({ length: 11 }, (_, index) => ({
+        connection_id: connectionId(index),
+        snapshot_date: `2026-10-${String(10 + index)}`,
+        events_from: `2026-10-${String(10 + index)}`,
+      })),
       error: null,
     });
 

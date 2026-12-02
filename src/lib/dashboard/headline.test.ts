@@ -245,10 +245,13 @@ type HeadlineOverrides = Partial<Omit<HeadlineInput, "events">> &
     now?: Date;
     events?: Pick<HeadlineEvents, "current" | "previous">;
     firstReadings?: HeadlineEvents["firstReadings"];
+    /** Where each connection's events count from; its first reading unless its events are covered (#724). */
+    eventsFrom?: HeadlineEvents["eventsFrom"];
   }>;
 
 /** First readings default to the oldest snapshot passed in, as when the history is not truncated. */
-function headline({ events = NO_EVENTS, firstReadings: readings, kind = "week", now = NOW, ...overrides }: HeadlineOverrides) {
+function headline({ events = NO_EVENTS, firstReadings: readings, eventsFrom, kind = "week", now = NOW, ...overrides }: HeadlineOverrides) {
+  const first = readings ?? firstReadings(overrides.snapshots);
   return buildHeadline({
     windows: headlineWindows(kind, now),
     eventTypes: EVENT_TYPES,
@@ -256,7 +259,7 @@ function headline({ events = NO_EVENTS, firstReadings: readings, kind = "week", 
     revenueProviders: revenueProviderIds,
     spendProviders: spendProviderIds,
     ...overrides,
-    events: { ...events, firstReadings: readings ?? firstReadings(overrides.snapshots) },
+    events: { ...events, firstReadings: first, eventsFrom: eventsFrom ?? first },
   });
 }
 
@@ -716,6 +719,72 @@ describe("a connection too new to compare (#678)", () => {
     };
     const strip = headline({ snapshots: [allowance(supabase.id, "2026-10-21")], connections: [supabase], events: supabaseSignups, windows });
     expect(strip.signups).toMatchObject({ value: { value: 4 }, comparisonGap: { reason: "providers", names: ["Supabase"] } });
+  });
+});
+
+describe("a connection whose events are covered from before its first live reading (#724)", () => {
+  // Its first sync, today, read every event back to backfillFrom: 2026-09-04.
+  const coveredFrom = backfillFrom(NOW);
+  const fakeCounts = (signups: number, deploys: number): EventCount[] => [
+    { connection_id: fake.id, type_id: "fake.signup", events: signups },
+    { connection_id: fake.id, type_id: "fake.deploy.succeeded", events: deploys },
+  ];
+
+  it.each<[string, HeadlineWindowKind]>([
+    ["this week against the same days last week", "week"],
+    ["this month against the same days last month", "month"],
+  ])("compares signups and deploys on the day it connects: %s (acceptance)", (_name, kind) => {
+    // First read live today, so it has no first reading by either window's first day.
+    const strip = headline({
+      snapshots: [allowance(fake.id, "2026-11-05")],
+      connections: [fake],
+      kind,
+      events: { current: fakeCounts(6, 4), previous: fakeCounts(3, 4) },
+      firstReadings: new Map(),
+      eventsFrom: new Map([[fake.id, coveredFrom]]),
+    });
+    expect(strip.signups).toMatchObject({
+      value: { value: 6, comparison: { status: "change", direction: "up", percent: 100, previous: 3 } },
+      comparisonGap: null,
+    });
+    expect(strip.deploys).toMatchObject({ value: { value: 4, comparison: { status: "change", direction: "same", previous: 4 } }, comparisonGap: null });
+  });
+
+  it("keeps the date its money compares from: covering events reads no spend (boundary: spend first read this month)", () => {
+    const spend = runningTotal({ connectionId: fake.id, metricKey: "fake.spend.month", perDay: 100, from: "2026-11-01", to: "2026-11-05" });
+    const strip = headline({
+      snapshots: spend,
+      connections: [fake],
+      kind: "month",
+      events: { current: fakeCounts(2, 2), previous: fakeCounts(1, 1) },
+      firstReadings: new Map([[fake.id, "2026-11-01"]]),
+      eventsFrom: new Map([[fake.id, coveredFrom]]),
+    });
+    expect(strip.deploys).toMatchObject({ value: { value: 2, comparison: { status: "change", direction: "up", previous: 1 } }, comparisonGap: null });
+    expect(line(strip.spend.lines, "USD")?.verified).toMatchObject({ value: 500, comparison: { status: "unavailable" } });
+    expect(strip.spend.comparisonGap).toEqual({ reason: "too_new", date: "2026-12-01" });
+  });
+
+  it("says when it compares from while coverage starts inside the previous window (boundary: covered from its second day)", () => {
+    const strip = headline({
+      snapshots: [allowance(fake.id, "2026-11-02")],
+      connections: [fake],
+      events: { current: fakeCounts(2, 2), previous: fakeCounts(1, 1) },
+      eventsFrom: new Map([[fake.id, "2026-10-27"]]),
+    });
+    expect(strip.signups).toMatchObject({ value: { value: 2, comparison: { status: "unavailable" } }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
+    expect(strip.deploys).toMatchObject({ value: { value: 2, comparison: { status: "unavailable" } }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
+  });
+
+  it("keeps Supabase's date: retention covers it only from its first live day (boundary: covered from today)", () => {
+    // Read live from this week's first day, and covered from that day, as far as its auth logs went.
+    const strip = headline({
+      snapshots: [allowance(supabase.id, "2026-11-02")],
+      connections: [supabase],
+      events: { current: [{ connection_id: supabase.id, type_id: "supabase.auth.signup", events: 4 }], previous: [] },
+      eventsFrom: new Map([[supabase.id, "2026-11-02"]]),
+    });
+    expect(strip.signups).toMatchObject({ value: { value: 4 }, comparisonGap: { reason: "too_new", date: "2026-11-09" } });
   });
 });
 

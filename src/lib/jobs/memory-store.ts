@@ -134,6 +134,8 @@ export class MemoryJobStore implements JobStore {
       included: true,
       sync_cursor: null,
       first_synced_at: null,
+      events_covered_from: null,
+      events_history_legacy: false,
       created_at: this.#nowIso(),
       updated_at: this.#nowIso(),
       ...fields,
@@ -355,7 +357,14 @@ export class MemoryJobStore implements JobStore {
   async listIncludedAccounts({ workspaceId, connectionId }: ConnectionKey) {
     return this.accounts
       .filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included)
-      .map(({ id, external_id, display_name, sync_cursor, first_synced_at }) => ({ id, external_id, display_name, sync_cursor, first_synced_at }));
+      .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from }) => ({
+        id,
+        external_id,
+        display_name,
+        sync_cursor,
+        first_synced_at,
+        events_covered_from,
+      }));
   }
 
   async updateConnection(key: ConnectionKey, patch: ConnectionPatch): Promise<void> {

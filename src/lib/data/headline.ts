@@ -65,16 +65,24 @@ export async function getHeadlineSnapshots(
   };
 }
 
+/** A `headline_first_readings` row. Generated function types mark every returned column non-null. */
+type FirstReadingRow = Readonly<{
+  connection_id: string;
+  // Null for a connection whose events are covered from before the day it was first read live (#724).
+  snapshot_date: string | null;
+  events_from: string;
+}>;
+
 /**
  * Signup and deploy counts per connection and event type for both headline windows, and each
- * connection's oldest reading, for the included accounts the scope leaves in view. One
- * `headline_event_counts` call per window, each summing the daily event rollup behind one
- * membership check and returning at most one row per connection and type, and one
- * `headline_first_readings` call for every connection's oldest reading on or before the current
- * window's first day, all run together. The rollup's days are UTC days, as the windows' are, so a
- * window's count is the same as counting its events. The oldest reading is read on its own rather
- * than from the trend history, whose newest first page cap would otherwise move it forward in a
- * busy workspace. Call only after `requireWorkspace` has confirmed membership.
+ * connection's oldest reading and the day its events count from, for the included accounts the
+ * scope leaves in view. One `headline_event_counts` call per window, each summing the daily event
+ * rollup behind one membership check and returning at most one row per connection and type, and
+ * one `headline_first_readings` call for every connection's oldest reading and events start on or
+ * before the current window's first day, all run together. The rollup's days are UTC days, as the
+ * windows' are, so a window's count is the same as counting its events. The oldest reading is read
+ * on its own rather than from the trend history, whose newest first page cap would otherwise move
+ * it forward in a busy workspace. Call only after `requireWorkspace` has confirmed membership.
  */
 export async function getHeadlineEvents(
   workspaceId: string,
@@ -83,7 +91,7 @@ export async function getHeadlineEvents(
   eventTypes: HeadlineEventTypes,
 ): Promise<HeadlineEvents> {
   const { accounts } = applyScope({ ...(await getWorkspaceScope(workspaceId)), snapshots: [] }, scope);
-  if (accounts.length === 0) return { current: [], previous: [], firstReadings: new Map() };
+  if (accounts.length === 0) return { current: [], previous: [], firstReadings: new Map(), eventsFrom: new Map() };
   const accountIds = accounts.map((account) => account.id);
   const supabase = await createClient();
   const count = async (range: DateRange): Promise<EventCount[]> => {
@@ -98,15 +106,20 @@ export async function getHeadlineEvents(
     return data;
   };
   // Only "on or before the current window's first day" matters, so later readings are not read.
-  const firstReadings = async (): Promise<Map<string, string>> => {
+  const firstReadings = async (): Promise<readonly FirstReadingRow[]> => {
     const { data, error } = await supabase.rpc("headline_first_readings", {
       p_workspace_id: workspaceId,
       p_account_ids: accountIds,
       p_on_or_before: windows.current.start,
     });
     if (error) throw new Error("Failed to read the connections' first snapshots", { cause: error });
-    return new Map(data.map((row) => [row.connection_id, row.snapshot_date]));
+    return data;
   };
   const [current, previous, readings] = await Promise.all([count(windows.current), count(windows.previous), firstReadings()]);
-  return { current, previous, firstReadings: readings };
+  return {
+    current,
+    previous,
+    firstReadings: new Map(readings.flatMap((row) => (row.snapshot_date === null ? [] : [[row.connection_id, row.snapshot_date] as const]))),
+    eventsFrom: new Map(readings.map((row) => [row.connection_id, row.events_from])),
+  };
 }

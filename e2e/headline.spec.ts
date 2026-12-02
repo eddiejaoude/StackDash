@@ -293,6 +293,47 @@ async function seedBackfilledConnection(workspace: TestWorkspace): Promise<Reado
   return { comparesFrom, firstSync: isoDate(weekStart), backfillFrom: isoDate(weekStart - 62 * DAY_MS) };
 }
 
+/**
+ * The fresh connection of `seedFreshConnection`, whose first sync on this week's first day read
+ * every event back to its backfill start, 62 days before that day (#724), so its account is covered
+ * from then: one deploy on the first of the same days last week besides this week's two. Returns the
+ * Monday deploys and signups would compare from without that coverage.
+ */
+async function seedCoveredConnection(workspace: TestWorkspace): Promise<string> {
+  const comparesFrom = await seedFreshConnection(workspace);
+  const admin = adminClient();
+  const { data: account, error: accountError } = await admin
+    .from("external_accounts")
+    .select("id, connection_id")
+    .eq("workspace_id", workspace.id)
+    .single();
+  if (accountError) throw new Error(`Reading the seeded account failed (code ${accountError.code}).`);
+  const now = Date.now();
+  const today = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  const weekStart = today - ((new Date(now).getUTCDay() + 6) % 7) * DAY_MS;
+  // The first sync ran on this week's first day, as its first reading says, and the sync job wrote
+  // its backfill start once the adapter reported every event read back to it.
+  const syncedAt = new Date(Math.min(weekStart + 12 * 3_600_000, now)).toISOString();
+  const { error: coverageError } = await admin
+    .from("external_accounts")
+    .update({ first_synced_at: syncedAt, events_covered_from: isoDate(weekStart - 62 * DAY_MS) })
+    .eq("id", account.id);
+  if (coverageError) throw new Error(`Seeding the coverage failed (code ${coverageError.code}).`);
+  const { error: eventError } = await admin.from("activity_events").insert({
+    workspace_id: workspace.id,
+    connection_id: account.connection_id,
+    external_account_id: account.id,
+    provider: "fake",
+    type_id: "fake.deploy.succeeded",
+    severity: "success",
+    title: "Deployment succeeded",
+    occurred_at: new Date(weekStart - 7 * DAY_MS + 60_000).toISOString(),
+    dedupe_key: "fake.deploy.succeeded:covered:0",
+  });
+  if (eventError) throw new Error(`Seeding last week's deploy failed (code ${eventError.code}).`);
+  return comparesFrom;
+}
+
 ownerTest.describe("dashboard headline strip", () => {
   ownerTest("puts revenue against spend, signups, cost per signup, and deploys over one window", async ({ page }) => {
     const workspace = await createTestWorkspace("Dashboard headline");
@@ -448,6 +489,57 @@ ownerTest.describe("dashboard headline strip", () => {
       await expect(figure(month, "Spend")).toContainText(/(Up|Down) \d+ percent from|No change from/);
       await expect(figure(month, "Spend")).toContainText("on the same days last month");
       await expect(figure(month, "Spend")).not.toContainText("Comparison from");
+      await waitForTrends(page);
+      await expectNoAxeViolations(page);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("compares a covered connection's deploys on the day it connects (#724)", async ({ page }) => {
+    const workspace = await createTestWorkspace("Dashboard headline covered");
+    try {
+      const comparesFrom = await seedCoveredConnection(workspace);
+      await page.setViewportSize({ width: 1366, height: 900 });
+      await page.goto(`/w/${workspace.slug}/dashboard`);
+      const labels = ["Revenue", "Spend", "Revenue minus spend", "Signups", "Cost per signup", "Deploys"];
+      const week = page.getByRole("region", { name: "This week so far" });
+      await expect(week.getByRole("term")).toHaveText(labels, { useInnerText: true });
+      const figure = (strip: typeof week, label: string) => strip.getByRole("definition").nth(labels.indexOf(label));
+      if (process.env.PW_PR_EVIDENCE === "1") await week.screenshot({ path: "pr-evidence/after/headline-covered-week.png", animations: "disabled" });
+
+      // Its events are stored from 62 days back, so last week's deploy counts on the day it connected.
+      await expect(figure(week, "Deploys")).toContainText("2 deploys");
+      await expect(figure(week, "Deploys")).toContainText("Up 100 percent from 1 deploy on the same days last week");
+      await expect(figure(week, "Deploys")).not.toContainText("Comparison from");
+      // Its signups count from the same day: none last week, rather than a date to wait for.
+      await expect(figure(week, "Signups")).toContainText("Up from 0 signups on the same days last week");
+      await expect(week).not.toContainText(`Comparison from ${comparesFrom}`);
+
+      await waitForTrends(page);
+      await expectNoAxeViolations(page);
+
+      // Keyboard only: along the window choice to the strip's one explanation, then back to the
+      // month window and open it.
+      await week.getByRole("link", { name: "This week" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(week.getByRole("link", { name: "This month" })).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(week.getByRole("button", { name: "How cost per signup is worked out" })).toBeFocused();
+      await expect(week.getByRole("tooltip")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(week.getByRole("tooltip")).toBeHidden();
+      await page.keyboard.press("Shift+Tab");
+      await expect(week.getByRole("link", { name: "This month" })).toBeFocused();
+      await page.keyboard.press("Enter");
+
+      await expect(page).toHaveURL(/[?&]window=month(&|$)/);
+      const month = page.getByRole("region", { name: "This month so far" });
+      await expect(month.getByRole("link", { name: "This month" })).toHaveAttribute("aria-current", "page");
+      if (process.env.PW_PR_EVIDENCE === "1") await month.screenshot({ path: "pr-evidence/after/headline-covered-month.png", animations: "disabled" });
+      // Last week's deploy is never on the same days last month, which end weeks before it.
+      await expect(figure(month, "Deploys")).toContainText(/(Up|No change) from 0 deploys on the same days last month/);
+      await expect(figure(month, "Deploys")).not.toContainText("Comparison from");
       await waitForTrends(page);
       await expectNoAxeViolations(page);
     } finally {

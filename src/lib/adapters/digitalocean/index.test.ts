@@ -49,6 +49,8 @@ const NOW = new Date("2026-11-05T12:00:00Z");
 const TEAM = "11111111-a636-11ec-a6ac-1323bf96ef4d";
 const APP_ID = "4f6c71e2-1e90-4762-9fee-6cc4a0a9f2cf";
 const INVOICE_UUID = "22737513-0ea7-4206-8ceb-98a575af7681";
+// September's invoice, issued 2026-10-01: inside the 62 days a first sync reads (#724).
+const PREVIOUS_INVOICE_UUID = "fdabb512-6faf-443c-ba2e-665452332a9e";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Call = { url: URL; init: RequestInit | undefined };
@@ -78,6 +80,7 @@ function fakeDigitalOcean(overrides: Readonly<Record<string, Route>> = {}) {
       case "/v2/customers/my/invoices":
         return Response.json(invoicesFixture);
       case `/v2/customers/my/invoices/${INVOICE_UUID}`:
+      case `/v2/customers/my/invoices/${PREVIOUS_INVOICE_UUID}`:
         return Response.json(invoiceItemsFixture);
       case "/v2/actions":
         return Response.json(actionsFixture);
@@ -451,23 +454,35 @@ describe("sync", () => {
     expect(insights.map((call) => call.url.pathname)).toEqual([`/v2/billing/do:team:${TEAM}/insights/2026-11-02/2026-11-04`]);
     expect(daily.every((item) => item.forDate === undefined)).toBe(true);
 
-    // First sync: only the latest invoice, with its products ranked by amount.
+    // First sync: each invoice issued in the 62 days it reads (#724), September's on 2026-10-01
+    // included, with its products ranked by amount.
     const invoices = result.events.filter((event) => event.typeId === "digitalocean.invoice.issued");
+    const products = "Spaces Subscription $34.45, Kubernetes Clusters $12.34, Droplets $11.34.";
     expect(invoices).toEqual([
       {
         typeId: "digitalocean.invoice.issued",
         occurredAt: new Date("2026-11-01T00:00:00Z"),
         severity: "info",
         title: "Invoice for 2026-10 issued: $58.13",
-        body: "Spaces Subscription $34.45, Kubernetes Clusters $12.34, Droplets $11.34.",
+        body: products,
         externalAccountId: TEAM,
         dedupeKey: `invoice:${INVOICE_UUID}`,
       },
+      {
+        typeId: "digitalocean.invoice.issued",
+        occurredAt: new Date("2026-10-01T00:00:00Z"),
+        severity: "info",
+        title: "Invoice for 2026-09 issued: $23.45",
+        body: products,
+        externalAccountId: TEAM,
+        dedupeKey: `invoice:${PREVIOUS_INVOICE_UUID}`,
+      },
     ]);
 
-    // Droplet actions in the last 7 days, named from the Droplet list; a deleted Droplet keeps its
-    // id, in-progress and non-Droplet actions are skipped.
+    // Droplet actions back to 00:00 UTC on 2026-09-04, named from the Droplet list; a deleted
+    // Droplet keeps its id, in-progress and non-Droplet actions are skipped.
     expect(titles(result.events, "digitalocean.droplet.")).toEqual([
+      "Droplet 3164400 created",
       "Droplet 3164499 deleted",
       "Droplet example.com created",
       "Droplet example.com resize failed",
@@ -476,13 +491,15 @@ describe("sync", () => {
     const failed = result.events.find((event) => event.typeId === "digitalocean.droplet.action_failed");
     expect(failed).toMatchObject({ severity: "critical", occurredAt: new Date("2026-11-04T16:31:06Z"), body: "Region nyc3." });
 
-    // Deployments of the recently deployed app only; the October one is outside the window.
+    // Deployments of the app deployed in the window only; the one last deployed in January is not read.
     expect(api.callsTo(`/v2/apps/c2a93513-8d9b-4223-9d61-5e7272c81cf5/deployments`)).toHaveLength(0);
     const deployments = result.events.filter((event) => event.typeId.startsWith("digitalocean.deployment."));
     expect(deployments.map((event) => [event.dedupeKey, event.occurredAt.toISOString()]).sort()).toEqual(
       [
         ["deployment:3aa4d20e-5527-4c00-b496-601fbd22520a:started", "2026-11-05T09:10:00.000Z"],
         ["deployment:3aa4d20e-5527-4c00-b496-601fbd22520a:succeeded", "2026-11-05T09:14:00.000Z"],
+        ["deployment:7c1d2e3f-0000-4000-8000-000000000000:started", "2026-10-01T10:00:00.000Z"],
+        ["deployment:7c1d2e3f-0000-4000-8000-000000000000:succeeded", "2026-10-01T10:05:00.000Z"],
         ["deployment:7c1d2e3f-0000-4000-8000-000000000001:started", "2026-11-04T11:00:00.000Z"],
         ["deployment:7c1d2e3f-0000-4000-8000-000000000002:started", "2026-11-04T12:00:00.000Z"],
         ["deployment:7c1d2e3f-0000-4000-8000-000000000002:succeeded", "2026-11-04T12:05:00.000Z"],
@@ -502,6 +519,9 @@ describe("sync", () => {
       deployments: Date.parse("2026-11-05T10:30:00Z"),
       invoice: "2026-10",
     });
+    // Every action and deployment read back to the start.
+    expect(result.eventsCoveredFrom).toBe(backfillFrom(NOW));
+    expect(checkSyncResult(digitaloceanAdapter, TEAM, result, { now: NOW })).toEqual([]);
     // GET only, apart from nothing: sync never writes.
     expect(api.calls.every((call) => call.init?.method === "GET")).toBe(true);
   });
@@ -618,6 +638,7 @@ describe("sync", () => {
     const result = await digitaloceanAdapter.sync(syncInput, makeCtx(api.fetch).ctx);
     expectValid(result);
     expect(titles(result.events, "digitalocean.droplet.")).toEqual([
+      "Droplet 3164400 created",
       "Droplet 3164444 created",
       "Droplet 3164444 resize failed",
       "Droplet 3164445 power cycled",
@@ -660,12 +681,101 @@ describe("sync", () => {
     expect(api.calls).toHaveLength(0);
   });
 
-  it("starts over with a warning when the cursor is unreadable", async () => {
+  it("reads from the backfill start again, with a warning, when the cursor is unreadable", async () => {
     const api = fakeDigitalOcean();
     const { ctx, logger } = makeCtx(api.fetch);
     const result = await digitaloceanAdapter.sync({ ...syncInput, cursor: "{not json" }, ctx);
     expect(logger.warn).toHaveBeenCalledWith("digitalocean.sync.cursor_unreadable", { provider: "digitalocean" });
-    expect(result.events.filter((event) => event.typeId === "digitalocean.invoice.issued")).toHaveLength(1);
+    expect(result.events.filter((event) => event.typeId === "digitalocean.invoice.issued")).toHaveLength(2);
+    expect(result.eventsCoveredFrom).toBe(backfillFrom(NOW));
+  });
+
+  describe("actions and deployments from the backfill start (#724)", () => {
+    const HOUR_MS = 3_600_000;
+    const FROM = backfillFrom(NOW);
+    const iso = (at: number) => new Date(at).toISOString();
+    const later = (hours: number) => new Date(NOW.getTime() + hours * HOUR_MS);
+    const sync = (routes: Readonly<Record<string, Route>>, cursor: string | undefined, at: Date = NOW) =>
+      digitaloceanAdapter.sync({ ...syncInput, ...(cursor === undefined ? { backfillFrom: FROM } : { cursor }) }, makeCtx(fakeDigitalOcean(routes).fetch, at).ctx);
+
+    /** GET /v2/actions over finished Droplet creates started at `times`, newest first, paged as asked. */
+    function actionHistory(times: readonly number[]): Route {
+      return (url) => {
+        const sorted = [...times].sort((a, b) => b - a);
+        const perPage = Number(url.searchParams.get("per_page"));
+        const start = (Number(url.searchParams.get("page")) - 1) * perPage;
+        return Response.json({
+          actions: sorted.slice(start, start + perPage).map((at) => ({
+            id: at / 1000,
+            status: "completed",
+            type: "create",
+            started_at: iso(at),
+            completed_at: iso(at + 30_000),
+            resource_id: 3164444,
+            resource_type: "droplet",
+            region_slug: "nyc3",
+          })),
+          links: start + perPage < sorted.length ? { pages: { next: `https://api.digitalocean.com/v2/actions?page=${start / perPage + 2}` } } : {},
+        });
+      };
+    }
+    const created = (events: readonly ActivityEvent[]) => events.filter((event) => event.typeId === "digitalocean.droplet.created").map((event) => event.dedupeKey);
+
+    it("keeps actions cut at the page cap uncovered, then is covered once a later sync reads them back to the start", async () => {
+      // 1,100 actions an hour apart: five pages of 200 hold 1,000.
+      const times = Array.from({ length: 1_100 }, (_, index) => NOW.getTime() - (index + 1) * HOUR_MS);
+      const first = await sync({ "/v2/actions": actionHistory(times) }, undefined);
+      expect(first.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(first.cursor ?? "")).toMatchObject({ backfill: { from: FROM, actions: 6 } });
+
+      const api = fakeDigitalOcean({ "/v2/actions": actionHistory(times) });
+      const second = await digitaloceanAdapter.sync({ ...syncInput, cursor: first.cursor ?? "" }, makeCtx(api.fetch, later(1)).ctx);
+      // The newest page, which reaches back past the cursor, then the backfill from page 6.
+      expect(api.callsTo("/v2/actions").map((call) => call.url.searchParams.get("page"))).toEqual(["1", "6"]);
+      expect(second.eventsCoveredFrom).toBe(FROM);
+      expect(JSON.parse(second.cursor ?? "")).not.toHaveProperty("backfill");
+      expect(checkSyncResult(digitaloceanAdapter, TEAM, second, { now: later(1) })).toEqual([]);
+      expect(new Set([...created(first.events), ...created(second.events)]).size).toBe(1_100);
+    });
+
+    it("reads the apps the app cap left on a later sync, and is covered once every app reached the start (boundary: 30 apps)", async () => {
+      const apps = Array.from({ length: 30 }, (_, index) => ({
+        id: `00000000-0000-4000-8000-0000000000${String(index).padStart(2, "0")}`,
+        at: NOW.getTime() - (index + 1) * HOUR_MS,
+      }));
+      const routes: Record<string, Route> = {
+        "/v2/apps": () => Response.json({ apps: apps.map(({ id, at }) => ({ id, spec: { name: `app-${id.slice(-2)}` }, last_deployment_created_at: iso(at) })), links: {} }),
+      };
+      for (const { id, at } of apps) {
+        routes[`/v2/apps/${id}/deployments`] = () =>
+          Response.json({
+            deployments: [{ id: `dep-${id.slice(-2)}`, phase: "ACTIVE", created_at: iso(at), updated_at: iso(at + 60_000), phase_last_updated_at: iso(at + 60_000) }],
+            links: {},
+          });
+      }
+      const first = await sync(routes, undefined);
+      // Twenty-five apps, most recently deployed first, fill the pages; the five oldest wait.
+      expect(first.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(first.cursor ?? "").backfill).toEqual({ from: FROM, apps: Object.fromEntries(apps.slice(25).map(({ id }) => [id, 1])) });
+
+      const second = await sync(routes, first.cursor, later(1));
+      expect(second.eventsCoveredFrom).toBe(FROM);
+      const started = [...first.events, ...second.events].filter((event) => event.typeId === "digitalocean.deployment.started");
+      expect(new Set(started.map((event) => event.dedupeKey)).size).toBe(30);
+    });
+
+    it("holds the backfill while actions are refused, and is covered once they can be read (boundary)", async () => {
+      const first = await sync({ "/v2/actions": forbidden }, undefined);
+      expect(first.partialErrors?.flatMap((error) => error.missingScopes)).toEqual(["actions:read"]);
+      expect(first.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(first.cursor ?? "").backfill).toEqual({ from: FROM });
+
+      const api = fakeDigitalOcean();
+      const second = await digitaloceanAdapter.sync({ ...syncInput, cursor: first.cursor ?? "" }, makeCtx(api.fetch, later(1)).ctx);
+      // Never read before, the actions are read back to the backfill start.
+      expect(titles(second.events, "digitalocean.droplet.created")).toContain("Droplet 3164400 created");
+      expect(second.eventsCoveredFrom).toBe(FROM);
+    });
   });
 
   it("rejects negative month-to-date usage as invalid_response", async () => {

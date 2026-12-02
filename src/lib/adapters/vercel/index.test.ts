@@ -13,7 +13,7 @@ import {
   RateLimitedError,
 } from "../errors";
 import { validateAdapterEvents } from "../events";
-import { backfillFrom } from "../backfill";
+import { backfillFrom, utcDayStartMs } from "../backfill";
 import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "../harness";
 import { validateAdapterMetrics, type AdapterMetric } from "../metrics";
 import { declaredEventTypes, declaredProjectedSpend, declaredSignupDailyTotals, revenueProviderIds, spendProviderIds } from "../registry";
@@ -68,6 +68,9 @@ const TEAM_ID = "team_LLHUOMOoDlqOp8wPE4kFo9pE";
 const USER_ID = "2tUzTmv4ljvFVHifEf9TGdpH";
 const CONFIGURATION_ID = "icfg_6uKSUQ359QCbPfECTAY9murE";
 const HOUR_MS = 60 * 60 * 1000;
+// Where a sync with no cursor reads deployments from: 00:00 UTC, 62 days before NOW (#724).
+const EVENTS_FROM = backfillFrom(NOW);
+const EVENTS_SINCE = String(utcDayStartMs(EVENTS_FROM));
 
 type Call = { url: URL; init: RequestInit | undefined };
 type Route = (url: URL) => Response;
@@ -400,11 +403,14 @@ describe("vercelAdapter.sync", () => {
     }
     expect(result.cursor).toBe("1793444400000");
     expect(result.partialErrors).toBeUndefined();
+    // A sync with no cursor read from the backfill start and reached it: covered from that day.
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { now: NOW })).toEqual([]);
 
     const deploymentCalls = api.callsTo("/v7/deployments");
     expect(deploymentCalls.map((call) => Object.fromEntries(call.url.searchParams))).toEqual([
-      { since: String(NOW.getTime() - 7 * 24 * HOUR_MS), limit: "100", teamId: TEAM_ID },
-      { since: String(NOW.getTime() - 7 * 24 * HOUR_MS), limit: "100", until: "1793440799999", teamId: TEAM_ID },
+      { since: EVENTS_SINCE, limit: "100", teamId: TEAM_ID },
+      { since: EVENTS_SINCE, limit: "100", until: "1793440799999", teamId: TEAM_ID },
     ]);
     const [billingCall] = api.callsTo("/v1/billing/charges");
     expect(Object.fromEntries(billingCall?.url.searchParams ?? [])).toEqual({
@@ -440,9 +446,11 @@ describe("vercelAdapter.sync", () => {
     expect(second.events.map((event) => event.dedupeKey)).toEqual(first.events.map((event) => event.dedupeKey));
     expect(second.metrics.map((metric) => metric.metricKey)).toEqual(first.metrics.map((metric) => metric.metricKey));
     expect(second.cursor).toBe(first.cursor);
-    // The second sync reads from the cursor minus the one hour overlap, not the first-sync lookback.
+    // The second sync reads from the cursor minus the one hour overlap, not the backfill start, and
+    // reports no coverage: the first sync already did.
     const secondSyncFirstPage = api.callsTo("/v7/deployments")[2];
     expect(secondSyncFirstPage?.url.searchParams.get("since")).toBe(String(1793444400000 - HOUR_MS));
+    expect(second.eventsCoveredFrom).toBeUndefined();
   });
 
   it("returns zero spend, no events, and no cursor for empty lists on the first sync", async () => {
@@ -472,7 +480,7 @@ describe("vercelAdapter.sync", () => {
     expect(result.cursor).toBe("1793444400000");
   });
 
-  it(`stops at the pagination cap of ${MAX_DEPLOYMENT_PAGES} pages and reports the cursor`, async () => {
+  it(`stops at the pagination cap of ${MAX_DEPLOYMENT_PAGES} pages and keeps where it stopped in the cursor`, async () => {
     let page = 0;
     const api = fakeVercel({
       "/v7/deployments": () => {
@@ -490,7 +498,12 @@ describe("vercelAdapter.sync", () => {
 
     expect(api.callsTo("/v7/deployments")).toHaveLength(MAX_DEPLOYMENT_PAGES);
     expect(result.events).toHaveLength(MAX_DEPLOYMENT_PAGES);
-    expect(result.cursor).toBe(String(1793444400000 - 1000));
+    expect(JSON.parse(result.cursor ?? "")).toEqual({
+      v: 2,
+      latest: 1793444400000 - 1000,
+      backfill: { from: EVENTS_FROM, until: 1793444400000 - MAX_DEPLOYMENT_PAGES * 1000 - 1 },
+    });
+    expect(result.eventsCoveredFrom).toBeUndefined();
     expect(logger.warn).toHaveBeenCalledWith("vercel.deployments.page_cap_reached", { pages: MAX_DEPLOYMENT_PAGES });
   });
 
@@ -638,15 +651,14 @@ describe("vercelAdapter.sync", () => {
     expect(amounts(result.metrics)["vercel.spend.usage"]).toBe(1);
   });
 
-  it("ignores a malformed cursor and falls back to the first-sync lookback", async () => {
+  it("ignores a malformed cursor and reads again from the backfill start", async () => {
     const api = fakeVercel();
     const { ctx, logger } = makeCtx(api.fetch);
 
-    await vercelAdapter.sync({ ...teamSync, cursor: "not-a-timestamp" }, ctx);
+    const result = await vercelAdapter.sync({ ...teamSync, cursor: "not-a-timestamp" }, ctx);
 
-    expect(api.callsTo("/v7/deployments")[0]?.url.searchParams.get("since")).toBe(
-      String(NOW.getTime() - 7 * 24 * HOUR_MS),
-    );
+    expect(api.callsTo("/v7/deployments")[0]?.url.searchParams.get("since")).toBe(EVENTS_SINCE);
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
     expect(logger.warn).toHaveBeenCalledWith("vercel.deployments.cursor_ignored", expect.any(Object));
   });
 
@@ -655,6 +667,129 @@ describe("vercelAdapter.sync", () => {
     await expect(vercelAdapter.sync({ ...teamSync, externalAccountId: "team_other" }, ctx)).rejects.toThrow(
       /does not cover/,
     );
+  });
+});
+
+describe("vercelAdapter.sync: deployments from the backfill start (#724)", () => {
+  /**
+   * GET /v7/deployments over deployments created at `times`, newest first, paged the way the
+   * fixtures show Vercel paging: `since` and `until` both inclusive, and `next` one millisecond
+   * before the oldest deployment on the page while older ones match.
+   */
+  function history(times: () => readonly number[]): Route {
+    return (url) => {
+      const since = Number(url.searchParams.get("since"));
+      const until = Number(url.searchParams.get("until") ?? Number.POSITIVE_INFINITY);
+      const limit = Number(url.searchParams.get("limit"));
+      const matching = times()
+        .filter((at) => at >= since && at <= until)
+        .sort((a, b) => b - a);
+      const page = matching.slice(0, limit);
+      const oldest = page.at(-1);
+      return Response.json({
+        deployments: page.map((at) => ({ uid: `dpl_${at}`, name: "docs", readyState: "READY", created: at, ready: at })),
+        pagination: { next: matching.length > limit && oldest !== undefined ? oldest - 1 : null },
+      });
+    };
+  }
+
+  /** `count` deployments an hour apart, the newest an hour before `newest`. */
+  function hourly(count: number, newest: number): number[] {
+    return Array.from({ length: count }, (_, index) => newest - (index + 1) * HOUR_MS);
+  }
+
+  /** An account's first sync (no cursor), with its `backfillFrom` as the job passes it, or a later one. */
+  function syncAt(at: Date, fetch: FetchLike, cursor: string | undefined) {
+    const { ctx } = makeCtx(fetch);
+    return vercelAdapter.sync({ ...teamSync, ...(cursor === undefined ? { backfillFrom: EVENTS_FROM } : { cursor }) }, { ...ctx, now: () => at });
+  }
+
+  it("reads every deployment from 00:00 UTC on backfillFrom on an account's first sync and is covered from that day", async () => {
+    // One on the backfill start's first millisecond, one a millisecond before it, which is not asked for.
+    const times = [utcDayStartMs(EVENTS_FROM), utcDayStartMs(EVENTS_FROM) - 1, NOW.getTime() - HOUR_MS];
+    const api = fakeVercel({ "/v7/deployments": history(() => times) });
+
+    const result = await syncAt(NOW, api.fetch, undefined);
+
+    expect(api.callsTo("/v7/deployments").map((call) => call.url.searchParams.get("since"))).toEqual([EVENTS_SINCE]);
+    expect(result.events.map((event) => event.occurredAt.getTime())).toEqual([NOW.getTime() - HOUR_MS, utcDayStartMs(EVENTS_FROM)]);
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(result.cursor).toBe(String(NOW.getTime() - HOUR_MS));
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { backfillFrom: EVENTS_FROM, now: NOW })).toEqual([]);
+  });
+
+  it("keeps a capped first sync uncovered, then is covered once a later sync reads back to the start", async () => {
+    // 1,450 deployments an hour apart: 1,000 fit the first sync's ten pages of 100.
+    const times = hourly(1_450, NOW.getTime());
+    const api = fakeVercel({ "/v7/deployments": history(() => times) });
+
+    const first = await syncAt(NOW, api.fetch, undefined);
+    expect(first.events).toHaveLength(1_000);
+    expect(first.eventsCoveredFrom).toBeUndefined();
+    const oldestRead = NOW.getTime() - 1_000 * HOUR_MS;
+    expect(JSON.parse(first.cursor ?? "")).toEqual({ v: 2, latest: NOW.getTime() - HOUR_MS, backfill: { from: EVENTS_FROM, until: oldestRead - 1 } });
+
+    // An hour later one new deployment: the sync reads it first, then the backfill in the pages left.
+    const later = new Date(NOW.getTime() + HOUR_MS);
+    times.push(later.getTime() - 60_000);
+    const calls = api.callsTo("/v7/deployments").length;
+    const second = await syncAt(later, api.fetch, first.cursor);
+    expect(api.callsTo("/v7/deployments").slice(calls).map((call) => [call.url.searchParams.get("since"), call.url.searchParams.get("until")])).toEqual([
+      [String(NOW.getTime() - 2 * HOUR_MS), null],
+      [EVENTS_SINCE, String(oldestRead - 1)],
+      ...Array.from({ length: 4 }, (_, page) => [EVENTS_SINCE, String(oldestRead - (page + 1) * 100 * HOUR_MS - 1)]),
+    ]);
+    expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(second.cursor).toBe(String(later.getTime() - 60_000));
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, second, { now: later })).toEqual([]);
+    // Every deployment from the backfill start is stored once between the two syncs.
+    const read = new Set([...first.events, ...second.events].map((event) => event.dedupeKey));
+    expect(read.size).toBe(times.filter((at) => at >= utcDayStartMs(EVENTS_FROM)).length);
+  });
+
+  it("stays uncovered while a later sync still stops at the cap (boundary: 1,000 + 900 of 2,000)", async () => {
+    const times = hourly(1_400, NOW.getTime()).flatMap((at) => [at, at - 1]).slice(0, 2_000);
+    const api = fakeVercel({ "/v7/deployments": history(() => times) });
+
+    const first = await syncAt(NOW, api.fetch, undefined);
+    const second = await syncAt(new Date(NOW.getTime() + HOUR_MS), api.fetch, first.cursor);
+    expect(second.events.length).toBeGreaterThanOrEqual(900);
+    expect(second.eventsCoveredFrom).toBeUndefined();
+    expect(JSON.parse(second.cursor ?? "")).toMatchObject({ v: 2, backfill: { from: EVENTS_FROM } });
+    const third = await syncAt(new Date(NOW.getTime() + 2 * HOUR_MS), api.fetch, second.cursor);
+    expect(third.eventsCoveredFrom).toBe(EVENTS_FROM);
+    expect(new Set([...first.events, ...second.events, ...third.events].map((event) => event.dedupeKey)).size).toBe(2_000);
+  });
+
+  it("goes on from where newer deployments stopped when they fill every page (boundary: the read from the cursor capped)", async () => {
+    const times = hourly(1_100, NOW.getTime());
+    const api = fakeVercel({ "/v7/deployments": history(() => times) });
+    const first = await syncAt(NOW, api.fetch, undefined);
+
+    // 1,050 deployments in the hours the second sync reads from its cursor: more than every page holds.
+    const burstFrom = NOW.getTime() - 2 * HOUR_MS;
+    times.push(...Array.from({ length: 1_050 }, (_, index) => burstFrom + 1 + index * 10_000));
+    const second = await syncAt(new Date(NOW.getTime() + HOUR_MS), api.fetch, first.cursor);
+    expect(second.eventsCoveredFrom).toBeUndefined();
+    // The backfill goes on from that read's 1,000th deployment, not from where the first sync stopped.
+    const fromCursor = times.filter((at) => at >= burstFrom).sort((a, b) => b - a);
+    expect(JSON.parse(second.cursor ?? "")).toEqual({
+      v: 2,
+      latest: fromCursor[0],
+      backfill: { from: EVENTS_FROM, until: (fromCursor[999] ?? 0) - 1 },
+    });
+
+    const read = new Set([...first.events, ...second.events].map((event) => event.dedupeKey));
+    let { cursor } = second;
+    let coveredFrom: string | undefined;
+    for (let hour = 2; coveredFrom === undefined && hour < 6; hour += 1) {
+      const next = await syncAt(new Date(NOW.getTime() + hour * HOUR_MS), api.fetch, cursor);
+      for (const event of next.events) read.add(event.dedupeKey);
+      cursor = next.cursor;
+      coveredFrom = next.eventsCoveredFrom;
+    }
+    expect(coveredFrom).toBe(EVENTS_FROM);
+    expect(read.size).toBe(times.length);
   });
 });
 
@@ -762,7 +897,12 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
       buildHeadline({
         snapshots,
         connections: [connection],
-        events: { current: [], previous: [], firstReadings: new Map([[connection.id, "2026-10-31"]]) },
+        events: {
+          current: [],
+          previous: [],
+          firstReadings: new Map([[connection.id, "2026-10-31"]]),
+          eventsFrom: new Map([[connection.id, "2026-10-31"]]),
+        },
         eventTypes: headlineEventTypes(declaredEventTypes, declaredSignupDailyTotals),
         projectedSpend: declaredProjectedSpend,
         revenueProviders: revenueProviderIds,
@@ -1069,7 +1209,7 @@ describe("vercelAdapter webhooks", () => {
   it("keeps a failure stored from the delivery and adds the error code once the next poll reads it (#499)", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-vercel", workspace_id: "ws-vercel" };
-    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null };
+    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null, events_covered_from: null };
     const outcome = parsed(JSON.stringify(webhookDeploymentError));
     if (outcome.kind !== "events") throw new Error("the delivery maps to no events");
     // Written as the webhook job writes a delivery's events (src/lib/jobs/webhook-delivery.ts).

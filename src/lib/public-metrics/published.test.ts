@@ -22,7 +22,17 @@ function stars(daysAgo: number, value: number): SnapshotPoint {
 }
 
 const store = new MemoryMetricStore(
-  [{ accountId: "acct-1", provider: "github", connectionCreatedAt: new Date("2026-01-01T00:00:00Z"), lastSyncedAt: AS_OF, simulated: false }],
+  [
+    {
+      accountId: "acct-1",
+      provider: "github",
+      connectionCreatedAt: new Date("2026-01-01T00:00:00Z"),
+      eventsHistoryLegacy: true,
+      eventsCoveredFrom: null,
+      lastSyncedAt: AS_OF,
+      simulated: false,
+    },
+  ],
   [stars(0, 1290), stars(1, 1204), stars(2, 1180)],
   [],
 );

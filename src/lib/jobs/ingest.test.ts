@@ -218,6 +218,7 @@ describe("ingestSyncResult events", () => {
     display_name: account.display_name,
     sync_cursor: null,
     first_synced_at: null,
+    events_covered_from: null,
   };
 
   function failure(body: string | undefined, overrides: Partial<ActivityEvent> = {}): ActivityEvent {
@@ -393,11 +394,44 @@ describe("ingestSyncResult events", () => {
 
     expect(updates).toEqual([{ sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() }]);
   });
+
+  it("records events_covered_from once, in the update that stores the cursor, and never moves it (#724)", async () => {
+    const store = new MemoryJobStore(() => retrievedAt);
+    const stored = store.addAccount({ workspace_id: connection.workspace_id, connection_id: connection.id, external_id: "fake-acct-1" });
+    const updates: unknown[] = [];
+    const update = store.updateAccount.bind(store);
+    store.updateAccount = (workspaceId, externalAccountId, patch) => {
+      updates.push(patch);
+      return update(workspaceId, externalAccountId, patch);
+    };
+    const sync = (syncedAt: Date, cursor: string, eventsCoveredFrom: string | undefined) =>
+      ingestSyncResult({ store, provider: "fake", connection, account: { ...stored }, metrics: [], events: [], cursor, syncedAt, eventsCoveredFrom });
+
+    // A first sync that stopped at a page cap: no coverage yet.
+    await sync(retrievedAt, "catching-up", undefined);
+    // The sync that caught up reports the first sync's backfill start.
+    await sync(new Date("2026-11-01T01:30:00.000Z"), "caught-up", "2026-08-31");
+    // A later report, such as a read started again after an unreadable cursor, changes nothing.
+    await sync(new Date("2026-11-01T02:30:00.000Z"), "caught-up", "2026-09-01");
+
+    expect(updates).toEqual([
+      { sync_cursor: "catching-up", first_synced_at: retrievedAt.toISOString() },
+      { sync_cursor: "caught-up", events_covered_from: "2026-08-31" },
+    ]);
+    expect(stored).toMatchObject({ sync_cursor: "caught-up", events_covered_from: "2026-08-31" });
+  });
 });
 
 describe("ingestSyncResult: finished days on every sync", () => {
   // An account synced before, so its syncs are later syncs, which state only finished days.
-  const syncAccount = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null, first_synced_at: "2026-10-01T00:00:00.000Z" };
+  const syncAccount = {
+    id: account.id,
+    external_id: "fake-acct-1",
+    display_name: account.display_name,
+    sync_cursor: null,
+    first_synced_at: "2026-10-01T00:00:00.000Z",
+    events_covered_from: null,
+  };
   const DAY_MS = 86_400_000;
 
   // One finished UTC day of spend read at `at`, as GitHub's daily spend per product: over `day`,
@@ -465,7 +499,7 @@ describe("ingestSyncResult: finished days on every sync", () => {
 });
 
 describe("ingestSyncResult: snapshot order (#711)", () => {
-  const firstSync = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null, first_synced_at: null };
+  const firstSync = { id: account.id, external_id: "fake-acct-1", display_name: account.display_name, sync_cursor: null, first_synced_at: null, events_covered_from: null };
 
   function stars(value: number, forDate?: string): AdapterMetric {
     return {

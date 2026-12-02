@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Achievement } from "../achievements";
+import { eventsBackfillFrom, utcDayStartMs } from "../backfill";
 import {
   AuthRevokedError,
   fetchJson,
@@ -74,8 +75,6 @@ const CODE_VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
 // instead of one sync running without bound.
 const EVENT_PAGE_SIZE = 50;
 export const MAX_EVENT_PAGES = 5;
-// The first sync reads this far back, so a new connection shows recent activity, not all history.
-export const EVENT_BACKFILL_DAYS = 7;
 const DAY_MS = 86_400_000;
 const TITLE_NAME_MAX = 120;
 
@@ -422,18 +421,32 @@ export function revenueMetrics(summary: PaymentsSummaryResponse, externalAccount
 
 /* Events --------------------------------------------------------------------------------------- */
 
-const CursorSchema = z.strictObject({ v: z.literal(1), since: z.iso.datetime() });
+/**
+ * `since` is where the next event read starts. `backfill` is there while the account's first read,
+ * from 00:00 UTC on `backfill.from` (`SyncInput.backfillFrom`, #724), is still catching up: once a
+ * read gets to the newest event, every event since that day is stored, so the sync reports the day
+ * as `eventsCoveredFrom` and drops it.
+ */
+const CursorSchema = z.strictObject({
+  v: z.literal(1),
+  since: z.iso.datetime(),
+  backfill: z.strictObject({ from: z.iso.date() }).optional(),
+});
+type Cursor = z.infer<typeof CursorSchema>;
 
 /**
- * When the next event read starts. `created_since` is inclusive, so the newest event read is read
+ * The cursor the sync goes on from. `created_since` is inclusive, so the newest event read is read
  * again next time and its dedupe key keeps it from being stored twice: two events in the same
  * millisecond can never fall between two syncs. An unreadable cursor is our own value come back
- * wrong, so it is logged and the read starts over from the backfill window instead of failing every
- * future sync.
+ * wrong, so it is logged and the read starts over from the backfill start, as on a first sync,
+ * instead of failing every future sync.
  */
-function readCursor(cursor: string | undefined, ctx: OAuthContext, now: Date): Date {
-  const backfill = new Date(now.getTime() - EVENT_BACKFILL_DAYS * DAY_MS);
-  if (cursor === undefined) return backfill;
+function readCursor(cursor: string | undefined, backfillFrom: string | undefined, ctx: OAuthContext, now: Date): Cursor {
+  const start = (): Cursor => {
+    const from = eventsBackfillFrom(backfillFrom, now);
+    return { v: 1, since: new Date(utcDayStartMs(from)).toISOString(), backfill: { from } };
+  };
+  if (cursor === undefined) return start();
   let raw: unknown;
   try {
     raw = JSON.parse(cursor);
@@ -441,15 +454,9 @@ function readCursor(cursor: string | undefined, ctx: OAuthContext, now: Date): D
     if (!(error instanceof SyntaxError)) throw error;
   }
   const parsed = CursorSchema.safeParse(raw);
-  if (!parsed.success) {
-    ctx.logger.warn("example.sync.cursor_unreadable", { provider: "example" });
-    return backfill;
-  }
-  return new Date(parsed.data.since);
-}
-
-function writeCursor(since: Date): string {
-  return JSON.stringify({ v: 1, since: since.toISOString() });
+  if (parsed.success) return parsed.data;
+  ctx.logger.warn("example.sync.cursor_unreadable", { provider: "example" });
+  return start();
 }
 
 type EventRead = { events: ProviderEvent[]; complete: boolean };
@@ -697,7 +704,7 @@ export const exampleAdapter: ProviderAdapter<"example"> = {
   },
 
   // Reads run one after another: Example Cloud's rate limit is per token, and a sync is not urgent.
-  async sync({ credential, externalAccountId, cursor }, ctx): Promise<SyncResult> {
+  async sync({ credential, externalAccountId, cursor, backfillFrom }, ctx): Promise<SyncResult> {
     const retrievedAt = ctx.now();
     const partialErrors: PermissionMissingError[] = [];
 
@@ -719,11 +726,15 @@ export const exampleAdapter: ProviderAdapter<"example"> = {
     if (payments.ok) metrics.push(...revenueMetrics(payments.value, externalAccountId, retrievedAt));
     else partialErrors.push(payments.gap);
 
-    const since = readCursor(cursor, ctx, retrievedAt);
+    // An account's first sync reads events back to its backfill start (`SyncInput.backfillFrom`,
+    // 62 days), oldest first, so a read the page cap stops goes on from the newest event it read.
+    const position = readCursor(cursor, backfillFrom, ctx, retrievedAt);
+    const since = new Date(position.since);
     const read = await optional(EXAMPLE_SCOPES.events, "events", () => readEvents(ctx, credential, externalAccountId, since));
     let events: ActivityEvent[] = [];
     // An unreadable event stream keeps the previous cursor, so the next sync reads the same window.
     let nextCursor = cursor;
+    let coveredFrom: string | undefined;
     if (read.ok) {
       if (!read.value.complete) {
         ctx.logger.warn("example.sync.event_page_cap", { provider: "example", maxPages: MAX_EVENT_PAGES });
@@ -731,7 +742,12 @@ export const exampleAdapter: ProviderAdapter<"example"> = {
       events = toActivityEvents(read.value.events, externalAccountId);
       // Oldest first, so after a capped read the newest event read is where the next sync goes on.
       const newest = read.value.events.at(-1)?.created_at;
-      nextCursor = writeCursor(newest === undefined || newest.getTime() < since.getTime() ? since : newest);
+      const next: Cursor = { v: 1, since: (newest === undefined || newest.getTime() < since.getTime() ? since : newest).toISOString() };
+      // A complete read has every event since the backfill start; a capped one keeps the day until
+      // a later read gets there.
+      if (position.backfill !== undefined && read.value.complete) coveredFrom = position.backfill.from;
+      else if (position.backfill !== undefined) next.backfill = position.backfill;
+      nextCursor = JSON.stringify(next);
     } else {
       partialErrors.push(read.gap);
     }
@@ -740,6 +756,7 @@ export const exampleAdapter: ProviderAdapter<"example"> = {
       metrics,
       events,
       ...(nextCursor === undefined ? {} : { cursor: nextCursor }),
+      ...(coveredFrom === undefined ? {} : { eventsCoveredFrom: coveredFrom }),
       ...(partialErrors.length === 0 ? {} : { partialErrors }),
     };
   },

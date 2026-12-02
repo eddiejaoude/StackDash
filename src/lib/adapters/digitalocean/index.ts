@@ -3,7 +3,7 @@ import { formatMoney } from "@/lib/format";
 import { addDecimals, InvalidDecimalError, toMinorUnits, type Decimal } from "@/lib/money";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
-import { BACKFILL_DAYS } from "../backfill";
+import { BACKFILL_DAYS, eventsBackfillFrom, utcDayStartMs } from "../backfill";
 import { AuthRevokedError, fetchJson, InvalidResponseError, PermissionMissingError, readOAuthErrorCode } from "../errors";
 import { titleWithAmount, type ActivityEvent, type EventSeverity, type EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
@@ -68,15 +68,16 @@ const CURRENCY = "USD";
 const PAGE_SIZE = 200;
 // Bounded sync: at most this many pages of any one list per run (1,000 items at 200 a page).
 export const MAX_PAGES = 5;
-// A first sync emits only the latest invoice; a later one at most this many new ones.
+// A first sync announces every invoice issued in the days its events are read from; a later one
+// at most this many new ones.
 export const MAX_NEW_INVOICES = 3;
 // Daily SKU metrics per day, largest first; the rest are logged as skipped.
 export const MAX_SKU_METRICS = 50;
-// Apps whose deployments are read in one sync, most recently deployed first.
+// App deployment pages read in one sync, one per app most recently deployed first, and any left
+// to a first sync's backfill (#724) on the apps it has not read back to its start.
 export const MAX_APPS_WITH_DEPLOYMENTS = 25;
 const DEPLOYMENTS_PAGE_SIZE = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const FIRST_SYNC_LOOKBACK_MS = 7 * DAY_MS;
 // Re-read an hour before the cursor so an action or deployment still running at the last poll is
 // seen again once it finishes. Dedupe keys make the re-read idempotent.
 const OVERLAP_MS = 60 * 60 * 1000;
@@ -269,15 +270,25 @@ function isDropletActionType(type: string): type is DropletActionType {
 
 /**
  * Opaque to the sync runner. `actions` and `deployments` are the latest `started_at` and
- * `created_at` seen, in Unix milliseconds; `invoice` is the latest invoice month seen.
+ * `created_at` seen, in Unix milliseconds; `invoice` is the latest invoice month seen. `backfill`
+ * is there while the team's first read back to 00:00 UTC on `backfill.from` (#724) that stopped at
+ * a cap catches up: the page of the action list it goes on from, and of each app's deployments.
  */
 const CursorSchema = z.strictObject({
   v: z.literal(1),
   actions: z.int().nonnegative().optional(),
   deployments: z.int().nonnegative().optional(),
   invoice: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
+  backfill: z
+    .strictObject({
+      from: z.iso.date(),
+      actions: z.int().positive().optional(),
+      apps: z.record(z.string(), z.int().positive()).optional(),
+    })
+    .optional(),
 });
 type Cursor = z.infer<typeof CursorSchema>;
+type Backfill = NonNullable<Cursor["backfill"]>;
 
 // Team ids are UUIDs in the OAuth documentation and 40 hex characters in the account example; both
 // fit here, and nothing else reaches a URL path.
@@ -448,7 +459,10 @@ async function readOrGap<T>(
   }
 }
 
-/** Reads up to MAX_PAGES pages of a list, following `links.pages.next` by page number. */
+/**
+ * Reads up to `maxPages` pages of a list from `firstPage`, following `links.pages.next` by page
+ * number. `complete` is false when the pages ran out before the list or `shouldStop` did.
+ */
 async function readPages<T extends { links?: PageLinks }>(
   ctx: OAuthContext,
   credential: OAuthCredential,
@@ -456,9 +470,10 @@ async function readPages<T extends { links?: PageLinks }>(
   schema: z.ZodType<T>,
   perPage: number,
   shouldStop: (page: T) => boolean = () => false,
+  { firstPage = 1, maxPages = MAX_PAGES }: Readonly<{ firstPage?: number; maxPages?: number }> = {},
 ): Promise<{ pages: T[]; complete: boolean }> {
   const pages: T[] = [];
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
+  for (let page = firstPage; page < firstPage + maxPages; page += 1) {
     const body = await apiGet(ctx, credential, apiUrl(path, { page: String(page), per_page: String(perPage) }), schema);
     pages.push(body);
     if (body.links?.pages?.next === undefined || shouldStop(body)) return { pages, complete: true };
@@ -805,6 +820,7 @@ async function syncInvoices(
   externalAccountId: string,
   previous: string | undefined,
   now: Date,
+  start: number,
 ): Promise<{ metrics: AdapterMetric[]; events: ActivityEvent[]; latest: string | undefined }> {
   // Order is undocumented, so the first page is sorted here rather than trusted (page, Unverified).
   const body = await apiGet(
@@ -820,10 +836,12 @@ async function syncInvoices(
   if (newest === undefined) return { metrics: [], events: [], latest: previous };
 
   const metric = invoiceMetric(newest, externalAccountId, now);
-  // The first sync announces only the latest invoice instead of replaying the whole history. A later
-  // one announces the newest MAX_NEW_INVOICES unannounced invoices; the cursor then moves past any
-  // older ones, so they are logged rather than silently never announced.
-  let fresh = [newest];
+  // The first read announces the invoices issued (dated the 1st of the month after) since `start`,
+  // the day the team's events are read from (#724), instead of replaying the whole history: at
+  // most MAX_NEW_INVOICES, since 62 days hold no more first days of a month. A later read announces
+  // the newest MAX_NEW_INVOICES unannounced invoices; the cursor then moves past any older ones, so
+  // they are logged rather than silently never announced.
+  let fresh = invoices.filter((invoice) => nextMonthStart(periodStart(invoice.invoice_period)).getTime() >= start).slice(0, MAX_NEW_INVOICES);
   if (previous !== undefined) {
     const unannounced = invoices.filter((invoice) => periodStart(invoice.invoice_period) > periodStart(previous));
     fresh = unannounced.slice(0, MAX_NEW_INVOICES);
@@ -884,32 +902,63 @@ async function dropletNames(
   return new Map(pages.flatMap((page) => page.droplets.map((droplet) => [droplet.id, droplet.name] as const)));
 }
 
+/**
+ * A first read of a part goes back to `start`, a later one to an hour before its cursor. While a
+ * backfill is pending (#724), `backfill.floor` is its start and the part's own place in it.
+ */
+type PartBackfill<Place> = Readonly<{ floor: number; place: Place }> | undefined;
+
 async function syncDropletActions(
   ctx: OAuthContext,
   credential: OAuthCredential,
   externalAccountId: string,
   previous: number | undefined,
+  start: number,
+  backfill: PartBackfill<number | undefined>,
   gaps: PermissionMissingError[],
-): Promise<{ events: ActivityEvent[]; latest: number | undefined }> {
-  const since = previous === undefined ? ctx.now().getTime() - FIRST_SYNC_LOOKBACK_MS : previous - OVERLAP_MS;
+): Promise<{ events: ActivityEvent[]; latest: number | undefined; pending: number | undefined }> {
+  const since = previous === undefined ? start : previous - OVERLAP_MS;
   // Read newest first until a page reaches back past `since`. That the list is newest first is
   // undocumented (page, Unverified).
-  const { pages, complete } = await readPages(ctx, credential, "/v2/actions", ActionsSchema, PAGE_SIZE, (page) =>
-    page.actions.some((action) => action.started_at.getTime() < since),
-  );
-  if (!complete) ctx.logger.warn("digitalocean.actions.page_cap_reached", { pages: MAX_PAGES });
+  const reachesBack = (time: number) => (page: z.infer<typeof ActionsSchema>) => page.actions.some((action) => action.started_at.getTime() < time);
+  const newer = await readPages(ctx, credential, "/v2/actions", ActionsSchema, PAGE_SIZE, reachesBack(since));
+  if (!newer.complete) ctx.logger.warn("digitalocean.actions.page_cap_reached", { pages: MAX_PAGES });
+
+  // The list has no filter, so its pages are the same for every read: the backfill goes on from
+  // where the newer read stopped, or from its own page in the pages that read left. A read that
+  // reached the backfill start finished it.
+  let pending: number | undefined;
+  let older: Action[] = [];
+  if (backfill !== undefined) {
+    const pagesLeft = MAX_PAGES - newer.pages.length;
+    // A newer read that went back to the backfill start leaves nothing to go on with.
+    const place = since > backfill.floor ? backfill.place : undefined;
+    if (!newer.complete) pending = newer.pages.length + 1;
+    else if (place !== undefined && pagesLeft === 0) pending = place;
+    else if (place !== undefined) {
+      const rest = await readPages(ctx, credential, "/v2/actions", ActionsSchema, PAGE_SIZE, reachesBack(backfill.floor), {
+        firstPage: place,
+        maxPages: pagesLeft,
+      });
+      if (!rest.complete) ctx.logger.warn("digitalocean.actions.page_cap_reached", { pages: MAX_PAGES });
+      older = rest.pages.flatMap((page) => page.actions);
+      pending = rest.complete ? undefined : place + rest.pages.length;
+    }
+  }
 
   let latest = previous;
   const recent: Action[] = [];
-  for (const action of pages.flatMap((page) => page.actions)) {
-    const started = action.started_at.getTime();
-    latest = Math.max(latest ?? started, started);
-    if (started >= since && action.resource_type === "droplet" && isDropletActionType(action.type)) {
-      recent.push(action);
+  const keep = (actions: readonly Action[], from: number) => {
+    for (const action of actions) {
+      const started = action.started_at.getTime();
+      latest = Math.max(latest ?? started, started);
+      if (started >= from && action.resource_type === "droplet" && isDropletActionType(action.type)) recent.push(action);
     }
-  }
+  };
+  keep(newer.pages.flatMap((page) => page.actions), since);
+  keep(older, backfill?.floor ?? since);
   const finished = recent.filter((action) => action.status !== "in-progress");
-  if (finished.length === 0) return { events: [], latest };
+  if (finished.length === 0) return { events: [], latest, pending };
 
   // Names make the timeline readable; without droplet:read the events keep the Droplet id instead.
   const names =
@@ -928,7 +977,7 @@ async function syncDropletActions(
     );
     if (event !== undefined) events.set(event.dedupeKey, event);
   }
-  return { events: [...events.values()], latest };
+  return { events: [...events.values()], latest, pending };
 }
 
 /* App Platform deployments -------------------------------------------------------------------- */
@@ -989,22 +1038,30 @@ export function deploymentEvents(deployment: Deployment, appName: string, extern
   return events;
 }
 
+/**
+ * Up to MAX_APPS_WITH_DEPLOYMENTS deployment pages per sync. Each app deployed since the window
+ * opened gets its newest page; while a backfill is pending (#724), each app it has not read back to
+ * its start (`backfill.place`, app id to the page to go on from) gets the pages left, in order. An
+ * app whose newest page is all newer than the window goes on from its second page, and one the app
+ * cap leaves unread from its first, so nothing between is skipped. An app no longer listed has no
+ * deployments to read, so its backfill goes with it.
+ */
 async function syncDeployments(
   ctx: OAuthContext,
   credential: OAuthCredential,
   externalAccountId: string,
   previous: number | undefined,
-): Promise<{ events: ActivityEvent[]; latest: number | undefined }> {
-  const since = previous === undefined ? ctx.now().getTime() - FIRST_SYNC_LOOKBACK_MS : previous - OVERLAP_MS;
+  start: number,
+  backfill: PartBackfill<Readonly<Record<string, number>>>,
+): Promise<{ events: ActivityEvent[]; latest: number | undefined; pending: Record<string, number> | undefined }> {
+  const since = previous === undefined ? start : previous - OVERLAP_MS;
   const { pages, complete } = await readPages(ctx, credential, "/v2/apps", AppsSchema, PAGE_SIZE);
   if (!complete) ctx.logger.warn("digitalocean.apps.page_cap_reached", { pages: MAX_PAGES });
 
   // Only apps that deployed since the window opened; an app without the field is read to be safe.
+  const apps = pages.flatMap((page) => page.apps ?? []);
   const deployedAt = (app: App) => app.last_deployment_created_at?.getTime() ?? Number.POSITIVE_INFINITY;
-  const candidates = pages
-    .flatMap((page) => page.apps ?? [])
-    .filter((app) => deployedAt(app) >= since)
-    .sort((a, b) => deployedAt(b) - deployedAt(a));
+  const candidates = apps.filter((app) => deployedAt(app) >= since).sort((a, b) => deployedAt(b) - deployedAt(a));
   if (candidates.length > MAX_APPS_WITH_DEPLOYMENTS) {
     ctx.logger.warn("digitalocean.apps.deployment_cap_reached", {
       apps: candidates.length,
@@ -1014,23 +1071,58 @@ async function syncDeployments(
 
   let latest = previous;
   const events = new Map<string, ActivityEvent>();
-  for (const app of candidates.slice(0, MAX_APPS_WITH_DEPLOYMENTS)) {
+  let pagesLeft = MAX_APPS_WITH_DEPLOYMENTS;
+  /** One page of an app's deployments from `from`: whether older ones may follow (newest first, page, Unverified). */
+  const readPage = async (app: App, page: number, from: number): Promise<boolean> => {
+    pagesLeft -= 1;
     const body = await apiGet(
       ctx,
       credential,
-      apiUrl(`/v2/apps/${encodeURIComponent(app.id)}/deployments`, { page: "1", per_page: String(DEPLOYMENTS_PAGE_SIZE) }),
+      apiUrl(`/v2/apps/${encodeURIComponent(app.id)}/deployments`, { page: String(page), per_page: String(DEPLOYMENTS_PAGE_SIZE) }),
       DeploymentsSchema,
     );
+    let reachedBack = false;
     for (const deployment of body.deployments ?? []) {
       const created = deployment.created_at.getTime();
       latest = Math.max(latest ?? created, created);
-      if (created < since) continue;
+      if (created < from) {
+        reachedBack = true;
+        continue;
+      }
       for (const event of deploymentEvents(deployment, app.spec.name, externalAccountId)) {
         events.set(event.dedupeKey, event);
       }
     }
+    return !reachedBack && body.links?.pages?.next !== undefined;
+  };
+
+  const pending = new Map(Object.entries(backfill?.place ?? {}));
+  for (const app of candidates.slice(0, MAX_APPS_WITH_DEPLOYMENTS)) {
+    const more = await readPage(app, 1, since);
+    if (backfill === undefined) continue;
+    if (more) pending.set(app.id, 2);
+    else if (since <= backfill.floor) pending.delete(app.id);
   }
-  return { events: [...events.values()], latest };
+  if (backfill === undefined) return { events: [...events.values()], latest, pending: undefined };
+  for (const app of candidates.slice(MAX_APPS_WITH_DEPLOYMENTS)) pending.set(app.id, 1);
+
+  const byId = new Map(apps.map((app) => [app.id, app]));
+  for (const [appId, first] of [...pending]) {
+    const app = byId.get(appId);
+    if (app === undefined) {
+      pending.delete(appId);
+      continue;
+    }
+    let page = first;
+    let more = true;
+    while (more && pagesLeft > 0) {
+      more = await readPage(app, page, backfill.floor);
+      page += 1;
+    }
+    if (more) pending.set(appId, page);
+    else pending.delete(appId);
+  }
+  return { events: [...events.values()], latest, pending: Object.fromEntries(pending) };
 }
 
 /* Adapter ------------------------------------------------------------------------------------- */
@@ -1238,6 +1330,12 @@ export const digitaloceanAdapter: ProviderAdapter = {
     }
     const now = ctx.now();
     const cursor = readCursor(rawCursor, ctx);
+    // An account's first sync, or one whose cursor came back unreadable, reads its events back to
+    // its backfill start (#724); a later one goes on with what a capped read of it left.
+    const backfill: Backfill | undefined = cursor === undefined ? { from: eventsBackfillFrom(backfillFrom, now) } : cursor.backfill;
+    const floor = backfill === undefined ? undefined : utcDayStartMs(backfill.from);
+    // Where a part never read before reads back to: the backfill start, else 62 days.
+    const start = floor ?? utcDayStartMs(eventsBackfillFrom(undefined, now));
     const gaps: PermissionMissingError[] = [];
     const metrics: AdapterMetric[] = [];
     const events: ActivityEvent[] = [];
@@ -1251,7 +1349,7 @@ export const digitaloceanAdapter: ProviderAdapter = {
     if (balance !== undefined) metrics.push(...balanceMetrics(balance, externalAccountId, now));
 
     const invoices = await readOrGap(
-      () => syncInvoices(ctx, credential, externalAccountId, cursor?.invoice, now),
+      () => syncInvoices(ctx, credential, externalAccountId, cursor?.invoice, now, start),
       gaps,
       "billing:read",
       `${BILLING_REFUSED} (invoices).`,
@@ -1283,7 +1381,8 @@ export const digitaloceanAdapter: ProviderAdapter = {
     }
 
     const actions = await readOrGap(
-      () => syncDropletActions(ctx, credential, externalAccountId, cursor?.actions, gaps),
+      () =>
+        syncDropletActions(ctx, credential, externalAccountId, cursor?.actions, start, floor === undefined ? undefined : { floor, place: backfill?.actions }, gaps),
       gaps,
       "actions:read",
       "DigitalOcean refused the action history, so Droplet events are unavailable.",
@@ -1291,7 +1390,8 @@ export const digitaloceanAdapter: ProviderAdapter = {
     if (actions !== undefined) events.push(...actions.events);
 
     const deployments = await readOrGap(
-      () => syncDeployments(ctx, credential, externalAccountId, cursor?.deployments),
+      () =>
+        syncDeployments(ctx, credential, externalAccountId, cursor?.deployments, start, floor === undefined ? undefined : { floor, place: backfill?.apps ?? {} }),
       gaps,
       "app:read",
       "DigitalOcean refused to list App Platform apps, so deployment events are unavailable.",
@@ -1302,16 +1402,32 @@ export const digitaloceanAdapter: ProviderAdapter = {
     const invoiceCursor = invoices === undefined ? cursor?.invoice : invoices.latest;
     const actionsCursor = actions === undefined ? cursor?.actions : actions.latest;
     const deploymentsCursor = deployments === undefined ? cursor?.deployments : deployments.latest;
+    // The events are covered once actions and deployments have both been read back to the
+    // backfill start; a part refused this time holds the backfill until it can be read.
+    const actionsLeft = actions === undefined ? backfill?.actions : actions.pending;
+    const appsLeft = deployments === undefined ? backfill?.apps : deployments.pending;
+    const caughtUp =
+      backfill !== undefined && actions !== undefined && deployments !== undefined && actionsLeft === undefined && Object.keys(appsLeft ?? {}).length === 0;
     const next: Cursor = {
       v: 1,
       ...(actionsCursor === undefined ? {} : { actions: actionsCursor }),
       ...(deploymentsCursor === undefined ? {} : { deployments: deploymentsCursor }),
       ...(invoiceCursor === undefined ? {} : { invoice: invoiceCursor }),
+      ...(backfill === undefined || caughtUp
+        ? {}
+        : {
+            backfill: {
+              from: backfill.from,
+              ...(actionsLeft === undefined ? {} : { actions: actionsLeft }),
+              ...(appsLeft === undefined || Object.keys(appsLeft).length === 0 ? {} : { apps: appsLeft }),
+            },
+          }),
     };
     return {
       metrics,
       events,
       cursor: JSON.stringify(next),
+      ...(caughtUp ? { eventsCoveredFrom: backfill.from } : {}),
       ...(gaps.length === 0 ? {} : { partialErrors: gaps }),
     };
   },

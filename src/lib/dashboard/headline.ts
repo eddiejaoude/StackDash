@@ -117,16 +117,21 @@ export function headlineEventTypes(declared: readonly EventType[], signupDailyTo
 export type EventCount = Readonly<{ connection_id: string; type_id: string; events: number }>;
 
 /**
- * What the event figures read, for the included accounts in scope: counts per window, and each
- * connection's first live reading on or before the current window's first day (UTC date), read on
- * its own so a truncated snapshot history cannot move it. A row a first sync stored for a day
- * before it (#706) is not a reading of that day, so it never moves it. No entry means no reading
- * by then.
+ * What the event figures read, for the included accounts in scope: counts per window, and for each
+ * connection two UTC dates on or before the current window's first day, read on their own so a
+ * truncated snapshot history cannot move them. `firstReadings`: its first live reading; a row a
+ * first sync stored for a day before it (#706) is not a reading of that day, so it never moves it.
+ * `eventsFrom`: the day its deploy and signup events count from: its first live reading or, once
+ * every one of its accounts in scope has read every event back to a day (`events_covered_from`,
+ * #724), the latest of those days when earlier. One account still catching up keeps it on its first
+ * live reading, since the counts are per connection and that account's short previous window would
+ * overstate the change. No entry means none by then.
  */
 export type HeadlineEvents = Readonly<{
   current: readonly EventCount[];
   previous: readonly EventCount[];
   firstReadings: ReadonlyMap<string, string>;
+  eventsFrom: ReadonlyMap<string, string>;
 }>;
 
 function isoDate(time: number): string {
@@ -725,7 +730,7 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   // Events.
   const countsFor = (window: WindowSpec) => (window === specs.current ? input.events.current : input.events.previous);
   const eventsOf = (typeIds: readonly string[]) => (connection: ConnectionInput, window: WindowSpec) => {
-    const first = input.events.firstReadings.get(connection.id);
+    const first = input.events.eventsFrom.get(connection.id);
     if (first === undefined || first > window.start) return null;
     if (connection.last_synced_at === null || Date.parse(connection.last_synced_at) < dayStart(window.requiredEnd)) return null;
     const events = countsFor(window)
@@ -762,10 +767,17 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   // reading came before the previous window's first day is not new, whatever the figure's rows say:
   // a read cut at the cap, or a missed reading, can start them later than it did. One that first
   // read on that day may still be new to a figure, as its money can span the day, so its rows decide.
+  // Signups and deploys go by the day their events count from instead (#724): a first sync that
+  // read events back over the days before it read no money for them.
   const firstReadingOf = (connection: ConnectionInput) => input.events.firstReadings.get(connection.id) ?? null;
-  const uncompared = (assembled: Assembled, reportsFrom: (connection: ConnectionInput) => string | null): Uncompared[] =>
+  const eventsFromOf = (connection: ConnectionInput) => input.events.eventsFrom.get(connection.id) ?? null;
+  const uncompared = (
+    assembled: Assembled,
+    reportsFrom: (connection: ConnectionInput) => string | null,
+    firstOf: (connection: ConnectionInput) => string | null = firstReadingOf,
+  ): Uncompared[] =>
     assembled.previousUnavailable.map((connection) => {
-      const first = firstReadingOf(connection);
+      const first = firstOf(connection);
       return { connection, reportsFrom: first !== null && first < windows.previous.start ? first : reportsFrom(connection) };
     });
   const moneyFrom = (measure: MoneyMeasure) => (connection: ConnectionInput) =>
@@ -773,20 +785,20 @@ export function buildHeadline(input: HeadlineInput): HeadlineStrip {
   // A daily total series reports from its first day; each part of a connection's signups must have begun.
   const signupsFrom = (connection: ConnectionInput) =>
     latestDay([
-      ...(countsSignupEvents(connection) ? [firstReadingOf(connection)] : []),
+      ...(countsSignupEvents(connection) ? [eventsFromOf(connection)] : []),
       ...(reportsDailyTotals(connection)
         ? (dailySeries.get(connection.id) ?? []).map((entry) => [...entry.keys()].sort()[0] ?? null)
         : []),
     ]);
   const revenueUncompared = uncompared(revenue, moneyFrom("revenue"));
   const spendUncompared = uncompared(spend, moneyFrom("spend"));
-  const signupsUncompared = uncompared(signups, signupsFrom);
+  const signupsUncompared = uncompared(signups, signupsFrom, eventsFromOf);
 
   const signupsFigure: SignupsFigure = {
     ...countFigure(signups, comparisonGapOf(signupsUncompared, windows)),
     wholeDays: names(signupCandidates.filter(reportsDailyTotals)),
   };
-  const deploysFigure = countFigure(deploys, comparisonGapOf(uncompared(deploys, firstReadingOf), windows));
+  const deploysFigure = countFigure(deploys, comparisonGapOf(uncompared(deploys, eventsFromOf, eventsFromOf), windows));
   const failed = deploysFigure.value === null ? null : deploys.included.reduce((sum, connection) => {
     return sum + (eventsOf(failedTypes)(connection, specs.current)?.get("count") ?? 0);
   }, 0);

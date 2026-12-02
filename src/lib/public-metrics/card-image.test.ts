@@ -161,7 +161,17 @@ describe("YearSlideCard", () => {
   it("draws each slide's title, value, and detail, the value on one line, every word at 4.5:1 contrast or more", async () => {
     const review = await computeYearReview(
       new MemoryMetricStore(
-        [{ accountId: "vercel-acct", provider: "vercel", connectionCreatedAt: new Date("2025-12-01T00:00:00Z"), lastSyncedAt: AT, simulated: true }],
+        [
+          {
+            accountId: "vercel-acct",
+            provider: "vercel",
+            connectionCreatedAt: new Date("2025-12-01T00:00:00Z"),
+            eventsHistoryLegacy: true,
+            eventsCoveredFrom: null,
+            lastSyncedAt: AT,
+            simulated: true,
+          },
+        ],
         [],
         [{ accountId: "vercel-acct", typeId: "vercel.deployment.succeeded", occurredAt: new Date("2026-03-04T10:00:00Z") }],
       ),

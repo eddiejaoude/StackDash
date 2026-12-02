@@ -64,7 +64,9 @@ import webhookEndpointCreated from "./fixtures/webhook-endpoint-created.json";
 
 const now = new Date("2026-11-10T12:00:00Z");
 const monthStart = new Date("2026-11-01T00:00:00Z");
-const thirtyDaysAgo = "2026-10-11T12:00:00.000Z";
+// Where a sync with no cursor reads events from (#724): 00:00 UTC, 62 days before `now`.
+const EVENTS_FROM = backfillFrom(now);
+const eventsSince = `${EVENTS_FROM}T00:00:00.000Z`;
 const orgId = "1dbfc517-0bbf-4301-9ba8-555ca42b9737";
 const clientSecret = "polar_cs_fixture_client_secret";
 const verifier = "a".repeat(43);
@@ -419,6 +421,8 @@ describe("polarAdapter.sync", () => {
     });
 
     expect(result.events.map((event) => [event.typeId, event.title, event.body ?? null, event.dedupeKey])).toEqual([
+      // From 2026-10-01: inside the 62 days a first sync reads.
+      ["polar.refund.succeeded", "Order refunded: $49.00", null, "refund:7ef07ef0-0000-4000-8000-000000000000"],
       ["polar.subscription.canceled", "Subscription canceled", null, "subscription_canceled:5ab5ab50-0000-4000-8000-000000000006"],
       ["polar.order.paid", "Order paid for a new subscription: $19.00", null, "order:0a1b2c3d-0000-4000-8000-000000000004"],
       ["polar.subscription.started", "Subscription started", null, "subscription_started:5ab5ab50-0000-4000-8000-000000000004"],
@@ -434,8 +438,10 @@ describe("polarAdapter.sync", () => {
       // The order's value after discounts and tax: $49.00 plus $9.80 tax.
       ["polar.order.paid", "Order paid: $58.80", null, "order:0a1b2c3d-0000-4000-8000-000000000001"],
     ]);
-    expect(result.events[0]?.occurredAt).toEqual(new Date("2026-11-03T07:45:00Z"));
+    expect(result.events[0]?.occurredAt).toEqual(new Date("2026-10-01T10:00:00Z"));
     expect(result.cursor).toBe(now.toISOString());
+    // Every stream read back to its start (#724).
+    expect(result.eventsCoveredFrom).toBe(EVENTS_FROM);
     expect(result.partialErrors).toBeUndefined();
 
     const at = (path: string, predicate: (url: URL) => boolean = () => true) =>
@@ -462,13 +468,13 @@ describe("polarAdapter.sync", () => {
     });
     expect(Object.fromEntries(at("/v1/orders/") ?? [])).toEqual({
       organization_id: orgId,
-      created_after: thirtyDaysAgo,
+      created_after: eventsSince,
       sorting: "-created_at",
       page: "1",
       limit: "100",
     });
-    expect(at("/v1/subscriptions/", (url) => url.searchParams.has("started_after"))?.get("started_after")).toBe(thirtyDaysAgo);
-    expect(at("/v1/subscriptions/", (url) => url.searchParams.has("canceled_at_after"))?.get("canceled_at_after")).toBe(thirtyDaysAgo);
+    expect(at("/v1/subscriptions/", (url) => url.searchParams.has("started_after"))?.get("started_after")).toBe(eventsSince);
+    expect(at("/v1/subscriptions/", (url) => url.searchParams.has("canceled_at_after"))?.get("canceled_at_after")).toBe(eventsSince);
     expect(Object.fromEntries(at("/v1/refunds/") ?? [])).toEqual({
       organization_id: orgId,
       succeeded: "true",
@@ -541,16 +547,17 @@ describe("polarAdapter.sync", () => {
     ]);
     for (const event of second.events) expect(firstKeys.has(event.dedupeKey)).toBe(true);
     expect(second.cursor).toBe(later.toISOString());
+    expect(second.eventsCoveredFrom).toBeUndefined();
   });
 
   it.each([
     { name: "not an ISO time", cursor: "1794312000", warning: "polar.events.cursor_invalid" },
-    { name: "older than the 30 day backfill", cursor: "2026-09-01T00:00:00.000Z", warning: "polar.events.gap" },
-  ])("reads the last 30 days and warns when the cursor is $name", async ({ cursor, warning }) => {
+    { name: "older than the 62 day floor", cursor: "2026-09-01T00:00:00.000Z", warning: "polar.events.gap" },
+  ])("reads from 00:00 UTC 62 days back and warns when the cursor is $name", async ({ cursor, warning }) => {
     const { calls, logger, result } = sync({ ...syncRoutes }, cursor);
     await result;
 
-    expect(calls.find((call) => call.url.pathname === "/v1/orders/")?.url.searchParams.get("created_after")).toBe(thirtyDaysAgo);
+    expect(calls.find((call) => call.url.pathname === "/v1/orders/")?.url.searchParams.get("created_after")).toBe(eventsSince);
     expect(logger.warn).toHaveBeenCalledWith(warning, expect.any(Object));
   });
 
@@ -778,24 +785,106 @@ describe("polarAdapter.sync", () => {
     expect(logger.warn).toHaveBeenCalledWith("polar.customers.truncated", expect.any(Object));
   });
 
-  it("keeps the events it read and warns when a timeline stream passes the page cap", async () => {
+  it("keeps the events it read, warns, and keeps the stream's last page when a timeline stream passes the page cap", async () => {
     const page: Route = (url) =>
       Response.json({
         items: [{ id: `o-${url.searchParams.get("page")}`, created_at: "2026-11-09T00:00:00Z", status: "paid", billing_reason: "purchase" }],
         pagination: { total_count: 5000, max_page: 50 },
       });
     const { logger, result } = sync({ ...syncRoutes, "/v1/orders/": page });
-    const { events } = await result;
+    const { events, cursor, eventsCoveredFrom } = await result;
 
     expect(events.filter((event) => event.typeId === "polar.order.paid")).toHaveLength(10);
     expect(logger.warn).toHaveBeenCalledWith("polar.events.truncated", expect.objectContaining({ stream: "orders" }));
+    expect(JSON.parse(cursor ?? "")).toEqual({ v: 2, since: now.toISOString(), backfill: { from: EVENTS_FROM, pages: { orders: 10 } } });
+    expect(eventsCoveredFrom).toBeUndefined();
+  });
+
+  describe("events from the backfill start (#724)", () => {
+    const HOUR_MS = 3_600_000;
+    /** GET /v1/orders/ over paid orders created at `times`, newest first, paged by `page` and `limit`. */
+    function orderHistory(times: readonly number[]): Route {
+      return (url) => {
+        const after = Date.parse(url.searchParams.get("created_after") ?? "1970-01-01T00:00:00.000Z");
+        const matching = times.filter((at) => at >= after).sort((a, b) => b - a);
+        const limit = Number(url.searchParams.get("limit"));
+        const start = (Number(url.searchParams.get("page")) - 1) * limit;
+        return Response.json({
+          items: matching
+            .slice(start, start + limit)
+            .map((at) => ({ id: `o-${at}`, created_at: new Date(at).toISOString(), status: "paid", billing_reason: "purchase" })),
+          pagination: { total_count: matching.length, max_page: Math.max(1, Math.ceil(matching.length / limit)) },
+        });
+      };
+    }
+    const hourly = (count: number) => Array.from({ length: count }, (_, index) => now.getTime() - (index + 1) * HOUR_MS);
+    const orderKeys = (events: readonly { typeId: string; dedupeKey: string }[]) =>
+      events.filter((event) => event.typeId === "polar.order.paid").map((event) => event.dedupeKey);
+
+    it("keeps a stream cut at the page cap uncovered, then is covered once a later sync reads it back to the start", async () => {
+      // 1,150 orders an hour apart: ten pages of 100 hold 1,000.
+      const times = hourly(1_150);
+      const first = await sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }).result;
+      expect(first.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(first.cursor ?? "")).toMatchObject({ backfill: { pages: { orders: 10 } } });
+
+      const later = new Date(now.getTime() + HOUR_MS);
+      const { calls, result } = sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }, first.cursor, later);
+      const second = await result;
+      // A day before the first sync first, then the backfill again from its last page.
+      expect(
+        calls.filter((call) => call.url.pathname === "/v1/orders/").map((call) => [call.url.searchParams.get("created_after"), call.url.searchParams.get("page")]),
+      ).toEqual([
+        ["2026-11-09T12:00:00.000Z", "1"],
+        [eventsSince, "10"],
+        [eventsSince, "11"],
+        [eventsSince, "12"],
+      ]);
+      expect(second.eventsCoveredFrom).toBe(EVENTS_FROM);
+      expect(second.cursor).toBe(later.toISOString());
+      expect(checkSyncResult(polarAdapter, orgId, second, { now: later })).toEqual([]);
+      expect(new Set([...orderKeys(first.events), ...orderKeys(second.events)]).size).toBe(1_150);
+    });
+
+    it.each([
+      // 24 orders from a day before the first sync and 850 since: nine pages, so one is left.
+      { name: "exactly one page left", newOrders: 850, forwardPages: 9, backfillPages: [], pending: 10 },
+      { name: "two pages left", newOrders: 750, forwardPages: 8, backfillPages: ["10", "11"], pending: 11 },
+    ])("goes on with a pending stream only when its newer read leaves two pages (boundary: $name)", async ({ newOrders, forwardPages, backfillPages, pending }) => {
+      const times = hourly(1_150);
+      const first = await sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }).result;
+      // Orders paid between the two syncs, four seconds apart.
+      times.push(...Array.from({ length: newOrders }, (_, index) => now.getTime() + (index + 1) * 4_000));
+      const later = new Date(now.getTime() + HOUR_MS);
+      const { calls, result } = sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }, first.cursor, later);
+      const second = await result;
+      // With one page left, reading the page it stopped at again would store the same page and move nothing.
+      expect(
+        calls.filter((call) => call.url.pathname === "/v1/orders/").map((call) => [call.url.searchParams.get("created_after"), call.url.searchParams.get("page")]),
+      ).toEqual([
+        ...Array.from({ length: forwardPages }, (_, index) => ["2026-11-09T12:00:00.000Z", String(index + 1)]),
+        ...backfillPages.map((page) => [eventsSince, page]),
+      ]);
+      expect(second.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(second.cursor ?? "")).toEqual({ v: 2, since: later.toISOString(), backfill: { from: EVENTS_FROM, pages: { orders: pending } } });
+    });
+
+    it("starts a stream's backfill again from the first page when its newer read is cut (boundary)", async () => {
+      const times = hourly(1_150);
+      const first = await sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }).result;
+      // 1,050 more orders in the day before the second sync: more than its read of that day holds.
+      times.push(...Array.from({ length: 1_050 }, (_, index) => now.getTime() - index * 60_000));
+      const second = await sync({ ...syncRoutes, "/v1/orders/": orderHistory(times) }, first.cursor, new Date(now.getTime() + HOUR_MS)).result;
+      expect(second.eventsCoveredFrom).toBeUndefined();
+      expect(JSON.parse(second.cursor ?? "")).toMatchObject({ backfill: { from: EVENTS_FROM, pages: { orders: 1 } } });
+    });
   });
 
   it("returns events and a partial error naming metrics:read when analytics are refused (403)", async () => {
     const result = await sync({ ...syncRoutes, "/v1/metrics/": () => Response.json({ detail: "Forbidden" }, { status: 403 }) }).result;
 
     expect(result.metrics.map((metric) => metric.metricKey)).toEqual(["polar.customers.new.month"]);
-    expect(result.events).toHaveLength(8);
+    expect(result.events).toHaveLength(9);
     expect(result.partialErrors).toHaveLength(1);
     expect(result.partialErrors?.[0]).toBeInstanceOf(PermissionMissingError);
     expect(result.partialErrors?.[0]?.missingScopes).toEqual(["metrics:read"]);
@@ -807,6 +896,7 @@ describe("polarAdapter.sync", () => {
     const result = await sync({ ...syncRoutes, "/v1/refunds/": () => Response.json({}, { status: 403 }) }, cursor).result;
 
     expect(result.cursor).toBe(cursor);
+    expect(result.eventsCoveredFrom).toBeUndefined();
     expect(result.partialErrors?.map((error) => error.missingScopes)).toEqual([["refunds:read"]]);
     expect(result.events.some((event) => event.typeId === "polar.order.paid")).toBe(true);
   });
@@ -1067,8 +1157,8 @@ describe("polarAdapter webhooks (#429)", () => {
     });
 
     it.each<[string, string, "events" | "ignored"]>([
-      ["exactly at the sync's 30 day floor (boundary)", thirtyDaysAgo, "events"],
-      ["one millisecond before the floor (boundary)", "2026-10-11T11:59:59.999Z", "ignored"],
+      ["exactly at the sync's floor, 00:00 UTC 62 days back (boundary)", eventsSince, "events"],
+      ["one millisecond before the floor (boundary)", "2026-09-08T23:59:59.999Z", "ignored"],
     ])("keeps or drops an event dated %s, as the sync does", (_name, createdAt, kind) => {
       expect(parsed(withData(webhookOrderPaid, "order.paid", { created_at: createdAt })).kind).toBe(kind);
     });

@@ -108,7 +108,7 @@ Each sync reads the 10 most recently active, non-archived projects of the namesp
 | Release published | `GET /projects/:id/releases?order_by=released_at&sort=desc&per_page=20` | No date filter exists, so the newest page is filtered: released after `<since>` and not in the future (`upcoming_release`) |
 | Merge request merged | `GET /projects/:id/merge_requests?state=merged&merged_after=<since>&order_by=merged_at&sort=desc&per_page=100` | One event per merged merge request, titled with its number. The title, description, author, and reviewers are never read |
 
-`<since>` is the previous sync's start minus 10 minutes, or 7 days back on the first sync. Dedupe keys (`gitlab.pipeline:<project>:<pipeline>:<status>` and the like) make the overlap and re-reads idempotent. A `403` or `404` from one project endpoint (for example CI/CD turned off in that project) skips that endpoint for that project only. A full page is logged, because older items in the window were not read.
+`<since>` is the previous sync's start minus 10 minutes, or 00:00 UTC 62 days back on the first sync (see [Events](../adapters.md#events)). Dedupe keys (`gitlab.pipeline:<project>:<pipeline>:<status>` and the like) make the overlap and re-reads idempotent. A `403` or `404` from one project endpoint (for example CI/CD turned off in that project) skips that endpoint for that project only. When a first sync's page of a list is full, the cursor keeps the oldest time it read (for releases, the next page), and each later sync reads one more page of that list, from 62 days back to a second after that time (`updated_before`, or `merged_before` for merge requests), until it reaches the start. A project no longer among the 10 most recently active is read by its id, and one that is gone is left out. Once every list of every project the first sync read reaches that day, the namespace's deploys count from it, and until then from its first day. After that, a full page is logged, because older items in the window were not read.
 
 The dashboard headline's deploys count `gitlab.deployment.succeeded` as a succeeded deploy and `gitlab.deployment.failed` as a failed one. Pipelines are CI runs that may deploy nothing, and releases and merges are not deployments, so none of them counts. GitLab reports no spend, so it declares no projected spend.
 
@@ -203,7 +203,7 @@ Disclose these on the connect screen before redirecting:
 - GitLab.com only. Self-managed and Dedicated instances need their own OAuth app and origin.
 - No dollar cost and no real compute quota (see [Verified, estimated, unavailable](#verified-estimated-unavailable)).
 - Usage needs the Owner role. Every listed namespace is one the user owns; the missing permission notice is the fallback if GitLab still refuses usage for one of them.
-- Activity covers the 10 most recently active projects per namespace and one page per endpoint and project per sync.
+- Activity covers the 10 most recently active projects per namespace and one page per endpoint and project per sync, plus one page more per list while a first sync's read catches up.
 - Pipeline and deployment times are `updated_at`, which can be later than the finish time if the record changes afterwards.
 - Groups with SAML SSO may need `root_namespace_id` on the authorize URL; StackDash does not send it yet.
 - Namespaces owned through a group where the user is an Owner but not the creator may not be listed by `owned_only` (see [Unverified](#unverified)).
