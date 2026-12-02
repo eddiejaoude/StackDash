@@ -31,10 +31,11 @@ export async function register(): Promise<void> {
  * `createReactServerErrorHandler` and `createHTMLErrorHandler` in
  * node_modules/next/dist/server/app-render/create-error-handler.js show.
  *
- * The record names the route by its file path (`context.routePath`, such as
- * `/unsubscribe/page`) and never reads `request`: its `path` keeps the query string, which can
- * carry a signed token (`/unsubscribe?token=`), and its headers carry the session cookies. The
- * error goes through the logger's redaction like every other logged error.
+ * The record names the route by its pattern (`context.routePath`, such as `/account` or
+ * `/w/[workspace]/connections`, with no slug, id, or query string) and never reads `request`: its
+ * `path` keeps the query string, which can carry a signed token (`/unsubscribe?token=`), and its
+ * headers carry the session cookies. The error goes through the logger's redaction like every
+ * other logged error.
  *
  * Node.js only, as `register` is: the logger writes to `process.stderr`, which the edge runtime
  * does not have.

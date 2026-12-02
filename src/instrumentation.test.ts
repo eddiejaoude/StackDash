@@ -23,7 +23,7 @@ const REQUEST: ErrorRequest = {
 
 const RENDER: ErrorContext = {
   routerKind: "App Router",
-  routePath: "/unsubscribe/page",
+  routePath: "/unsubscribe",
   routeType: "render",
   renderSource: "react-server-components",
   revalidateReason: undefined,
@@ -65,7 +65,7 @@ describe("onRequestError", () => {
         level: "error",
         event: "request.failed",
         digest: "1904581764",
-        routePath: "/unsubscribe/page",
+        routePath: "/unsubscribe",
         routeType: "render",
         renderSource: "react-server-components",
         error: expect.objectContaining({ name: "Error", message: "Too many memberships" }),
@@ -100,14 +100,14 @@ describe("onRequestError", () => {
   it("leaves the digest and render source out for a route handler error with no digest", async () => {
     await onRequestError(new Error("upstream timed out"), { ...REQUEST, method: "POST" }, {
       routerKind: "App Router",
-      routePath: "/api/notifications/unsubscribe/route",
+      routePath: "/api/notifications/unsubscribe",
       routeType: "route",
       revalidateReason: undefined,
     });
 
     const [record] = records();
     expect(records()).toHaveLength(1);
-    expect(record).toMatchObject({ event: "request.failed", routePath: "/api/notifications/unsubscribe/route", routeType: "route" });
+    expect(record).toMatchObject({ event: "request.failed", routePath: "/api/notifications/unsubscribe", routeType: "route" });
     expect(record).not.toHaveProperty("digest");
     expect(record).not.toHaveProperty("renderSource");
   });
@@ -136,7 +136,7 @@ describe("onRequestError", () => {
     await onRequestError(thrown, REQUEST, RENDER);
 
     expect(records()).toHaveLength(1);
-    expect(records()[0]).toMatchObject({ event: "request.failed", routePath: "/unsubscribe/page" });
+    expect(records()[0]).toMatchObject({ event: "request.failed", routePath: "/unsubscribe" });
     expect(records()[0]?.error).toEqual(logged);
   });
 
