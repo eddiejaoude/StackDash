@@ -10,6 +10,7 @@ import {
   SYNC_ACCOUNT_LIMIT,
   WEBHOOK_TARGET_LIMIT,
   type AccountPatch,
+  type AccountRound,
   type AnomalySettings,
   type ClaimedJob,
   type ConnectionPatch,
@@ -68,13 +69,13 @@ function claimed({ id, workspace_id, connection_id, kind, attempts, max_attempts
   return { id, workspace_id, connection_id, kind, attempts, max_attempts, created_at, dedupe_key, webhook_delivery_id };
 }
 
-// listIncludedAccounts' order: the latest sync that completed longest ago first, never synced
+// listIncludedAccounts' order: the latest read that started longest ago first, never started
 // first. Both sides are toISOString() output, so the strings sort as the instants do.
-function byLastSynced(a: MemoryAccount, b: MemoryAccount): number {
-  if (a.last_synced_at === b.last_synced_at) return 0;
-  if (a.last_synced_at === null) return -1;
-  if (b.last_synced_at === null) return 1;
-  return a.last_synced_at.localeCompare(b.last_synced_at);
+function byLastStarted(a: MemoryAccount, b: MemoryAccount): number {
+  if (a.last_sync_started_at === b.last_sync_started_at) return 0;
+  if (a.last_sync_started_at === null) return -1;
+  if (b.last_sync_started_at === null) return 1;
+  return a.last_sync_started_at.localeCompare(b.last_sync_started_at);
 }
 
 function isOpenSampleDataBuild(job: MemoryJob, workspaceId: string): boolean {
@@ -391,11 +392,11 @@ export class MemoryJobStore implements JobStore {
   }
 
   async listIncludedAccounts({ workspaceId, connectionId }: ConnectionKey) {
-    // The sort is stable, so accounts tied on their last sync keep the order they were added in,
+    // The sort is stable, so accounts tied on their last start keep the order they were added in,
     // as created_at orders them in the database.
     return this.accounts
       .filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included)
-      .sort(byLastSynced)
+      .sort(byLastStarted)
       .slice(0, SYNC_ACCOUNT_LIMIT)
       .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from }) => ({
         id,
@@ -405,6 +406,16 @@ export class MemoryJobStore implements JobStore {
         first_synced_at,
         events_covered_from,
       }));
+  }
+
+  async accountRound({ workspaceId, connectionId }: ConnectionKey): Promise<AccountRound> {
+    const included = this.accounts.filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included);
+    const reads = included.flatMap((row) => (row.last_synced_at === null ? [] : [row.last_synced_at]));
+    return {
+      // ISO strings, so the first in order is the earliest; one account never read makes it null.
+      readSince: reads.length < included.length ? null : (reads.toSorted()[0] ?? null),
+      unstarted: included.some((row) => row.last_sync_started_at === null),
+    };
   }
 
   async updateConnection(key: ConnectionKey, patch: ConnectionPatch): Promise<void> {

@@ -726,3 +726,80 @@ describe("createSupabaseJobStore clearSyncCursors (#735)", () => {
     for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
   });
 });
+
+describe("createSupabaseJobStore account order and round of reads (#760)", () => {
+  const CONNECTION_ID = uuid(76001, 1);
+  type Times = Partial<Record<"created_at" | "last_synced_at" | "last_sync_started_at", string | null>>;
+  const account = (index: number, times: Times = {}, scope: Readonly<{ included?: boolean; connectionId?: string }> = {}): Row => ({
+    id: uuid(76002, index),
+    workspace_id: WORKSPACE_ID,
+    connection_id: scope.connectionId ?? CONNECTION_ID,
+    external_id: `acct-${index}`,
+    display_name: `Account ${index}`,
+    included: scope.included ?? true,
+    sync_cursor: null,
+    first_synced_at: null,
+    events_covered_from: null,
+    created_at: "2026-12-01T00:00:00.000Z",
+    last_synced_at: null,
+    last_sync_started_at: null,
+    ...times,
+  });
+  const KEY = { workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID };
+
+  it("lists the accounts never started first, oldest first, then the read started longest ago, and no other connection's or excluded account (happy path)", async () => {
+    const { store } = storeOver(
+      [
+        account(1, { last_sync_started_at: "2026-12-02T10:00:00.000Z", last_synced_at: "2026-12-02T10:00:05.000Z" }),
+        account(2, { created_at: "2026-12-01T02:00:00.000Z" }),
+        // Started and never completed: its read failed or was cut off, so it goes behind the rest.
+        account(3, { last_sync_started_at: "2026-12-02T11:00:00.000Z" }),
+        account(4, { created_at: "2026-12-01T01:00:00.000Z" }),
+        account(5, {}, { included: false }),
+        account(6, {}, { connectionId: uuid(76001, 2) }),
+      ],
+      "external_accounts",
+    );
+
+    const listed = await store.listIncludedAccounts(KEY);
+
+    expect(listed.map((row) => row.external_id)).toEqual(["acct-4", "acct-2", "acct-1", "acct-3"]);
+  });
+
+  it.each([
+    {
+      name: "every account read: the oldest read",
+      rows: [
+        account(1, { last_sync_started_at: "2026-12-02T10:00:00.000Z", last_synced_at: "2026-12-02T10:00:05.000Z" }),
+        account(2, { last_sync_started_at: "2026-12-02T09:00:00.000Z", last_synced_at: "2026-12-02T09:00:05.000Z" }),
+      ],
+      round: { readSince: "2026-12-02T09:00:05.000Z", unstarted: false },
+    },
+    {
+      name: "one account started and never read",
+      rows: [
+        account(1, { last_sync_started_at: "2026-12-02T10:00:00.000Z", last_synced_at: "2026-12-02T10:00:05.000Z" }),
+        account(2, { last_sync_started_at: "2026-12-02T11:00:00.000Z" }),
+      ],
+      round: { readSince: null, unstarted: false },
+    },
+    {
+      name: "one account never started",
+      rows: [account(1, { last_sync_started_at: "2026-12-02T10:00:00.000Z", last_synced_at: "2026-12-02T10:00:05.000Z" }), account(2)],
+      round: { readSince: null, unstarted: true },
+    },
+    {
+      name: "never started accounts excluded or of another connection",
+      rows: [
+        account(1, { last_sync_started_at: "2026-12-02T10:00:00.000Z", last_synced_at: "2026-12-02T10:00:05.000Z" }),
+        account(2, {}, { included: false }),
+        account(3, {}, { connectionId: uuid(76001, 2) }),
+      ],
+      round: { readSince: "2026-12-02T10:00:05.000Z", unstarted: false },
+    },
+  ])("tells how far the connection's round of reads has got (boundary: $name)", async ({ rows, round }) => {
+    const { store } = storeOver(rows, "external_accounts");
+
+    expect(await store.accountRound(KEY)).toEqual(round);
+  });
+});

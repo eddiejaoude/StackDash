@@ -23,7 +23,7 @@ import type { Database } from "@/lib/supabase/database.types";
 import { BACKOFF_CAP_MS, backoffDelayMs, rateLimitDelayMs } from "./backoff";
 import { buildFirstSyncSummary } from "./first-sync-summary";
 import { ingestSyncResult } from "./ingest";
-import type { ClaimedJob, ConnectionKey, ConnectionPatch, EventRow, JobStore, SyncConnection } from "./store";
+import { SYNC_ACCOUNT_LIMIT, type ClaimedJob, type ConnectionKey, type ConnectionPatch, type EventRow, type JobStore, type SyncConnection } from "./store";
 
 /*
  * One sync job for one connection (#44, #60). Strategy pattern: the job holds a ProviderAdapter and
@@ -80,6 +80,12 @@ class SyncSetupError extends Error {
 // connection records when that job is a sync (#760).
 const SYNC_OVERRUN_CODE = "lease_expired";
 
+// The after-sync pass's own budget (AFTER_SYNC_BUDGET_MS in src/lib/connections/webhook-setup.ts):
+// the pass starts only while this much is left to the sync's deadline (#760), so it ends by the
+// deadline, and the margin after it (SYNC_DEADLINE_MARGIN_MS in src/lib/jobs/runner.ts) still
+// covers a source's second call in a row and recording the job.
+export const AFTER_SYNC_PASS_MS = 30_000;
+
 /**
  * A sync its tick did not finish (#760): its job's lease expired while it ran, because the tick
  * was stopped at the route's maxDuration, or died.
@@ -111,10 +117,10 @@ function addMs(at: Date, ms: number): Date {
 }
 
 /**
- * Syncs the job's connection. `deadline` is set by the tick (runTick): no account, and no
- * after-sync pass, starts at or past it, and the accounts left come first in the next sync (#760).
- * Left out by the syncs that run outside a tick, which hold no lease: the demo seed and event, and
- * the sample data replay on its moved clock.
+ * Syncs the job's connection. `deadline` is set by the tick (runTick): the sync's accounts end by
+ * it, those left come first in the next sync, and the after-sync pass starts only if its budget
+ * ends by it too (#760). Left out by the syncs that run outside a tick, which hold no lease: the
+ * demo seed and event, and the sample data replay on its moved clock.
  */
 export async function runSyncJob(job: ClaimedJob, deps: SyncDeps, deadline?: Date): Promise<JobOutcome> {
   if (job.workspace_id === null || job.connection_id === null) {
@@ -132,6 +138,9 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps, deadline?: Dat
   let applied: boolean;
   try {
     const recovery = await syncConnection({ adapter: deps.getAdapter(connection.provider), connection, key, job, deadline, deps });
+    // Stopped before its first account (#760): it read nothing, so it writes nothing, not even the
+    // end of a failure episode, evaluates nothing new, and leaves the connection as due as it was.
+    if (recovery === null) return { status: "succeeded" };
     applied = await writeConnection({ source: "sync", outcome: "succeeded", job, key, patch: recovery, deps });
   } catch (error) {
     return handleFailure({ error, source: "sync", job, connection, key, deps });
@@ -156,10 +165,11 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps, deadline?: Dat
     });
   }
   // An uninstall took the connection out of service while it synced (#487): it waits for a
-  // reconnect, so no webhook is created for it. Nor does the pass start past the deadline, as no
-  // account does (#760): it is provider work of its own, with a budget of its own, and the next
-  // sync tries again.
-  if (!applied || (deadline !== undefined && deps.now().getTime() >= deadline.getTime())) return { status: "succeeded" };
+  // reconnect, so no webhook is created for it. Nor does the pass start unless its own budget ends
+  // by the deadline (#760): it is provider work of its own, and the next sync tries again.
+  if (!applied || (deadline !== undefined && deadline.getTime() - deps.now().getTime() < AFTER_SYNC_PASS_MS)) {
+    return { status: "succeeded" };
+  }
   // A source added since the last sync gets its webhook (#428), and a webhook an older build made is
   // updated (#617). Likewise never fails the sync: the next sync tries again, and polling brings the
   // source's events meanwhile.
@@ -176,8 +186,9 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps, deadline?: Dat
 }
 
 /**
- * Reads and stores the included accounts, the one synced longest ago first, until the deadline;
- * returns the connection's recovery patch for the caller to write.
+ * Reads and stores the included accounts, the one whose read started longest ago first, until the
+ * deadline (#760). Returns the connection's recovery patch for the caller to write, or null when
+ * the deadline came before the first account, so nothing was read.
  */
 async function syncConnection(input: {
   adapter: ProviderAdapter;
@@ -186,7 +197,7 @@ async function syncConnection(input: {
   job: ClaimedJob;
   deadline: Date | undefined;
   deps: SyncDeps;
-}): Promise<ConnectionPatch> {
+}): Promise<ConnectionPatch | null> {
   const { adapter, connection, key, deps } = input;
   let credential = await deps.store.loadCredential(key);
   if (credential === null) throw new SyncSetupError("credential_missing", "Connection has no stored credential");
@@ -234,19 +245,21 @@ async function syncConnection(input: {
   const accounts = await deps.store.listIncludedAccounts(key);
   const missingScopes = new Set(adapter.detectMissingPermissions({ scopes: credential.scopes }));
 
-  for (const [index, account] of accounts.entries()) {
-    // No account starts at or past the deadline (#760). What is stored stays, and the accounts
-    // left are the ones synced longest ago, so the next sync starts with them.
-    if (input.deadline !== undefined && deps.now().getTime() >= input.deadline.getTime()) {
-      deps.log.warn("sync.partial", {
-        jobId: input.job.id,
-        connectionId: key.connectionId,
-        provider: adapter.id,
-        synced: index,
-        unreached: accounts.length - index,
-      });
+  // The longest one account of this sync has taken so far, from its start to its stored result.
+  let longestAccountMs = 0;
+  let read = 0;
+  for (const account of accounts) {
+    // An account starts only while it can end by the deadline taking as long as the longest one so
+    // far, and no less than one request's timeout (#760): one connection's accounts take similar
+    // time, so the account in flight when the deadline comes seldom runs far past it. What is
+    // stored stays, and the accounts left are next in line for the next sync.
+    if (input.deadline !== undefined && input.deadline.getTime() - deps.now().getTime() <= Math.max(longestAccountMs, ctx.timeoutMs)) {
       break;
     }
+    const accountStartedAt = deps.now();
+    // Before the provider is asked anything, so an account whose read fails or is cut off goes to
+    // the back of the next sync's order, behind the accounts it would otherwise hold up (#760).
+    await deps.store.updateAccount(connection.workspace_id, account.id, { last_sync_started_at: accountStartedAt.toISOString() });
     // Only an account's first sync may state past days (#706) and reads events from that day on
     // (#724); a later one, a reconnect included (it keeps first_synced_at), only reads on, from its
     // cursor. The clock is read before the adapter's, so every past day it states falls before the
@@ -328,18 +341,44 @@ async function syncConnection(input: {
         coveredFrom: result.eventsCoveredFrom,
       });
     }
+    longestAccountMs = Math.max(longestAccountMs, deps.now().getTime() - accountStartedAt.getTime());
+    read += 1;
   }
 
   // Recovery: a success ends any failure episode, so the next failure starts a new one.
   const now = deps.now();
-  return {
+  const recovery: ConnectionPatch = {
     status: "active",
     consecutive_failures: 0,
     last_error_code: null,
     last_error_reference: null,
-    last_synced_at: now.toISOString(),
-    next_sync_at: addMs(now, connection.poll_interval_seconds * 1000).toISOString(),
     missing_scopes: [...missingScopes],
+  };
+  const nextPoll = addMs(now, connection.poll_interval_seconds * 1000).toISOString();
+  if (read === accounts.length && accounts.length < SYNC_ACCOUNT_LIMIT) {
+    return { ...recovery, last_synced_at: now.toISOString(), next_sync_at: nextPoll };
+  }
+  if (read < accounts.length) {
+    deps.log.warn("sync.partial", {
+      jobId: input.job.id,
+      connectionId: key.connectionId,
+      provider: adapter.id,
+      synced: read,
+      unreached: accounts.length - read,
+      longestAccountMs,
+    });
+  }
+  if (read === 0) return null;
+  // Not every included account read: stopped at the deadline, or more included than one sync lists
+  // (#760). The dashboard reads the connection's last_synced_at as the time since which every
+  // account has been read, so it takes the oldest account's, and stays as it was while one has never
+  // been read. While the first round of reads has accounts it never started, the next tick goes on
+  // with them; after it, each sync reads on from where the last stopped, one poll interval apart.
+  const round = await deps.store.accountRound(key);
+  return {
+    ...recovery,
+    ...(round.readSince === null ? {} : { last_synced_at: round.readSince }),
+    next_sync_at: round.unstarted ? now.toISOString() : nextPoll,
   };
 }
 

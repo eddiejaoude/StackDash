@@ -45,12 +45,22 @@ export const TICK_BUDGET_MS = 50_000;
 // to drain a full claim on a normal tick while a slow burst still cannot starve syncs and email.
 export const WEBHOOK_TICK_BUDGET_MS = TICK_BUDGET_MS / 2;
 export const TICK_CONCURRENCY = 3;
-// A sync starts no account once less than this much of its lease is left (#760), one adapter
-// timeout (ADAPTER_TIMEOUT_MS in src/lib/adapters/registry.ts), so the account already in flight
-// when the deadline passes ends within the lease. A sync cut off here keeps what it stored; the
-// accounts it did not reach are synced longest ago, so the next sync starts with them. A sync
-// whose lease still expires (one account outran the whole lease, or the tick died) is settled as
-// an overrun by the next tick (settleSyncOverrun).
+// The route's maxDuration (src/app/api/jobs/tick/route.ts states it as a literal, which Next.js
+// reads at build time): the platform stops the tick, and every job still running in it, this long
+// after the request started. A sync's deadline is measured against it, not against the lease, which
+// starts later, at the claim.
+export const TICK_MAX_DURATION_SECONDS = 120;
+// What a sync keeps of the tick for its work after its last account (#760): writing the
+// connection, evaluating the workspace's alerts and the connection's achievements (rounds of bounded
+// reads, src/lib/alerts/run.ts and src/lib/achievements/run.ts, neither of which checks the time),
+// and recording the job. Its size is a judgment, not a measurement: none of that work calls a
+// provider, and every sync did it after its accounts before #760. A sync's deadline is this much
+// before the tick's stop, and syncConnection starts no account unless the time left to the
+// deadline is more than the longest account of the sync so far, and more than one adapter
+// request's timeout (ADAPTER_TIMEOUT_MS in src/lib/adapters/registry.ts, 15 s). A sync stopped
+// there keeps what it stored and resumes with the accounts it did not reach. One whose lease still
+// expires (an account far slower than those before it, or a tick that died) is settled as an
+// overrun by the next tick (settleSyncOverrun).
 export const SYNC_DEADLINE_MARGIN_MS = 15_000;
 // Generated with `openssl rand -hex 32`; anything shorter is treated as not configured.
 export const CRON_SECRET_MIN_LENGTH = 32;
@@ -187,9 +197,10 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
 
   const scheduled = await scheduleDueJobs(deps.store, new Date(startedAt));
   const leaseSeconds = options.leaseSeconds ?? TICK_LEASE_SECONDS;
-  // The lease ends about leaseSeconds after the claim below, which runs a moment after startedAt,
-  // so this is a touch before the true end: a sync starts no account past it (#760).
-  const syncDeadline = new Date(startedAt + leaseSeconds * 1000 - SYNC_DEADLINE_MARGIN_MS);
+  // The route stops the tick TICK_MAX_DURATION_SECONDS after its request started, a moment before
+  // startedAt, so from this deadline to the stop is the margin less that moment: a sync's accounts
+  // end by the deadline, and what the sync does after them takes the rest (#760).
+  const syncDeadline = new Date(startedAt + TICK_MAX_DURATION_SECONDS * 1000 - SYNC_DEADLINE_MARGIN_MS);
   const webhookJobs = await deps.store.claimWebhookJobs(WEBHOOK_TICK_CLAIM_LIMIT, leaseSeconds);
   const otherJobs = await deps.store.claimJobs(options.claimLimit ?? TICK_CLAIM_LIMIT, leaseSeconds);
   // Syncs the previous tick cut off: settled here as failed attempts, with no provider call (#760).
