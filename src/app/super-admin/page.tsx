@@ -281,7 +281,7 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
       <Panel
         id="jobs"
         title="Background jobs"
-        description="Whether the scheduler's ticks arrive, and its queue. Finished jobs are deleted 30 days after they were queued."
+        description="Whether the scheduler's ticks arrive and finish, and its queue. Finished jobs are deleted 30 days after they were queued."
       >
         <dl className="divide-y divide-line border-b border-line text-sm">
           {[scheduler, queue].map((check) => (

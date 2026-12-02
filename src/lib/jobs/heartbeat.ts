@@ -42,6 +42,8 @@ export type TickRecorder = Readonly<{
  * - `stopped`: no tick started in the last SCHEDULER_STOPPED_AFTER_MS, or none ever did.
  * - `failing`: ticks start, but none finished in the SCHEDULER_STOPPED_AFTER_MS before the last
  *   start: each threw (jobs.tick.failed), was cut off, or could not record its finish.
+ *   The first tick after a gap longer than SCHEDULER_STOPPED_AFTER_MS also reads failing until it
+ *   finishes, since the last finish predates the gap.
  * - `running`: otherwise. A heartbeat with no finish yet is running: its first tick may still be at
  *   work, and nothing tells it from one that never finishes.
  */
