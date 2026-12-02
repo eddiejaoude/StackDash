@@ -169,12 +169,14 @@ export const resolveTimelineScope = cache(
 /**
  * One page of the workspace's activity, newest first, keyset paginated on
  * (occurred_at desc, id desc) to match the table's index. Provider account and connection names
- * come from the same request as embedded resources, so a page is always one round trip. Type ids
- * in `types` and `hiddenTypeIds` must have passed `isEventTypeId`. A project filter costs one
- * extra query first, to resolve the projects to their accounts, and up to PROJECT_ACCOUNTS_LIMIT
- * accounts are then read in lists of ID_FILTER_CHUNK_SIZE (`readAllByIdChunks`, #735): each list's
- * page from the same cursor, merged and cut to one page, which holds the rows one read of every
- * account would.
+ * come with each event's request as embedded resources, so no second lookup reads them. Type ids
+ * in `types` and `hiddenTypeIds` must have passed `isEventTypeId`. Without a project filter a page
+ * is one round trip. A project filter costs one extra query first, to resolve the projects to their
+ * accounts, and up to PROJECT_ACCOUNTS_LIMIT accounts are then read in lists of
+ * ID_FILTER_CHUNK_SIZE (`readAllByIdChunks`, #735), one request per list, so at most
+ * PROJECT_ACCOUNTS_LIMIT / ID_FILTER_CHUNK_SIZE requests, ID_FILTER_CONCURRENCY at a time: each
+ * list's page from the same cursor, merged and cut to one page, which holds the rows one read of
+ * every account would.
  */
 export async function listTimelineEvents(workspaceId: string, filters: TimelineFilters): Promise<TimelinePage> {
   const supabase = await createClient();
