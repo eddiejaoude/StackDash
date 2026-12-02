@@ -103,6 +103,8 @@ The response has no `expires_in`. StackDash sets the access token's expiry to th
 
 The access token is the API key. Stripe's own check is `curl https://api.stripe.com/v1/customers -u "{{ ACCESS_TOKEN }}"`, which is Basic auth with the token as username. StackDash sends the equivalent, `Authorization: Bearer <access_token>`. The token is already scoped to the installing account, so StackDash sends no `Stripe-Account` header.
 
+A connection's account is the one the exchange recorded (`stripe_user_id`). A sync handed any other account, as after a reconnect that installed the app on another Stripe account, refuses it before any request. The account is then marked not covered on the connection page and skipped until a reconnect lists it again, instead of failing every hour.
+
 StackDash pins the API version with the `Stripe-Version` header to `2026-10-28.endive`, the version the API reference examples used on 2026-10-31.
 
 ### Refresh
