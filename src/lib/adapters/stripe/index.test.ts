@@ -104,6 +104,103 @@ function amounts(metrics: readonly { metricKey: string; amountMinor?: number }[]
   return Object.fromEntries(metrics.map((metric) => [metric.metricKey, metric.amountMinor]));
 }
 
+const seconds = (iso: string) => Date.parse(iso) / 1000;
+// Each UTC date from `first` to `last`, both included.
+const utcDates = (first: string, last: string) => {
+  const dates: string[] = [];
+  for (let at = Date.parse(`${first}T00:00:00Z`); at <= Date.parse(`${last}T00:00:00Z`); at += 86_400_000) {
+    dates.push(new Date(at).toISOString().slice(0, 10));
+  }
+  return dates;
+};
+
+type Transaction = {
+  id: string;
+  amount: number;
+  created: number;
+  currency: string;
+  fee_details: { amount: number; currency: string; type: string }[];
+  type: string;
+};
+
+// A USD charge with a Stripe fee; `index` varies the amounts so that totals are not round.
+const usdCharge = (id: string, created: number, index: number): Transaction => ({
+  id,
+  amount: 1_000 + (index % 7),
+  created,
+  currency: "usd",
+  fee_details: [{ amount: 30 + (index % 3), currency: "usd", type: "stripe_fee" }],
+  type: "charge",
+});
+
+/** `count` USD charges at even steps from `from` to before `to`, both Unix seconds. */
+function usdCharges(count: number, from: number, to: number, prefix = "txn"): Transaction[] {
+  const step = (to - from) / count;
+  return Array.from({ length: count }, (_, index) => usdCharge(`${prefix}_${index}`, from + Math.floor(index * step), index));
+}
+
+/** This month's and the last 30 days' USD figures at `at`, holding every one of `transactions` in them. */
+function usdFigures(transactions: readonly Transaction[], at: Date) {
+  const atMs = at.getTime();
+  const window = (key: string, fromMs: number) => {
+    const inside = transactions.filter((transaction) => transaction.created * 1000 >= fromMs && transaction.created * 1000 <= atMs);
+    return {
+      [`stripe.fees.${key}.usd`]: inside.reduce((sum, transaction) => sum + (transaction.fee_details[0]?.amount ?? 0), 0),
+      [`stripe.revenue.${key}.usd`]: inside.reduce((sum, transaction) => sum + transaction.amount, 0),
+    };
+  };
+  return { ...window("month", Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1)), ...window("last_30_days", atMs - 30 * 86_400_000) };
+}
+
+/**
+ * GET /v1/balance_transactions over `transactions`, newest first, with `created[gte]`, `created[lt]`,
+ * `starting_after`, and `limit` applied the way Stripe documents them. `onPage` runs as each page is
+ * asked for.
+ */
+function balanceHistory(transactions: readonly Transaction[], onPage: () => void = () => undefined): Route {
+  const newestFirst = transactions.toSorted((a, b) => b.created - a.created);
+  return (url) => {
+    onPage();
+    const gte = Number(url.searchParams.get("created[gte]") ?? 0);
+    const lt = Number(url.searchParams.get("created[lt]") ?? Number.POSITIVE_INFINITY);
+    const matching = newestFirst.filter((transaction) => transaction.created >= gte && transaction.created < lt);
+    const after = url.searchParams.get("starting_after");
+    const start = after === null ? 0 : matching.findIndex((transaction) => transaction.id === after) + 1;
+    const limit = Number(url.searchParams.get("limit"));
+    return Response.json({ object: "list", has_more: start + limit < matching.length, data: matching.slice(start, start + limit) });
+  };
+}
+
+/**
+ * A later sync at `at` (no backfillFrom) over `transactions`, with no events. Each balance
+ * transaction page moves the sync's clock on by `msPerPage`, as a slow answer would. `pages` is each
+ * page's `[created[gte], created[lt]]`.
+ */
+async function syncMoneyAt(at: Date, transactions: readonly Transaction[], { cursor, msPerPage = 0 }: { cursor?: string | undefined; msPerPage?: number } = {}) {
+  let clockMs = at.getTime();
+  const { fetch, calls } = fakeFetch({
+    "/v1/balance_transactions": balanceHistory(transactions, () => {
+      clockMs += msPerPage;
+    }),
+    "/v1/events": emptyList,
+  });
+  const { ctx, logger } = context(fetch);
+  const result = await stripeAdapter.sync(
+    { credential: credential(), externalAccountId: accountId, ...(cursor === undefined ? {} : { cursor }) },
+    { ...ctx, now: () => new Date(clockMs) },
+  );
+  const pages = calls
+    .filter((call) => call.url.pathname === "/v1/balance_transactions")
+    .map((call) => [call.url.searchParams.get("created[gte]"), call.url.searchParams.get("created[lt]")]);
+  return { result, logger, pages };
+}
+
+/** The distinct `[created[gte], created[lt]]` ranges of `pages`, in the order they were first read. */
+const ranges = (pages: readonly (string | null)[][]) => [...new Map(pages.map((range) => [range.join(), range])).values()];
+
+/** The UTC days a cursor keeps, with `[fees, revenue]` per currency. */
+const keptDays = (cursor: string | undefined): Record<string, Record<string, [number, number]>> => JSON.parse(cursor ?? "").money.days;
+
 describe("stripeAdapter.buildAuthorizeUrl", () => {
   it("builds the install link with client id, redirect, and state, and no PKCE or scopes", () => {
     const url = stripeAdapter.buildAuthorizeUrl({
@@ -384,13 +481,21 @@ describe("stripeAdapter.sync", () => {
     ]);
     expect(result.events[1]?.body).toBe("The card issuer declined the payment.");
     expect(result.events[0]?.occurredAt).toEqual(new Date(1794308400 * 1000));
-    expect(result.cursor).toBe("1794308400");
+    // The events go on from the newest one, and each finished day of both windows is kept: from the
+    // day the last 30 days start in to yesterday, a day without transactions as {}.
+    expect(JSON.parse(result.cursor ?? "").events).toEqual({ newest: 1794308400 });
+    const kept = keptDays(result.cursor);
+    expect(Object.keys(kept)).toEqual(utcDates("2026-10-11", "2026-11-09"));
+    expect(kept).toMatchObject({ "2026-10-20": { USD: [175, 5000] }, "2026-10-21": {}, "2026-11-05": { USD: [0, -1000] }, "2026-11-09": { JPY: [54, 1500] } });
     expect(result.partialErrors).toBeUndefined();
     // The first sync read back to the start of the 30 days Stripe keeps, 2026-10-11T12:00Z (#724).
     expect(result.eventsCoveredFrom).toBe("2026-10-12");
 
-    const balanceCall = calls.find((call) => call.url.pathname === "/v1/balance_transactions");
-    expect(balanceCall?.url.searchParams.get("created[gte]")).toBe(String(thirtyDaysAgo.getTime() / 1000));
+    // One read holds both windows: from 00:00 UTC on the day the last 30 days start in.
+    const balanceCalls = calls.filter((call) => call.url.pathname === "/v1/balance_transactions");
+    expect(balanceCalls).toHaveLength(1);
+    const balanceCall = balanceCalls[0];
+    expect(balanceCall?.url.searchParams.get("created[gte]")).toBe(String(seconds("2026-10-11T00:00:00Z")));
     expect(balanceCall?.url.searchParams.get("limit")).toBe("100");
     expect(header(balanceCall, "authorization")).toBe("Bearer stripe_access_token_fixture_1");
     expect(header(balanceCall, "stripe-version")).toBe("2026-10-28.endive");
@@ -519,16 +624,21 @@ describe("stripeAdapter.sync", () => {
     expect(logger.warn).toHaveBeenCalledWith("stripe.events.gap", expect.any(Object));
   });
 
-  it("returns no metrics and no events for empty lists, with the cursor at the retention start", async () => {
+  it("returns no metrics and no events for empty lists, with the events at the retention start and every day kept empty", async () => {
     const { fetch } = fakeFetch({ "/v1/balance_transactions": emptyList, "/v1/events": emptyList });
     const { ctx } = context(fetch);
 
-    const result = await stripeAdapter.sync({ credential: credential(), externalAccountId: accountId }, ctx);
+    const { cursor, ...result } = await stripeAdapter.sync({ credential: credential(), externalAccountId: accountId }, ctx);
 
-    expect(result).toEqual({ metrics: [], events: [], cursor: String(retentionStartSeconds), eventsCoveredFrom: "2026-10-12" });
+    expect(result).toEqual({ metrics: [], events: [], eventsCoveredFrom: "2026-10-12" });
+    expect(JSON.parse(cursor ?? "")).toEqual({
+      v: 3,
+      events: { newest: retentionStartSeconds },
+      money: { days: Object.fromEntries(utcDates("2026-10-11", "2026-11-09").map((date) => [date, {}])) },
+    });
   });
 
-  it("stops at the pagination cap of 10 pages and reports no partial money totals", async () => {
+  it("stops the events at 10 pages and the balance transactions at 100, and reports no partial money totals", async () => {
     let counter = 0;
     const page: Route = (url) => {
       counter += 1;
@@ -545,22 +655,30 @@ describe("stripeAdapter.sync", () => {
 
     const balanceCalls = calls.filter((call) => call.url.pathname === "/v1/balance_transactions");
     const eventCalls = calls.filter((call) => call.url.pathname === "/v1/events");
-    expect(balanceCalls).toHaveLength(10);
+    // The clock stands still here, so the page cap stops the balance transactions, not the 30 seconds.
+    expect(balanceCalls).toHaveLength(100);
     expect(eventCalls).toHaveLength(10);
     expect(balanceCalls[0]?.url.searchParams.has("starting_after")).toBe(false);
     expect(balanceCalls[1]?.url.searchParams.get("starting_after")).toMatch(/^txn_page_/);
     expect(result.metrics).toEqual([]);
     expect(result.events).toHaveLength(10);
     // Where the events stopped is kept for the next sync, and nothing is covered yet (#724). Both
-    // lists share one page counter, so the times come from the events read.
+    // lists share one page counter, so the times come from the events read. Every transaction read
+    // is from today, so no day is whole and none is kept.
     const created = result.events.map((event) => event.occurredAt.getTime() / 1000);
     expect(JSON.parse(result.cursor ?? "")).toEqual({
-      v: 2,
-      newest: Math.max(...created),
-      backfill: { since: retentionStartSeconds, until: Math.min(...created) },
+      v: 3,
+      events: { newest: Math.max(...created), backfill: { since: retentionStartSeconds, until: Math.min(...created) } },
+      money: { days: {} },
     });
     expect(result.eventsCoveredFrom).toBeUndefined();
-    expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.any(Object));
+    expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.objectContaining({ pages: 100 }));
+    expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.incomplete", {
+      unknownDays: 31,
+      firstUnknown: "2026-10-11",
+      lastUnknown: "2026-11-10",
+      lastThirtyDaysStartKnown: false,
+    });
     expect(logger.warn).toHaveBeenCalledWith("stripe.events.truncated", expect.any(Object));
   });
 
@@ -622,8 +740,7 @@ describe("stripeAdapter.sync", () => {
       expect(first.result.events).toHaveLength(1_000);
       expect(first.result.eventsCoveredFrom).toBeUndefined();
       const oldestRead = nowSeconds - 1_000 * 1_800;
-      expect(JSON.parse(first.result.cursor ?? "")).toEqual({
-        v: 2,
+      expect(JSON.parse(first.result.cursor ?? "").events).toEqual({
         newest: nowSeconds - 1_800,
         backfill: { since: retentionStartSeconds, until: oldestRead },
       });
@@ -638,7 +755,7 @@ describe("stripeAdapter.sync", () => {
       ]);
       // Everything from 13:00 UTC on 2026-10-11, the start of the 30 days kept then, was read.
       expect(second.result.eventsCoveredFrom).toBe("2026-10-12");
-      expect(second.result.cursor).toBe(String(nowSeconds - 1_800));
+      expect(JSON.parse(second.result.cursor ?? "").events).toEqual({ newest: nowSeconds - 1_800 });
       expect(checkSyncResult(stripeAdapter, accountId, second.result, { now: later })).toEqual([]);
       const read = new Set([...first.result.events, ...second.result.events].map((event) => event.dedupeKey));
       expect(read.size).toBe(times.filter((created) => created >= laterRetentionStart).length);
@@ -659,7 +776,6 @@ describe("stripeAdapter.sync", () => {
 
   describe("on an account's first sync (backfillFrom)", () => {
     const backfill = backfillFrom(now);
-    const seconds = (iso: string) => Date.parse(iso) / 1000;
     const charge = (id: string, iso: string, amount: number, currency = "usd", feeMinor = 0) => ({
       id,
       amount,
@@ -669,23 +785,15 @@ describe("stripeAdapter.sync", () => {
       type: "charge",
     });
     const list = (data: readonly unknown[]): Route => ok({ object: "list", data, has_more: false });
-    // Each UTC date from `first` to `last`, both included.
-    const utcDates = (first: string, last: string) => {
-      const dates: string[] = [];
-      for (let at = Date.parse(`${first}T00:00:00Z`); at <= Date.parse(`${last}T00:00:00Z`); at += 86_400_000) {
-        dates.push(new Date(at).toISOString().slice(0, 10));
-      }
-      return dates;
-    };
     const live = (metrics: readonly AdapterMetric[]) => metrics.filter((metric) => metric.forDate === undefined);
     const onDay = (metrics: readonly AdapterMetric[], forDate: string) => amounts(metrics.filter((metric) => metric.forDate === forDate));
     // `later`: a sync after the first, which has no backfillFrom.
-    const firstSync = async (balanceTransactions: Route, later = false) => {
+    const firstSync = async (balanceTransactions: Route, later = false, clock: () => Date = () => now) => {
       const { fetch, calls } = fakeFetch({ "/v1/balance_transactions": balanceTransactions, "/v1/events": emptyList });
       const { ctx, logger } = context(fetch);
       const result = await stripeAdapter.sync(
         { credential: credential(), externalAccountId: accountId, ...(later ? {} : { backfillFrom: backfill }) },
-        ctx,
+        { ...ctx, now: clock },
       );
       return { calls, logger, result };
     };
@@ -780,18 +888,21 @@ describe("stripeAdapter.sync", () => {
       // A later sync, without backfillFrom: the same rule, with no past days.
       { boundary: "a later sync", oldest: "2026-10-21T12:00:00Z", later: true, firstDay: null, liveAmounts: monthOnly },
     ])(
-      "at the page cap states only the days after the oldest transaction read, and the windows it covers ($boundary)",
+      "at the budget states only the days after the oldest transaction read, and the windows it covers ($boundary)",
       async ({ oldest, currency = "usd", later = false, firstDay, liveAmounts }) => {
         const from = later ? undefined : backfill;
         let page = 0;
-        // Nine pages of today's charges, then the oldest; every page says there is more.
+        let clockMs = now.getTime();
+        // Nine pages of today's charges, then the oldest; every page says there is more, and the
+        // tenth is answered once the 30 seconds are spent, so no page follows it.
         const pages: Route = () => {
           page += 1;
+          if (page === 10) clockMs += 30_000;
           const item =
             page < 10 ? charge(`txn_today_${page}`, new Date(now.getTime() - page * 60_000).toISOString(), 100) : charge("txn_oldest", oldest, 100, currency);
           return Response.json({ object: "list", data: [item], has_more: true });
         };
-        const { calls, logger, result } = await firstSync(pages, later);
+        const { calls, logger, result } = await firstSync(pages, later, () => new Date(clockMs));
 
         expect(calls.filter((call) => call.url.pathname === "/v1/balance_transactions")).toHaveLength(10);
         expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.objectContaining({ oldestCreatedSeconds: seconds(oldest) }));
@@ -867,7 +978,7 @@ describe("stripeAdapter.sync", () => {
     expect(result.partialErrors?.[0]?.missingScopes).toEqual(["balance_read"]);
   });
 
-  it("keeps the previous cursor when events are refused (403)", async () => {
+  it("keeps the events' place in the cursor when events are refused (403)", async () => {
     const { fetch } = fakeFetch({
       "/v1/balance_transactions": emptyList,
       "/v1/events": () => Response.json({}, { status: 403 }),
@@ -879,7 +990,7 @@ describe("stripeAdapter.sync", () => {
       ctx,
     );
 
-    expect(result.cursor).toBe("1794300000");
+    expect(JSON.parse(result.cursor ?? "").events).toEqual({ newest: 1794300000 });
     expect(result.partialErrors?.[0]?.missingScopes).toEqual(["event_read"]);
   });
 
@@ -923,6 +1034,149 @@ describe("stripeAdapter.sync", () => {
     await expect(
       stripeAdapter.sync({ credential: credential(), externalAccountId: accountId }, ctx),
     ).rejects.toBeInstanceOf(InvalidResponseError);
+  });
+});
+
+describe("stripe fees and revenue past 1,000 balance transactions (#774)", () => {
+  const later = new Date(now.getTime() + 3_600_000);
+  const novemberCharges = (count: number, prefix = "txn") => usdCharges(count, seconds("2026-11-01T00:00:00Z"), nowSeconds, prefix);
+
+  it.each([
+    { count: 1_001, pages: 11 },
+    { count: 5_000, pages: 50 },
+  ])("reports both windows in full in one sync past 1,000 balance transactions: $count", async ({ count, pages }) => {
+    const transactions = novemberCharges(count);
+
+    const { result, logger, pages: read } = await syncMoneyAt(now, transactions);
+
+    expect(read).toHaveLength(pages);
+    expect(amounts(result.metrics)).toEqual(usdFigures(transactions, now));
+    expect(logger.warn).not.toHaveBeenCalledWith("stripe.balance_transactions.incomplete", expect.anything());
+    expect(checkSyncResult(stripeAdapter, accountId, result, { now })).toEqual([]);
+  });
+
+  it("reports no partial figure while a read the budget stopped catches up, then both windows in full (5,000 transactions)", async () => {
+    const transactions = novemberCharges(5_000);
+    // A second a page: the 30 pages the budget allows hold the newest 3,000, back to 19:12 UTC on
+    // 2026-11-04, so 2026-11-05 is the first whole day read.
+    const first = await syncMoneyAt(now, transactions, { msPerPage: 1_000 });
+    expect(first.pages).toHaveLength(30);
+    expect(first.result.metrics).toEqual([]);
+    expect(Object.keys(keptDays(first.result.cursor))).toEqual(utcDates("2026-11-05", "2026-11-09"));
+    expect(first.logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.incomplete", {
+      unknownDays: 25,
+      firstUnknown: "2026-10-11",
+      lastUnknown: "2026-11-04",
+      lastThirtyDaysStartKnown: false,
+    });
+
+    const second = await syncMoneyAt(later, transactions, { cursor: first.result.cursor, msPerPage: 1_000 });
+
+    // Today from 00:00 UTC, then the days the first sync did not reach as one range: no kept day again.
+    expect(ranges(second.pages)).toEqual([
+      [String(seconds("2026-11-10T00:00:00Z")), null],
+      [String(seconds("2026-10-11T00:00:00Z")), String(seconds("2026-11-05T00:00:00Z"))],
+    ]);
+    expect(amounts(second.result.metrics)).toEqual(usdFigures(transactions, later));
+    expect(checkSyncResult(stripeAdapter, accountId, second.result, { now: later })).toEqual([]);
+  });
+
+  it("keeps every day it holds and states no partial month when a read is cut short, then restates the month in full", async () => {
+    const earlier = novemberCharges(500);
+    const first = await syncMoneyAt(now, earlier);
+    expect(amounts(first.result.metrics)).toEqual(usdFigures(earlier, now));
+
+    // 4,000 more in the next hour, read at a second a page: the 30 pages the budget allows hold the
+    // newest 3,000 only, so today is not whole and neither window is.
+    const all = [...earlier, ...usdCharges(4_000, nowSeconds, nowSeconds + 3_600, "txn_busy")];
+    const second = await syncMoneyAt(later, all, { cursor: first.result.cursor, msPerPage: 1_000 });
+    expect(second.pages).toHaveLength(30);
+    expect(second.result.metrics).toEqual([]);
+    expect(keptDays(second.result.cursor)).toEqual(keptDays(first.result.cursor));
+    // So the month's fees the first sync stored stay the provider's spend on the dashboard.
+    const shown = dashboardSpendAfterSync(stripeAdapter, [...first.result.metrics, ...second.result.metrics], later);
+    const feesBefore = usdFigures(earlier, now)["stripe.fees.month.usd"] ?? null;
+    expect(shown.provider).toEqual([{ currency: "USD", verifiedMinor: feesBefore, estimatedMinor: null }]);
+
+    // Answered at the usual pace, the next sync reads today again, and only today.
+    const last = new Date(later.getTime() + 3_600_000);
+    const third = await syncMoneyAt(last, all, { cursor: second.result.cursor });
+    expect(ranges(third.pages)).toEqual([[String(seconds("2026-11-10T00:00:00Z")), null]]);
+    expect(amounts(third.result.metrics)).toEqual(usdFigures(all, last));
+  });
+
+  it("reads only from the day after the last day kept, and the last 30 days' first day from their start", async () => {
+    const transactions = utcDates("2026-10-01", "2026-11-10")
+      .flatMap((date, index) => ["06", "18"].map((hour) => usdCharge(`txn_${date}_${hour}`, seconds(`${date}T${hour}:00:00Z`), index)))
+      .filter((transaction) => transaction.created <= nowSeconds);
+    const first = await syncMoneyAt(now, transactions);
+
+    const second = await syncMoneyAt(later, transactions, { cursor: first.result.cursor });
+
+    // The last 30 days start at 13:00 UTC on 2026-10-11: the charge at 18:00 is in them, not the one at 06:00.
+    expect(ranges(second.pages)).toEqual([
+      [String(seconds("2026-11-10T00:00:00Z")), null],
+      [String(seconds("2026-10-11T13:00:00Z")), String(seconds("2026-10-12T00:00:00Z"))],
+    ]);
+    expect(amounts(second.result.metrics)).toEqual(usdFigures(transactions, later));
+    expect(checkSyncResult(stripeAdapter, accountId, second.result, { now: later })).toEqual([]);
+  });
+
+  it("reads nothing of the last 30 days' first day when it is kept without a transaction (boundary)", async () => {
+    const transactions = [usdCharge("txn_november", seconds("2026-11-05T10:00:00Z"), 0)];
+    const first = await syncMoneyAt(now, transactions);
+
+    const second = await syncMoneyAt(later, transactions, { cursor: first.result.cursor });
+
+    expect(ranges(second.pages)).toEqual([[String(seconds("2026-11-10T00:00:00Z")), null]]);
+    expect(amounts(second.result.metrics)).toEqual(usdFigures(transactions, later));
+  });
+
+  it.each([
+    { at: "2026-11-10T00:59:59Z", lastKept: "2026-11-08" },
+    { at: "2026-11-10T01:00:00Z", lastKept: "2026-11-09" },
+  ])("keeps a day once it ended an hour before the sync, reading it again until then ($at)", async ({ at, lastKept }) => {
+    const { result } = await syncMoneyAt(new Date(at), []);
+    expect(Object.keys(keptDays(result.cursor)).at(-1)).toBe(lastKept);
+  });
+
+  it.each([
+    { name: "the newest event's time", cursor: "1794300000" },
+    { name: "an event read catching up (#724)", cursor: JSON.stringify({ v: 2, newest: 1794300000, backfill: { since: retentionStartSeconds, until: 1794000000 } }) },
+  ])("reads both windows afresh after a cursor from before #774, going on with the events from it: $name", async ({ cursor }) => {
+    const transactions = novemberCharges(10);
+
+    const { result, pages } = await syncMoneyAt(now, transactions, { cursor });
+
+    expect(pages).toEqual([[String(seconds("2026-10-11T00:00:00Z")), null]]);
+    expect(amounts(result.metrics)).toEqual(usdFigures(transactions, now));
+    expect(JSON.parse(result.cursor ?? "").events).toEqual({ newest: 1794300000 });
+  });
+
+  it("reads both windows afresh after a cursor it cannot read, and logs it", async () => {
+    const transactions = novemberCharges(10);
+    // A currency code Stripe sends but the cursor never holds: lowercase.
+    const cursor = JSON.stringify({ v: 3, money: { days: { "2026-11-01": { usd: [30, 1000] } } } });
+
+    const { result, pages, logger } = await syncMoneyAt(now, transactions, { cursor });
+
+    expect(logger.warn).toHaveBeenCalledWith("stripe.cursor_invalid", {});
+    expect(pages).toEqual([[String(seconds("2026-10-11T00:00:00Z")), null]]);
+    expect(amounts(result.metrics)).toEqual(usdFigures(transactions, now));
+  });
+
+  it("keeps the days it holds in the cursor when balance transactions are refused (403)", async () => {
+    const first = await syncMoneyAt(now, novemberCharges(10));
+    const { fetch } = fakeFetch({ "/v1/balance_transactions": () => Response.json({}, { status: 403 }), "/v1/events": emptyList });
+
+    const result = await stripeAdapter.sync(
+      { credential: credential(), externalAccountId: accountId, ...(first.result.cursor === undefined ? {} : { cursor: first.result.cursor }) },
+      context(fetch).ctx,
+    );
+
+    expect(result.metrics).toEqual([]);
+    expect(result.partialErrors?.[0]?.missingScopes).toEqual(["balance_read"]);
+    expect(keptDays(result.cursor)).toEqual(keptDays(first.result.cursor));
   });
 });
 
