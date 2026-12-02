@@ -19,6 +19,7 @@ const SITE_IMAGE = {
 
 const ORIGIN = "https://stackdash.example";
 const DOC_PATHS = ["/docs/providers/vercel", "/docs/operations/deploy"];
+const INTEGRATION_PATHS = ["/integrations/vercel", "/integrations/github"];
 const PROJECT_PAGE = { path: "/@acme/acme-web", lastModified: new Date("2026-11-01T09:00:00Z") };
 const LEGAL_PAGES = [
   { path: "/privacy", lastModified: "2026-11-12" },
@@ -26,41 +27,63 @@ const LEGAL_PAGES = [
 ];
 
 describe("sitemapEntries", () => {
-  it("lists the static pages, then every docs page, then the project pages, all absolute", () => {
-    expect(sitemapEntries(ORIGIN, { docPaths: DOC_PATHS, legalPages: [], projectPages: [PROJECT_PAGE] })).toEqual([
+  it("lists the static pages, then every docs page, every integration page, and the project pages, all absolute", () => {
+    expect(
+      sitemapEntries(ORIGIN, { docPaths: DOC_PATHS, integrationPaths: INTEGRATION_PATHS, legalPages: [], projectPages: [PROJECT_PAGE] }),
+    ).toEqual([
       { url: `${ORIGIN}/` },
       { url: `${ORIGIN}/docs` },
+      { url: `${ORIGIN}/integrations` },
       { url: `${ORIGIN}/docs/providers/vercel` },
       { url: `${ORIGIN}/docs/operations/deploy` },
+      { url: `${ORIGIN}/integrations/vercel` },
+      { url: `${ORIGIN}/integrations/github` },
       { url: `${ORIGIN}/@acme/acme-web`, lastModified: PROJECT_PAGE.lastModified },
     ]);
   });
 
   it("lists the legal pages after the static pages, each with the date it last changed", () => {
-    expect(sitemapEntries(ORIGIN, { docPaths: DOC_PATHS, legalPages: LEGAL_PAGES, projectPages: [PROJECT_PAGE] })).toEqual([
+    expect(
+      sitemapEntries(ORIGIN, { docPaths: DOC_PATHS, integrationPaths: INTEGRATION_PATHS, legalPages: LEGAL_PAGES, projectPages: [PROJECT_PAGE] }),
+    ).toEqual([
       { url: `${ORIGIN}/` },
       { url: `${ORIGIN}/docs` },
+      { url: `${ORIGIN}/integrations` },
       { url: `${ORIGIN}/privacy`, lastModified: "2026-11-12" },
       { url: `${ORIGIN}/terms`, lastModified: "2026-11-10" },
       { url: `${ORIGIN}/docs/providers/vercel` },
       { url: `${ORIGIN}/docs/operations/deploy` },
+      { url: `${ORIGIN}/integrations/vercel` },
+      { url: `${ORIGIN}/integrations/github` },
       { url: `${ORIGIN}/@acme/acme-web`, lastModified: PROJECT_PAGE.lastModified },
     ]);
   });
 
-  it("still lists the landing page and /docs with no docs, legal, or project pages", () => {
-    expect(sitemapEntries(ORIGIN, { docPaths: [], legalPages: [], projectPages: [] })).toEqual([{ url: `${ORIGIN}/` }, { url: `${ORIGIN}${DOCS_ROUTE}` }]);
+  it("still lists the landing page, /docs, and /integrations with no docs, integration, legal, or project pages", () => {
+    expect(sitemapEntries(ORIGIN, { docPaths: [], integrationPaths: [], legalPages: [], projectPages: [] })).toEqual([
+      { url: `${ORIGIN}/` },
+      { url: `${ORIGIN}${DOCS_ROUTE}` },
+      { url: `${ORIGIN}/integrations` },
+    ]);
   });
 
   it("writes no double slash when the origin ends with a slash", () => {
-    const urls = sitemapEntries(`${ORIGIN}/`, { docPaths: DOC_PATHS, legalPages: LEGAL_PAGES, projectPages: [PROJECT_PAGE] }).map((entry) => entry.url);
+    const urls = sitemapEntries(`${ORIGIN}/`, {
+      docPaths: DOC_PATHS,
+      integrationPaths: INTEGRATION_PATHS,
+      legalPages: LEGAL_PAGES,
+      projectPages: [PROJECT_PAGE],
+    }).map((entry) => entry.url);
     expect(urls).toEqual([
       `${ORIGIN}/`,
       `${ORIGIN}/docs`,
+      `${ORIGIN}/integrations`,
       `${ORIGIN}/privacy`,
       `${ORIGIN}/terms`,
       `${ORIGIN}/docs/providers/vercel`,
       `${ORIGIN}/docs/operations/deploy`,
+      `${ORIGIN}/integrations/vercel`,
+      `${ORIGIN}/integrations/github`,
       `${ORIGIN}/@acme/acme-web`,
     ]);
   });
@@ -79,7 +102,7 @@ describe("robotsRules", () => {
   });
 
   it("never disallows a public page, a badge, or a card", () => {
-    for (const path of ["/", "/docs", "/docs/providers/vercel", "/@acme/acme-web", "/badge/x/y.svg", "/card/x/y.png", "/opengraph-image"]) {
+    for (const path of ["/", "/docs", "/docs/providers/vercel", "/integrations", "/integrations/vercel", "/@acme/acme-web", "/badge/x/y.svg", "/card/x/y.png", "/opengraph-image"]) {
       expect(ROBOTS_DISALLOW.some((prefix) => path.startsWith(prefix))).toBe(false);
     }
   });
