@@ -295,14 +295,14 @@ isOneToOne: false
                   ]
                 },"external_accounts": {
                   Row: {
-                    "connection_id": string,"created_at": string,"display_name": string,"external_id": string,"first_synced_at": string | null,"id": string,"included": boolean,"kind": string,"project_id": string | null,"sync_cursor": string | null,"updated_at": string,"workspace_id": string
+                    "connection_id": string,"created_at": string,"display_name": string,"events_covered_from": string | null,"external_id": string,"first_synced_at": string | null,"id": string,"included": boolean,"kind": string,"project_id": string | null,"sync_cursor": string | null,"updated_at": string,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "connection_id": string,"created_at"?: string,"display_name": string,"external_id": string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind": string,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id": string
+                    "connection_id": string,"created_at"?: string,"display_name": string,"events_covered_from"?: string | null,"external_id": string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind": string,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id": string
                   }
                   Update: {
-                    "connection_id"?: string,"created_at"?: string,"display_name"?: string,"external_id"?: string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind"?: string,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id"?: string
+                    "connection_id"?: string,"created_at"?: string,"display_name"?: string,"events_covered_from"?: string | null,"external_id"?: string,"first_synced_at"?: string | null,"id"?: string,"included"?: boolean,"kind"?: string,"project_id"?: string | null,"sync_cursor"?: string | null,"updated_at"?: string,"workspace_id"?: string
                   }
                   Relationships: [
                     {
@@ -1253,7 +1253,7 @@ isOneToOne: false
                            },
 "headline_first_readings":
 { Args: { "p_account_ids": (string)[],"p_on_or_before": string,"p_workspace_id": string }; Returns: {
-              "connection_id": string,"snapshot_date": string
+              "connection_id": string,"events_from": string,"snapshot_date": string
             }[]
                            },
 "hook_before_user_created":
