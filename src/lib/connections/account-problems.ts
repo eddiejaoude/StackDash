@@ -34,15 +34,22 @@ export function accountProblem(account: AccountSyncState, connectionStatus: Conn
 
 /**
  * Whether the page can say the connection's other accounts keep syncing: only while the connection
- * is active, since a failed one's syncs are failing for every account, and only when it has an
- * included account that `named` (the accounts the page names) leaves out.
+ * is active with no failed sync since its last good one, that is its last sync read an account.
+ * A failed connection's syncs fail for every account, and so does an active one's while the job
+ * retries a sync that read nothing, such as one the provider's outage stopped before it asked the
+ * accounts the page does not name. And only when it has an included account that `named` (the
+ * accounts the page names) leaves out.
  */
 export function othersKeepSyncing(
-  connectionStatus: ConnectionStatus,
+  connection: Pick<ConnectionSummary, "status" | "consecutive_failures">,
   accounts: readonly Pick<ExternalAccountSummary, "id" | "included">[],
   named: Readonly<{ has: (accountId: string) => boolean }>,
 ): boolean {
-  return connectionStatus === "active" && accounts.some((account) => account.included && !named.has(account.id));
+  return (
+    connection.status === "active" &&
+    connection.consecutive_failures === 0 &&
+    accounts.some((account) => account.included && !named.has(account.id))
+  );
 }
 
 /**

@@ -19,9 +19,10 @@ type ConnectionRow = Database["public"]["Tables"]["connections"]["Row"];
 type ExternalAccountRow = Database["public"]["Tables"]["external_accounts"]["Row"];
 type ProjectRow = Database["public"]["Tables"]["projects"]["Row"];
 
-// granted_scopes says whether the provider simulator made the connection (#131).
+// granted_scopes says whether the provider simulator made the connection (#131). consecutive_failures
+// says whether its last sync read an account (#761), for the connection page.
 const CONNECTION_COLUMNS =
-  "id, provider, status, display_name, authorized_account_label, granted_scopes, missing_scopes, last_synced_at, last_sync_requested_at, created_at" as const;
+  "id, provider, status, display_name, authorized_account_label, granted_scopes, missing_scopes, consecutive_failures, last_synced_at, last_sync_requested_at, created_at" as const;
 
 export type ConnectionSummary = Pick<
   ConnectionRow,
@@ -32,6 +33,7 @@ export type ConnectionSummary = Pick<
   | "authorized_account_label"
   | "granted_scopes"
   | "missing_scopes"
+  | "consecutive_failures"
   | "last_synced_at"
   | "last_sync_requested_at"
   | "created_at"

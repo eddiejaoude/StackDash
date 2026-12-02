@@ -299,7 +299,7 @@ async function ConnectionContent({
           <h2 id="account-problems-title" className="font-semibold text-warning">
             {accountProblems.length === 1 ? "1 account is not syncing" : `${accountProblems.length} accounts are not syncing`}
           </h2>
-          {othersKeepSyncing(connection.status, accounts, problemNoteOf) ? (
+          {othersKeepSyncing(connection, accounts, problemNoteOf) ? (
             <p className="mt-1 leading-6 text-muted">The other accounts of this connection keep syncing.</p>
           ) : null}
           <ul className="mt-3 space-y-3">

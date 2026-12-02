@@ -71,15 +71,21 @@ describe("othersKeepSyncing", () => {
     { id: "acct-archive", included: false },
   ];
 
-  it("says so on an active connection with an included account it does not name (happy path)", () => {
-    expect(othersKeepSyncing("active", accounts, new Set(["acct-sandbox"]))).toBe(true);
+  const synced = { status: "active", consecutive_failures: 0 } as const;
+
+  it("says so on an active connection whose last sync read an account, with an included account it does not name (happy path)", () => {
+    expect(othersKeepSyncing(synced, accounts, new Set(["acct-sandbox"]))).toBe(true);
   });
 
   it.each(["failed", "needs_attention", "revoked", "pending"] as const)("never says so on a %s connection (boundary: not active)", (status) => {
-    expect(othersKeepSyncing(status, accounts, new Set(["acct-sandbox"]))).toBe(false);
+    expect(othersKeepSyncing({ status, consecutive_failures: 0 }, accounts, new Set(["acct-sandbox"]))).toBe(false);
+  });
+
+  it.each([1, 4])("does not say so on an active connection after %i failed syncs, as while the job retries an outage (boundary: read nothing)", (failures) => {
+    expect(othersKeepSyncing({ status: "active", consecutive_failures: failures }, accounts, new Set(["acct-sandbox"]))).toBe(false);
   });
 
   it("does not say so when every included account is named, whatever is excluded (boundary: no other account syncing)", () => {
-    expect(othersKeepSyncing("active", accounts, new Set(["acct-team", "acct-sandbox"]))).toBe(false);
+    expect(othersKeepSyncing(synced, accounts, new Set(["acct-team", "acct-sandbox"]))).toBe(false);
   });
 });
