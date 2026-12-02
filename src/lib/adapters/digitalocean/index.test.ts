@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { findAnomalies } from "@/lib/alerts/anomaly";
 import { toSnapshotRow } from "@/lib/jobs/ingest";
+import { parseDecimal } from "@/lib/money";
 import { backfillFrom } from "../backfill";
 import { AuthRevokedError, InvalidResponseError, PermissionMissingError } from "../errors";
 import { validateAdapterEvents, type ActivityEvent } from "../events";
@@ -16,7 +17,9 @@ import {
   MAX_SKU_METRICS,
   MONTH_TO_DATE_METRIC_KEY,
   SCOPES,
+  skuSpendMetrics,
 } from "./index";
+import { skuLabelParts } from "./sku-label";
 
 // Every fixture below is from documentation, not recorded: the response examples in the
 // DigitalOcean OpenAPI specification (github.com/digitalocean/openapi, commit ace42c4, checked
@@ -34,8 +37,9 @@ import balanceFixture from "./fixtures/balance.json";
 // - invoices.json / invoice-items.json: GET /v2/customers/my/invoices and one invoice's items.
 import invoiceItemsFixture from "./fixtures/invoice-items.json";
 import invoicesFixture from "./fixtures/invoices.json";
-// - insights.json: GET /v2/billing/{urn}/insights/{start}/{end}, with two data points for one SKU
-//   on one day (summed, rounded once) and one point for another team (skipped).
+// - insights.json: GET /v2/billing/{urn}/insights/{start}/{end}, with two data points, two
+//   Droplets, for one SKU on one day (summed, rounded once, the costlier naming the SKU), one
+//   in a Kubernetes cluster's group, and one point for another team (skipped).
 import insightsFixture from "./fixtures/insights.json";
 // - actions.json / droplets.json: GET /v2/actions and GET /v2/droplets.
 import actionsFixture from "./fixtures/actions.json";
@@ -437,11 +441,17 @@ describe("sync", () => {
       timeframe: { type: "period", start: new Date("2026-10-01T00:00:00Z"), end: new Date("2026-11-01T00:00:00Z") },
     });
     // The latest day only (2026-11-04); 0.86 + 0.425 is summed exactly, then rounded half to even
-    // once, and the other team's point is skipped.
+    // once, and the other team's point is skipped, its Droplet too. Each SKU is named after what
+    // it billed: the costlier Droplet and a count of the other, the cluster's group before its pool.
     const daily = result.metrics.filter((item) => item.metricKey.startsWith("digitalocean.daily_spend."));
-    expect(daily.map((item) => [item.metricKey, item.kind, "amountMinor" in item ? item.amountMinor : null])).toEqual([
-      ["digitalocean.daily_spend.sku_1_ks_k8swn_00109", "estimated_spend", 257],
-      ["digitalocean.daily_spend.sku_1_do_drop_0109", "estimated_spend", 128],
+    expect(daily.map((item) => [item.metricKey, item.kind, "amountMinor" in item ? item.amountMinor : null, item.label])).toEqual([
+      [
+        "digitalocean.daily_spend.sku_1_ks_k8swn_00109",
+        "estimated_spend",
+        257,
+        "Daily spend on kubernetes cluster name: 3 nodes - 4 GB / 2 vCPU / 80 GB SSD, SKU 1-KS-K8SWN-00109",
+      ],
+      ["digitalocean.daily_spend.sku_1_do_drop_0109", "estimated_spend", 128, "Daily spend on droplet name (c-2-4GiB) and 1 more, SKU 1-DO-DROP-0109"],
     ]);
     expect(daily[0]?.timeframe).toEqual({
       type: "period",
@@ -1020,5 +1030,115 @@ describe("sync on an account's first sync (backfillFrom)", () => {
     // A sync without backfillFrom has no days before the latest one to compare it with.
     const later = await digitaloceanAdapter.sync(syncInput, makeCtx(routes().fetch).ctx);
     expect(anomalies(later.metrics)).toEqual([]);
+  });
+});
+
+describe("SKU names", () => {
+  const DAY = new Date("2026-11-04T00:00:00Z");
+  type Resource = Readonly<{ amount: string; description?: string | null; group?: string }>;
+  const points = (sku: string, resources: readonly Resource[]) =>
+    resources.map(({ amount, description, group }) => ({ sku, total_amount: parseDecimal(amount), description, group_description: group }));
+  const labels = (sku: string, resources: readonly Resource[]) =>
+    skuSpendMetrics(points(sku, resources), DAY, TEAM, NOW).map((item) => item.label);
+
+  it.each<[string, Resource[], string]>([
+    ["one description", [{ amount: "0.96", description: "web-1 (s-1vcpu-1gb)" }], "Daily spend on web-1 (s-1vcpu-1gb), SKU 1-DO-DROP-0109"],
+    [
+      "several descriptions: the costliest, and how many more",
+      [
+        { amount: "0.32", description: "web-1 (s-1vcpu-1gb)" },
+        { amount: "0.40", description: "web-2 (s-1vcpu-1gb)" },
+        { amount: "0.32", description: "db-proxy (s-1vcpu-1gb)" },
+      ],
+      "Daily spend on web-2 (s-1vcpu-1gb) and 2 more, SKU 1-DO-DROP-0109",
+    ],
+    [
+      "several descriptions that cost the same: the first by name",
+      [
+        { amount: "0.32", description: "web-1" },
+        { amount: "0.32", description: "db-proxy" },
+      ],
+      "Daily spend on db-proxy and 1 more, SKU 1-DO-DROP-0109",
+    ],
+    [
+      "one description over two data points, counted once and summed",
+      [
+        { amount: "0.20", description: "web-1" },
+        { amount: "0.30", description: "web-2" },
+        { amount: "0.20", description: "web-1" },
+      ],
+      "Daily spend on web-1 and 1 more, SKU 1-DO-DROP-0109",
+    ],
+    ["an empty description (boundary): its SKU id alone, as before", [{ amount: "0.16", description: "" }], "Daily spend on SKU 1-DO-DROP-0109"],
+    [
+      "blank, null, and missing descriptions (boundary)",
+      [{ amount: "0.10", description: " \n\t " }, { amount: "0.10", description: null }, { amount: "0.10" }],
+      "Daily spend on SKU 1-DO-DROP-0109",
+    ],
+    [
+      "blank descriptions beside a named one, counted together as one more, as their amount is in the SKU's",
+      [
+        { amount: "0.90", description: "" },
+        { amount: "0.05", description: null },
+        { amount: "0.10", description: "web-1" },
+      ],
+      "Daily spend on web-1 and 1 more, SKU 1-DO-DROP-0109",
+    ],
+    [
+      "the invoice item group before the description",
+      [{ amount: "2.57", description: "3 nodes - 4 GB / 2 vCPU / 80 GB SSD", group: "prod-cluster" }],
+      "Daily spend on prod-cluster: 3 nodes - 4 GB / 2 vCPU / 80 GB SSD, SKU 1-DO-DROP-0109",
+    ],
+    ["a group with no description", [{ amount: "2.57", description: "", group: "prod-cluster" }], "Daily spend on prod-cluster, SKU 1-DO-DROP-0109"],
+    ["runs of whitespace as one space", [{ amount: "0.96", description: "  web-1 \n (s-1vcpu-1gb) " }], "Daily spend on web-1 (s-1vcpu-1gb), SKU 1-DO-DROP-0109"],
+  ])("names a SKU from %s", (_title, resources, label) => {
+    expect(labels("1-DO-DROP-0109", resources)).toEqual([label]);
+  });
+
+  it("cuts a very long description to fit the 120 character label, keeping the count and the SKU id (boundary)", () => {
+    const metrics = skuSpendMetrics(
+      points("1-DO-DROP-0109", [
+        { amount: "1.00", description: "x".repeat(500) },
+        { amount: "0.50", description: "web-2" },
+      ]),
+      DAY,
+      TEAM,
+      NOW,
+    );
+    const [label] = metrics.map((item) => item.label);
+    expect(label).toHaveLength(120);
+    expect(label).toMatch(/^Daily spend on x+… and 1 more, SKU 1-DO-DROP-0109$/);
+    const valid = validateAdapterMetrics("digitalocean", metrics);
+    expect(valid.ok ? [] : valid.issues).toEqual([]);
+    // A SKU id past 40 characters is cut too, so the name keeps room.
+    expect(labels("A".repeat(60), [{ amount: "1.00", description: "web-1" }])).toEqual([`Daily spend on web-1, SKU ${"A".repeat(40)}…`]);
+  });
+
+  it("cuts a description on a whole character when an emoji sits at the cut (boundary)", () => {
+    // The name keeps at most 84 UTF-16 units beside ", SKU 1-DO-DROP-0109": the 84th is the emoji's first half.
+    const metrics = skuSpendMetrics(points("1-DO-DROP-0109", [{ amount: "1.00", description: `${"x".repeat(83)}😀 web-1` }]), DAY, TEAM, NOW);
+    expect(metrics.map((item) => item.label)).toEqual([`Daily spend on ${"x".repeat(83)}…, SKU 1-DO-DROP-0109`]);
+  });
+
+  it("gives each label back as the chart's title and the SKU id, even when a description holds the separator", () => {
+    const metrics = skuSpendMetrics(
+      [
+        ...points("1-DO-DROP-0109", [{ amount: "0.96", description: "web-1 (s-1vcpu-1gb)" }]),
+        ...points("1-SP-SUB-0001", [{ amount: "0.50", description: "assets, SKU list" }]),
+        ...points("1-DB-PG-0003", [{ amount: "0.20", description: "" }]),
+      ],
+      DAY,
+      TEAM,
+      NOW,
+    );
+    expect(metrics.map((item) => skuLabelParts(item.metricKey, item.label))).toEqual([
+      { name: "Daily spend on web-1 (s-1vcpu-1gb)", sku: "1-DO-DROP-0109" },
+      { name: "Daily spend on assets, SKU list", sku: "1-SP-SUB-0001" },
+      // No name: the title already shows the id, as every label stored before names does.
+      null,
+    ]);
+    expect(skuLabelParts("digitalocean.daily_spend.sku_1_ap_pro_0002", "Daily spend on SKU 1-AP-PRO-0002")).toBeNull();
+    // Another metric's label is never split.
+    expect(skuLabelParts(MONTH_TO_DATE_METRIC_KEY, "Daily spend on web-1, SKU 1-DO-DROP-0109")).toBeNull();
   });
 });

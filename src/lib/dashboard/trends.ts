@@ -46,6 +46,7 @@
  *   revenue cards, by the rules those cards and the headline strip apply. Every other series opens
  *   on demand, one disclosure per provider.
  */
+import { skuLabelParts } from "@/lib/adapters/digitalocean/sku-label";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { formatMoney, formatQuantity, formatUtcMonth } from "@/lib/format";
 import { providerName } from "@/lib/providers";
@@ -112,7 +113,10 @@ export type TrendSeries = Readonly<{
   key: string;
   provider: ProviderId;
   metricKey: string;
+  /** What the series measures: the latest row's label, less the SKU id a DigitalOcean SKU's label ends with. */
   label: string;
+  /** Secondary text under the chart's title: a DigitalOcean SKU's id ("SKU 1-DO-DROP-0109"), or null. */
+  detail: string | null;
   measure: TrendMeasure;
   granularity: TrendGranularity;
   points: readonly TrendPoint[];
@@ -242,7 +246,7 @@ export function compareToPrevious(points: readonly TrendPoint[]): TrendCompariso
 /**
  * Trend series for `granularity`, from rows already narrowed to the scope filter. Rows of
  * connections not in `connections` are ignored. Series with no value in the window are left out.
- * Sorted by provider name, then label, then currency or unit.
+ * Sorted by provider name, then label and detail, then currency or unit.
  */
 export function buildTrends(
   rows: readonly TrendRow[],
@@ -339,11 +343,13 @@ export function buildTrends(
       return expected.length === 0 ? { bucket, value: null, estimated: false } : { bucket, value, estimated };
     });
     if (points.every((point) => point.value === null)) continue;
+    const sku = skuLabelParts(builder.metricKey, builder.latest.label);
     series.push({
       key,
       provider: builder.provider,
       metricKey: builder.metricKey,
-      label: builder.latest.label,
+      label: sku?.name ?? builder.latest.label,
+      detail: sku === null ? null : `SKU ${sku.sku}`,
       measure: builder.measure,
       granularity,
       points,
@@ -355,6 +361,7 @@ export function buildTrends(
     (a, b) =>
       providerName(a.provider).localeCompare(providerName(b.provider)) ||
       a.label.localeCompare(b.label) ||
+      (a.detail ?? "").localeCompare(b.detail ?? "") ||
       measureName(a.measure).localeCompare(measureName(b.measure)),
   );
 }
@@ -466,13 +473,21 @@ export function seriesTitle(series: TrendSeries): string {
   return `${series.label} (${providerName(series.provider)}, ${measureName(series.measure)})`;
 }
 
+/**
+ * The title and, when there is one, the secondary text: what names a chart wherever two charts
+ * must never share a name, since two DigitalOcean SKUs can bill resources with the same name.
+ */
+export function seriesName(series: TrendSeries): string {
+  return series.detail === null ? seriesTitle(series) : `${seriesTitle(series)}, ${series.detail}`;
+}
+
 /** The chart's accessible name: the whole trend in one or two sentences. */
 export function trendSummary(series: TrendSeries): string {
   const words = PERIOD_WORDS[series.granularity];
   const available = series.points.filter((point) => point.value !== null);
   const first = available[0];
   const last = available.at(-1);
-  const parts = [`${seriesTitle(series)}, ${words.window}.`];
+  const parts = [`${seriesName(series)}, ${words.window}.`];
   if (first !== undefined && last !== undefined && first.value !== null && last.value !== null) {
     parts.push(
       `From ${formatTrendValue(first.value, series.measure)} on ${bucketLabel(first.bucket, series.granularity)} to ${formatTrendValue(last.value, series.measure)} on ${bucketLabel(last.bucket, series.granularity)}.`,
