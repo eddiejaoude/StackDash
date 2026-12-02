@@ -10,7 +10,14 @@ import { validateAdapterEvents } from "@/lib/adapters/events";
 import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboardSpendAfterSync } from "@/lib/adapters/harness";
 import { validateAdapterMetrics, type AdapterMetric } from "@/lib/adapters/metrics";
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential, type WebhookDescriptor, type WebhookRequest } from "@/lib/adapters/types";
-import { signStripeWebhook, STRIPE_SIGNATURE_HEADER, STRIPE_WEBHOOK_TOLERANCE_SECONDS, stripeAdapter, toActivityEvent } from "./index";
+import {
+  parseExternalTestLink,
+  signStripeWebhook,
+  STRIPE_SIGNATURE_HEADER,
+  STRIPE_WEBHOOK_TOLERANCE_SECONDS,
+  stripeAdapter,
+  toActivityEvent,
+} from "./index";
 // Fixtures are from documentation, not recorded: shaped after the sample responses and object
 // fields on docs/providers/stripe.md, trimmed, with synthetic ids, amounts, and personal data.
 import balanceTransactionsFixture from "./fixtures/balance-transactions.json";
@@ -112,6 +119,69 @@ describe("stripeAdapter.buildAuthorizeUrl", () => {
       state: "state-123",
     });
     expect(stripeAdapter.oauth.pkce).toBe(false);
+  });
+
+  const redirectUri = "https://stackdash.example.com/api/connections/stripe/callback";
+  const linkClient = (link: string) => ({
+    clientId: "ca_fixture_client",
+    clientSecret: new Secret(liveKey),
+    extra: { externalTestLink: new Secret(link) },
+  });
+
+  it("sends the start to the external test link when one is set, with this start's state and redirect", () => {
+    const url = stripeAdapter.buildAuthorizeUrl({
+      client: linkClient("https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize?client_id=ca_fixture_test_link"),
+      state: "state-123",
+      redirectUri,
+    });
+    expect(`${url.origin}${url.pathname}`).toBe("https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize");
+    // The link's own client id is the one Stripe showed for that link's environment.
+    expect(Object.fromEntries(url.searchParams)).toEqual({ client_id: "ca_fixture_test_link", redirect_uri: redirectUri, state: "state-123" });
+  });
+
+  it("adds the client id to an external test link without one, and replaces a copied redirect and state", () => {
+    const url = stripeAdapter.buildAuthorizeUrl({
+      client: linkClient("https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize?redirect_uri=https%3A%2F%2Fold.example%2Fcb&state=copied"),
+      state: "state-123",
+      redirectUri,
+    });
+    expect(Object.fromEntries(url.searchParams)).toEqual({ client_id: "ca_fixture_client", redirect_uri: redirectUri, state: "state-123" });
+  });
+
+  it("refuses to start from an external test link outside Stripe's Marketplace", () => {
+    expect(() =>
+      stripeAdapter.buildAuthorizeUrl({ client: linkClient("https://evil.example/oauth/v2/authorize"), state: "state-123", redirectUri }),
+    ).toThrow("STRIPE_APP_EXTERNAL_TEST_LINK must be the app's external test install link");
+  });
+});
+
+describe("parseExternalTestLink", () => {
+  it.each([
+    ["an external test link", "https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize", "https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize"],
+    ["surrounding whitespace", "  https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize\n", "https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize"],
+    ["an upper case host and the default port", "https://MARKETPLACE.stripe.com:443/oauth/v2/authorize", "https://marketplace.stripe.com/oauth/v2/authorize"],
+  ])("accepts %s", (_title, value, expected) => {
+    expect(parseExternalTestLink(value).href).toBe(expected);
+  });
+
+  it.each([
+    ["empty", ""],
+    ["whitespace only", "   "],
+    ["not a URL", "chnlink_fixture"],
+    ["plain http", "http://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize"],
+    ["another host", "https://evil.example/oauth/v2/authorize"],
+    ["a host that only starts with Stripe's", "https://marketplace.stripe.com.evil.example/oauth/v2/authorize"],
+    ["another Stripe host", "https://connect.stripe.com/oauth/v2/authorize"],
+    ["user info before the host", "https://user@marketplace.stripe.com/oauth/v2/authorize"],
+    ["another port", "https://marketplace.stripe.com:8443/oauth/v2/authorize"],
+    ["the OAuth path without the trailing slash", "https://marketplace.stripe.com/oauth/v2"],
+    ["another path", "https://marketplace.stripe.com/oauth/v1/authorize"],
+    ["dot segments leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/../../apps/authorize"],
+    ["encoded dot segments leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/%2e%2e/%2e%2e/apps"],
+  ])("refuses %s with a message naming the variable", (_title, value) => {
+    expect(() => parseExternalTestLink(value)).toThrow(
+      "STRIPE_APP_EXTERNAL_TEST_LINK must be the app's external test install link, starting with https://marketplace.stripe.com/oauth/v2/.",
+    );
   });
 });
 
