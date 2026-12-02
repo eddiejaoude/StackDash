@@ -144,9 +144,10 @@ export const listExternalAccounts = cache(
 export const CONNECTION_ACCOUNTS_MAX = 500;
 
 /**
- * The included accounts of a connection, by external id, at most CONNECTION_ACCOUNTS_MAX. Through
- * the service role, unlike the reads above: the webhook route and the job tick have no signed-in
- * user, and webhook setup has authorized its caller for the workspace already.
+ * The included accounts of a connection its grant covers (`not_covered_since` null, #761), the ones
+ * its syncs read, by external id, at most CONNECTION_ACCOUNTS_MAX. Through the service role, unlike
+ * the reads above: the webhook route and the job tick have no signed-in user, and webhook setup has
+ * authorized its caller for the workspace already.
  */
 export async function listIncludedAccounts(
   workspaceId: string,
@@ -158,6 +159,7 @@ export async function listIncludedAccounts(
     .eq("workspace_id", workspaceId)
     .eq("connection_id", connectionId)
     .eq("included", true)
+    .is("not_covered_since", null)
     .order("external_id", { ascending: true })
     .limit(CONNECTION_ACCOUNTS_MAX);
   if (error) throw new Error(`External accounts lookup failed (code ${error.code}).`);

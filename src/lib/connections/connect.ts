@@ -23,8 +23,10 @@ import { reconnectMismatch, type ReconnectMismatchCode } from "./oauth-state";
  *
  * A new grant always makes a new connection, so two accounts of the same provider never share a
  * row. Reconnect replaces the credential on the existing connection, keeping its id, its accounts'
- * project assignments, and its history. A connection asked to be the workspace's first (sample
- * data, #287) is made only while the workspace has none, checked in the insert's own transaction.
+ * project assignments, and its history; an account the new grant no longer lists is marked not
+ * covered (#761), so syncs skip it and the connection page names it. A connection asked to be the
+ * workspace's first (sample data, #287) is made only while the workspace has none, checked in the
+ * insert's own transaction.
  */
 
 type ConnectionStatus = Database["public"]["Enums"]["connection_status"];
@@ -96,7 +98,9 @@ export async function completeConnection(input: CompleteConnectionInput): Promis
 
   const missingScopes = adapter.detectMissingPermissions({ scopes: credential.scopes });
   const status = missingScopes.length > 0 ? "needs_attention" : "active";
-  const accounts = (await adapter.listAccounts(credential, ctx)).slice(0, CONNECTION_ACCOUNTS_MAX);
+  // Every account the grant lists, past the stored cap too: a reconnect leaves those covered.
+  const listed = await adapter.listAccounts(credential, ctx);
+  const accounts = listed.slice(0, CONNECTION_ACCOUNTS_MAX);
   const label = authorizedAccountLabel(accounts);
   const now = ctx.now().toISOString();
 
@@ -182,7 +186,9 @@ export async function completeConnection(input: CompleteConnectionInput): Promis
 
     if (accounts.length > 0) {
       // Only discovery columns are written, so on reconnect each account keeps its project and
-      // its included choice; new accounts are included by default.
+      // its included choice; new accounts are included by default. The grant lists them, so each
+      // is covered again, and the failure its last read recorded is cleared for the first sync
+      // after this grant to record anew (#761).
       const { error } = await admin.from("external_accounts").upsert(
         accounts.map((account) => ({
           workspace_id: workspaceId,
@@ -190,10 +196,28 @@ export async function completeConnection(input: CompleteConnectionInput): Promis
           external_id: account.externalId,
           display_name: account.displayName,
           kind: account.kind,
+          not_covered_since: null,
+          last_error_code: null,
+          last_error_reference: null,
         })),
         { onConflict: "connection_id,external_id" },
       );
       if (error) throw new Error(`External accounts upsert failed (code ${error.code}).`);
+    }
+
+    if (reconnectId !== undefined) {
+      // The accounts of the connection this grant no longer lists, such as the team a reconnect to
+      // another team left (#761): marked not covered as of this grant, so syncs skip them instead
+      // of failing on them, and the page names them. In one statement through
+      // mark_accounts_not_covered, whose body carries the listed ids that a Data API filter would
+      // carry in its URL.
+      const { error } = await admin.rpc("mark_accounts_not_covered", {
+        p_workspace_id: workspaceId,
+        p_connection_id: connectionId,
+        p_listed_external_ids: listed.map((account) => account.externalId),
+        p_at: now,
+      });
+      if (error) throw new Error(`Marking accounts not covered failed (code ${error.code}).`);
     }
 
     const { error: updateError } = await admin
