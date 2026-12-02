@@ -176,6 +176,11 @@ function formOf(init: RequestInit | undefined): Record<string, string> {
 const shortLivedTokens: Route = (_url, init) =>
   Response.json(formOf(init)["grant_type"] === "client_credentials" ? tokenClientCredentials : tokenTeamShortLived);
 
+/** The token endpoint answering the code exchange with `exchange` and a client credentials request with `installation`. */
+function tokenEndpoint(exchange: object, installation: object): Route {
+  return (_url, init) => Response.json(formOf(init)["grant_type"] === "client_credentials" ? installation : exchange);
+}
+
 /** What a client credentials request for the team's installation sends. */
 const renewalForm = {
   grant_type: "client_credentials",
@@ -196,6 +201,8 @@ function makeCtx(fetch: FetchLike, extra: Record<string, Secret> = { integration
   return { ctx, logger };
 }
 
+// As stored before #799, with the installing user's id beside the team id; `readScope` reads only
+// the team id, so these also cover the credentials connected before then.
 const teamCredential: OAuthCredential = {
   accessToken: new Secret(ACCESS_TOKEN),
   scopes: [...vercelAdapter.oauth.scopes],
@@ -205,7 +212,7 @@ const teamCredential: OAuthCredential = {
 
 const hobbyCredential: OAuthCredential = {
   ...teamCredential,
-  metadata: { configurationId: "icfg_ijgU3GzRxyz7nGpwwsSmbNkI", userId: USER_ID },
+  metadata: { configurationId: tokenHobby.installation_id, userId: USER_ID },
 };
 
 const teamSync = { credential: teamCredential, externalAccountId: TEAM_ID };
@@ -314,6 +321,21 @@ const exchangeInput = {
   callbackParams,
 };
 
+/** A Hobby install's callback: no `teamId`, and the Hobby fixture's installation. */
+const hobbyExchangeInput = {
+  ...exchangeInput,
+  callbackParams: {
+    code: callbackParams.code,
+    configurationId: tokenHobby.installation_id,
+    state: callbackParams.state,
+    next: callbackParams.next,
+    source: callbackParams.source,
+  },
+};
+
+/** The client credentials example answered for the Hobby installation, which has no team. */
+const hobbyClientCredentials = { ...tokenClientCredentials, installation_id: tokenHobby.installation_id, team_id: null };
+
 describe("vercelAdapter.exchangeCode", () => {
   it("posts the code, then stores a client credentials token for the installation with its expiry, never the exchange's token", async () => {
     const api = fakeVercel({ "/v2/oauth/access_token": shortLivedTokens });
@@ -335,7 +357,7 @@ describe("vercelAdapter.exchangeCode", () => {
     expect(credential.accessToken.reveal()).toBe(tokenClientCredentials.access_token);
     expect(credential.expiresAt).toEqual(new Date(NOW.getTime() + tokenClientCredentials.expires_in * 1000));
     expect(credential.refreshToken).toBeUndefined();
-    expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, userId: USER_ID, teamId: TEAM_ID });
+    expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, teamId: TEAM_ID });
     expect(credential.tokenType).toBe("Bearer");
     // The scopes the installation approved, never the token response's own `scope`.
     expect(credential.scopes).toEqual(vercelAdapter.oauth.scopes);
@@ -352,7 +374,7 @@ describe("vercelAdapter.exchangeCode", () => {
     expect(credential.accessToken.reveal()).toBe(ACCESS_TOKEN);
     expect(credential.expiresAt).toBeUndefined();
     expect(credential.refreshToken).toBeUndefined();
-    expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, userId: USER_ID, teamId: TEAM_ID });
+    expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, teamId: TEAM_ID });
     expect(credential.tokenType).toBe("Bearer");
     expect(credential.scopes).toEqual(vercelAdapter.oauth.scopes);
     expect(JSON.stringify(credential)).not.toContain(ACCESS_TOKEN);
@@ -361,20 +383,68 @@ describe("vercelAdapter.exchangeCode", () => {
   it("omits teamId from metadata for a Hobby install (team_id null, no teamId callback param)", async () => {
     const api = fakeVercel({ "/v2/oauth/access_token": () => Response.json(tokenHobby) });
     const { ctx } = makeCtx(api.fetch);
-    const hobbyParams = {
-      code: callbackParams.code,
-      configurationId: tokenHobby.installation_id,
-      state: callbackParams.state,
-      next: callbackParams.next,
-      source: callbackParams.source,
-    };
 
-    const credential = await vercelAdapter.exchangeCode(
-      { ...exchangeInput, callbackParams: hobbyParams },
-      ctx,
-    );
+    const credential = await vercelAdapter.exchangeCode(hobbyExchangeInput, ctx);
 
     expect(credential.metadata).toEqual({ configurationId: tokenHobby.installation_id, userId: USER_ID });
+  });
+
+  it.each([
+    {
+      name: "a short-lived token, neither response naming the user",
+      exchange: { ...tokenTeamShortLived, user_id: undefined },
+      installation: { ...tokenClientCredentials, user_id: undefined },
+      requests: 2,
+    },
+    { name: "a long-lived token", exchange: { ...tokenTeam, user_id: undefined }, installation: tokenClientCredentials, requests: 1 },
+  ])("connects a team whose code exchange has no user_id, identified by its team id: $name", async ({ exchange, installation, requests }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": tokenEndpoint(exchange, installation) });
+    const { ctx } = makeCtx(api.fetch);
+
+    const credential = await vercelAdapter.exchangeCode(exchangeInput, ctx);
+
+    expect(api.callsTo("/v2/oauth/access_token")).toHaveLength(requests);
+    expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, teamId: TEAM_ID });
+    await expect(vercelAdapter.listAccounts(credential, ctx)).resolves.toEqual([
+      { externalId: TEAM_ID, displayName: "My Team", kind: "team" },
+    ]);
+  });
+
+  it.each([
+    { name: "both token responses name it", exchange: { ...tokenHobby, expires_in: 3600 }, installation: hobbyClientCredentials },
+    {
+      name: "only the client credentials response names it",
+      exchange: { ...tokenHobby, user_id: undefined, expires_in: 3600 },
+      installation: hobbyClientCredentials,
+    },
+    {
+      name: "only the code exchange names it",
+      exchange: { ...tokenHobby, expires_in: 3600 },
+      installation: { ...hobbyClientCredentials, user_id: undefined },
+    },
+  ])("identifies a Hobby install with short-lived tokens by its user when $name", async ({ exchange, installation }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": tokenEndpoint(exchange, installation) });
+    const { ctx } = makeCtx(api.fetch);
+
+    const credential = await vercelAdapter.exchangeCode(hobbyExchangeInput, ctx);
+
+    expect(credential.accessToken.reveal()).toBe(tokenClientCredentials.access_token);
+    expect(credential.metadata).toEqual({ configurationId: tokenHobby.installation_id, userId: USER_ID });
+    await expect(vercelAdapter.listAccounts(credential, ctx)).resolves.toEqual([
+      { externalId: USER_ID, displayName: "Vercel personal account", kind: "user" },
+    ]);
+  });
+
+  it.each([
+    { name: "a short-lived token, neither response naming the user", exchange: { ...tokenHobby, user_id: undefined, expires_in: 3600 }, requests: 2 },
+    { name: "a long-lived token whose code exchange has no user_id", exchange: { ...tokenHobby, user_id: undefined }, requests: 1 },
+  ])("refuses a Hobby install it cannot identify as invalid_response (boundary): $name", async ({ exchange, requests }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": tokenEndpoint(exchange, { ...hobbyClientCredentials, user_id: undefined }) });
+
+    await expect(vercelAdapter.exchangeCode(hobbyExchangeInput, makeCtx(api.fetch).ctx)).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    expect(api.callsTo("/v2/oauth/access_token")).toHaveLength(requests);
   });
 
   it.each([
@@ -485,11 +555,15 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
    * `exchange`, and stored as the callback stores it; `tickAt` runs the job tick at a later time, a
    * due sync of the connection included. Like Vercel, the fake refuses a token once its
    * `expires_in` has run out (401), which is how polling stopped an hour after connecting. Each
-   * client credentials request gets a new token, or the refusal `refuseRenewals` sets, and
+   * client credentials request gets a new token in the body `installation` (the documentation's
+   * example by default), or the refusal `refuseRenewals` sets, and
    * `lockHeld` records for each whether the connection's refresh lock was held while Vercel was
    * asked.
    */
-  async function connectTeam(exchange: Readonly<{ access_token: string; expires_in?: number }>) {
+  async function connectTeam(
+    exchange: Readonly<{ access_token: string; expires_in?: number; user_id?: string | undefined }>,
+    installation: object = tokenClientCredentials,
+  ) {
     let clock = NOW;
     const now = () => clock;
     const store = new MemoryJobStore(now);
@@ -511,7 +585,7 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
         issued += 1;
         const accessToken = `test-installation-access-token-${issued}`;
         expiresAt.set(accessToken, clock.getTime() + tokenClientCredentials.expires_in * 1000);
-        return Response.json({ ...tokenClientCredentials, access_token: accessToken });
+        return Response.json({ ...installation, access_token: accessToken });
       },
     });
     const fetch: FetchLike = async (input, init) => {
@@ -617,6 +691,19 @@ describe("vercelAdapter tokens through the sync job (#757)", () => {
     expect(readTokens(team.api.calls)).toEqual(new Set([`Bearer ${ACCESS_TOKEN}`]));
   });
 
+  it("connects and syncs a team when neither token response carries user_id (#799)", async () => {
+    const team = await connectTeam({ ...tokenTeamShortLived, user_id: undefined }, { ...tokenClientCredentials, user_id: undefined });
+    expect(team.credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, teamId: TEAM_ID });
+
+    // The first sync with the token connecting stored, the second after renewing it.
+    for (const minutes of [1, 61]) {
+      expect(await team.tickAt(new Date(NOW.getTime() + minutes * MINUTE_MS))).toMatchObject({ status: "succeeded" });
+    }
+
+    expect(team.store.savedCredentials.map((credential) => credential.metadata)).toEqual([team.credential.metadata]);
+    expect(team.connection).toMatchObject({ status: "active", consecutive_failures: 0, last_error_code: null });
+  });
+
   it.each([
     {
       name: "400 invalid_grant, the installation removed",
@@ -699,6 +786,13 @@ describe("vercelAdapter.listAccounts", () => {
       tokenType: teamCredential.tokenType,
     };
     await expect(vercelAdapter.listAccounts(bare, ctx)).rejects.toBeInstanceOf(AuthRevokedError);
+  });
+
+  it("asks for reconnection when a Hobby credential has no user id (boundary)", async () => {
+    const api = fakeVercel();
+    const withoutUser: OAuthCredential = { ...hobbyCredential, metadata: { configurationId: tokenHobby.installation_id } };
+    await expect(vercelAdapter.listAccounts(withoutUser, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(AuthRevokedError);
+    expect(api.calls).toHaveLength(0);
   });
 });
 

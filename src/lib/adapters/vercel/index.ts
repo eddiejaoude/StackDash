@@ -43,6 +43,7 @@ import {
   WebhookEnvelopeSchema,
   type BillingCharge,
   type Deployment,
+  type InstallationToken,
 } from "./schemas";
 
 /**
@@ -186,18 +187,38 @@ const BILLING_CURRENCY = "USD";
 
 const HttpsUrlSchema = z.url({ protocol: /^https$/ });
 
-type VercelScope = Readonly<{ configurationId: string; userId: string; teamId?: string }>;
+/**
+ * The Vercel scope stored with the grant by `exchangeCode`: a team, identified by its id, or a Hobby
+ * account, which has no team and is identified by its user id instead.
+ */
+type VercelScope = Readonly<{ configurationId: string } & ({ teamId: string } | { teamId?: undefined; userId: string })>;
 
-/** The Vercel scope (team or Hobby account) stored with the grant by `exchangeCode`. */
+/**
+ * Reads the scope back from the credential metadata. A team credential stored before #799 also
+ * carries `userId`; it is not read, since the team id identifies the account.
+ */
 function readScope(credential: OAuthCredential): VercelScope {
   const configurationId = credential.metadata?.["configurationId"];
-  const userId = credential.metadata?.["userId"];
   const teamId = credential.metadata?.["teamId"];
-  if (configurationId === undefined || userId === undefined) {
-    // Only a reconnection rebuilds the metadata, so the runner should ask for one.
-    throw new AuthRevokedError("Vercel credential is missing its installation metadata; reconnect Vercel");
+  const userId = credential.metadata?.["userId"];
+  if (configurationId !== undefined && teamId !== undefined) return { configurationId, teamId };
+  if (configurationId !== undefined && userId !== undefined) return { configurationId, userId };
+  // Only a reconnection rebuilds the metadata, so the runner should ask for one.
+  throw new AuthRevokedError("Vercel credential is missing its installation metadata; reconnect Vercel");
+}
+
+/**
+ * The metadata `readScope` reads: the installation, and the id of the account it covers. A team is
+ * its `team_id`. A Hobby account (`team_id` null) is its user, from `userId`, which is undefined
+ * when neither token response named one: that install is refused rather than stored with no
+ * account to sync (#799).
+ */
+function installationMetadata(installationId: string, teamId: string | null, userId: string | undefined): Record<string, string> {
+  if (teamId !== null) return { configurationId: installationId, teamId };
+  if (userId === undefined) {
+    throw new InvalidResponseError("Vercel named no team or user for the installation", { endpoint: TOKEN_URL });
   }
-  return teamId === undefined ? { configurationId, userId } : { configurationId, userId, teamId };
+  return { configurationId: installationId, userId };
 }
 
 function authorization(credential: OAuthCredential): Record<string, string> {
@@ -270,15 +291,10 @@ async function requestToken<T>(ctx: OAuthContext, form: Readonly<Record<string, 
  * `installation_id`), requested with the client credentials grant (Migrating to Short-Lived Access
  * Tokens, "Request a short-lived token", checked 2026-12-02). The client id and secret go in the
  * form body, as the code exchange sends them: Vercel takes them there or in HTTP Basic, never both.
- * No `scope`, which Vercel refuses: the token keeps the scopes the installation approved, so the
- * grant's scopes and metadata carry over. Vercel issues no refresh token; renewing is this same
- * request again.
+ * No `scope`, which Vercel refuses: the token keeps the scopes the installation approved. Vercel
+ * issues no refresh token; renewing is this same request again.
  */
-async function installationToken(
-  ctx: OAuthContext,
-  configurationId: string,
-  grant: Pick<OAuthCredential, "scopes" | "metadata">,
-): Promise<OAuthCredential> {
+async function installationToken(ctx: OAuthContext, configurationId: string): Promise<InstallationToken> {
   const token = await requestToken(
     ctx,
     {
@@ -296,6 +312,15 @@ async function installationToken(
   if (token.installation_id !== configurationId) {
     throw new InvalidResponseError("Vercel returned a token for a different installation", { endpoint: TOKEN_URL });
   }
+  return token;
+}
+
+/** The credential for an installation token, keeping the grant's scopes and metadata. */
+function installationCredential(
+  ctx: OAuthContext,
+  token: InstallationToken,
+  grant: Pick<OAuthCredential, "scopes" | "metadata">,
+): OAuthCredential {
   return {
     accessToken: new Secret(token.access_token),
     // From `expires_in`: Vercel says not to assume every token lasts exactly an hour.
@@ -1192,25 +1217,26 @@ export const vercelAdapter: ProviderAdapter = {
       });
     }
 
-    const metadata: Record<string, string> = {
-      configurationId: token.installation_id,
-      userId: token.user_id,
-    };
-    if (token.team_id !== null) metadata["teamId"] = token.team_id;
-
     // The token response lists no scopes, so the grant is recorded as the scopes the adapter
     // requests. An integration still registered with `project` grants that too; StackDash never
     // uses it.
-    const grant = { scopes: [...scopes], metadata };
     if (token.expires_in === undefined) {
       // A long-lived token, from an integration created before Vercel issued short-lived ones:
       // stored as it is, with no `expiresAt`, so it is never renewed.
-      return { accessToken: new Secret(token.access_token), tokenType: "Bearer", ...grant };
+      return {
+        accessToken: new Secret(token.access_token),
+        tokenType: "Bearer",
+        scopes: [...scopes],
+        metadata: installationMetadata(token.installation_id, token.team_id, token.user_id),
+      };
     }
     // Vercel says not to use the token the code exchange returns, "including your first call after
     // installation", but to request one with the client credentials grant (Building Integrations
-    // with Vercel REST API, "Use short-lived access tokens", checked 2026-12-02).
-    return installationToken(ctx, token.installation_id, grant);
+    // with Vercel REST API, "Use short-lived access tokens", checked 2026-12-02). Its response also
+    // names the user, for a Hobby install whose code exchange did not.
+    const installation = await installationToken(ctx, token.installation_id);
+    const metadata = installationMetadata(token.installation_id, token.team_id, token.user_id ?? installation.user_id);
+    return installationCredential(ctx, installation, { scopes: [...scopes], metadata });
   },
 
   /**
@@ -1220,7 +1246,7 @@ export const vercelAdapter: ProviderAdapter = {
    * twice at once. A long-lived token has no `expiresAt` and never comes here.
    */
   async refreshTokens(credential, ctx) {
-    return installationToken(ctx, readScope(credential).configurationId, credential);
+    return installationCredential(ctx, await installationToken(ctx, readScope(credential).configurationId), credential);
   },
 
   async listAccounts(credential, ctx): Promise<ExternalAccount[]> {
@@ -1251,7 +1277,7 @@ export const vercelAdapter: ProviderAdapter = {
 
   async sync(input, ctx) {
     const scope = readScope(input.credential);
-    const accountId = scope.teamId ?? scope.userId;
+    const accountId = scope.teamId === undefined ? scope.userId : scope.teamId;
     if (input.externalAccountId !== accountId) {
       throw new Error("Vercel sync was handed an external account the credential does not cover");
     }

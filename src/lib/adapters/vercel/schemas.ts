@@ -41,12 +41,16 @@ const isoDateTime = z.iso.datetime({ offset: true }).transform((text) => new Dat
  * that issues short-lived tokens, which expire within an hour; a long-lived token, from an
  * integration created before those, has none. Never a `refresh_token`: Vercel renews a token with
  * the client credentials grant instead (Migrating to Short-Lived Access Tokens, checked 2026-12-02).
+ * `user_id` is optional: both documentation pages show it, but Vercel's reference integration
+ * accepts a response without it (vercel/example-marketplace-integration `a06457a4`), and a team is
+ * identified by `team_id` anyway. `exchangeCode` refuses a Hobby install only when no response
+ * names its user (#799).
  */
 export const TokenResponseSchema = z.object({
   token_type: z.string().min(1),
   access_token: z.string().min(1),
   installation_id: z.string().min(1),
-  user_id: z.string().min(1),
+  user_id: z.string().min(1).optional(),
   // Null when installed on a Hobby account.
   team_id: z.string().min(1).nullable(),
   expires_in: z.int().positive().optional(),
@@ -55,16 +59,19 @@ export const TokenResponseSchema = z.object({
 /**
  * The same endpoint with `grant_type=client_credentials`, which Vercel answers with a short-lived
  * token: the fields read from it. `expires_in` is required, since a token with no expiry could never
- * be renewed in time. `user_id` and `team_id` are left out because they describe the installation,
- * which the code exchange already recorded, and `scope` because the token keeps the scopes the
- * installation approved.
+ * be renewed in time. `user_id` is read only when connecting a Hobby account whose code exchange
+ * left it out. `team_id` is left out because the code exchange already recorded it, and `scope`
+ * because the token keeps the scopes the installation approved.
  */
 export const InstallationTokenSchema = TokenResponseSchema.pick({
   token_type: true,
   access_token: true,
   installation_id: true,
+  user_id: true,
   expires_in: true,
 }).required({ expires_in: true });
+
+export type InstallationToken = z.infer<typeof InstallationTokenSchema>;
 
 /** `GET /v2/teams/{teamId}`. */
 export const TeamSchema = z.object({
