@@ -72,9 +72,9 @@ const baseShape = {
   provenance: ProvenanceSchema,
   resetsAt: z.date().optional(),
   // The UTC day a past reading is for (#706): stored as that day's snapshot instead of the day it
-  // was read. Stated on an account's first sync, and a finished day on any sync. The shapes it may
-  // take are checked by `validateAdapterMetrics` and documented in docs/adapters.md, "Past days on
-  // the first sync".
+  // was read. Stated on an account's first sync, and a finished day or a finished month on any
+  // sync. The shapes it may take are checked by `validateAdapterMetrics` and documented in
+  // docs/adapters.md, "Past days on the first sync".
   forDate: z.iso.date().optional(),
 };
 
@@ -160,23 +160,26 @@ export type MetricValidationOptions = Readonly<{
   /**
    * The first UTC date (`YYYY-MM-DD`) a past day may be stated for (`backfillFrom`,
    * src/lib/adapters/backfill.ts). Set only on an account's first sync: without it, only a finished
-   * day may set `forDate`, from the same 62 days before its `retrievedAt`, and any other past day
-   * fails the batch.
+   * day or a finished month may set `forDate`, from the same 62 days before its `retrievedAt`, and
+   * any other past day fails the batch.
    */
   backfillFrom?: string | undefined;
 }>;
 
 const DAY_MS = 86_400_000;
 
-type PastDayShape = "daily_amount" | "finished_day" | "point";
+type PastDayShape = "daily_amount" | "finished_day" | "finished_month" | "point";
 
 /**
- * Which of the three past day shapes a metric for `forDate` takes, or null for none:
+ * Which of the four past day shapes a metric for `forDate` takes, or null for none:
  * - a daily amount, a running total's past day: what the total gained on `forDate`, over exactly
  *   that UTC day;
  * - a finished day, a reading whose live form is already one finished UTC day stored the day
  *   after (PostHog's daily signups): stated as the live reading would have been on `forDate`, so
  *   over the UTC day before it;
+ * - a finished month, a running total's final reading once its UTC month has ended (GitHub's
+ *   previous month, read again for late usage): stated on the month's last day, over exactly that
+ *   month, as a correction of the month to date the month's last live reading stored there;
  * - a point, a gauge read at an instant inside `forDate` (a star count).
  */
 function pastDayShape(metric: AdapterMetric, forDate: string): PastDayShape | null {
@@ -190,7 +193,28 @@ function pastDayShape(metric: AdapterMetric, forDate: string): PastDayShape | nu
   const to = timeframe.end.getTime();
   if (from === start && to === start + DAY_MS) return "daily_amount";
   if (from === start - DAY_MS && to === start) return "finished_day";
+  const day = new Date(start);
+  const monthStart = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), 1);
+  const nextMonthStart = Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + 1, 1);
+  // `forDate` is the month's last day, and the period is that whole month.
+  if (from === monthStart && to === nextMonthStart && to === start + DAY_MS) return "finished_month";
   return null;
+}
+
+/**
+ * Whether a metric is a running total, as the readers define one: a period from the first day of a
+ * UTC month that was still open when it was read (a month to date).
+ */
+function isRunningTotal(metric: AdapterMetric): boolean {
+  const { timeframe } = metric;
+  const read = metric.retrievedAt.getTime();
+  return (
+    timeframe.type === "period" &&
+    timeframe.start.getTime() % DAY_MS === 0 &&
+    timeframe.start.getUTCDate() === 1 &&
+    timeframe.start.getTime() <= read &&
+    timeframe.end.getTime() >= read
+  );
 }
 
 /** Kind plus currency or unit: what a past day must share with its key's live reading. */
@@ -230,6 +254,12 @@ function utcDay(at: Date): string {
  *   the same account and key, that reading must be a finished day of the same kind and currency or
  *   unit too: a later sync's past day replaces a stored row, and this keeps that row of its own
  *   shape, never a running total's day replaced by one day's amount.
+ * - A finished month is a running total's final reading, stated on its month's last day once the
+ *   month has ended, so any sync may state it, as a correction of the month to date the month's
+ *   last live reading stored there (GitHub's previous month, which late usage changes). When the
+ *   batch holds a live reading of the same account and key, that reading must be a running total
+ *   of the same kind and currency or unit: the key's live form is a month to date, so the row a
+ *   finished month replaces belongs to the same running total.
  * - It is stored on its own day (`toSnapshotRow`), so no live reading of its account and key is
  *   stored on that day, and no other past day of the batch states the same account, key, and day:
  *   either would replace the other without a word.
@@ -254,8 +284,8 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
     const { forDate } = metric;
     if (forDate === undefined) continue;
     const shape = pastDayShape(metric, forDate);
-    if (backfillFrom === undefined && shape !== "finished_day") {
-      issues.push({ index, path: "forDate", message: "only a finished day is stated after an account's first sync" });
+    if (backfillFrom === undefined && shape !== "finished_day" && shape !== "finished_month") {
+      issues.push({ index, path: "forDate", message: "only a finished day or a finished month is stated after an account's first sync" });
       continue;
     }
     const from = backfillFrom ?? backfillStart(metric.retrievedAt);
@@ -276,7 +306,7 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
       issues.push({
         index,
         path: "timeframe",
-        message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+        message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, exactly the UTC month that ends with it, or a point inside it",
       });
       continue;
     }
@@ -293,6 +323,18 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
       }
       continue;
     }
+    if (shape === "finished_month") {
+      const reading = live.find((other) => other.externalAccountId === metric.externalAccountId && other.metricKey === metric.metricKey);
+      if (reading !== undefined && (measureOf(reading) !== measureOf(metric) || !isRunningTotal(reading))) {
+        issues.push({
+          index,
+          path: "timeframe",
+          message:
+            "a finished month's live reading must be a running total of the same kind and currency or unit: a period from the first day of a UTC month, still open when it was read",
+        });
+      }
+      continue;
+    }
     const counterpart = live.find(
       (other) => other.externalAccountId === metric.externalAccountId && other.metricKey === metric.metricKey && measureOf(other) === measureOf(metric),
     );
@@ -304,17 +346,7 @@ function pastDayIssues(entries: readonly Readonly<{ index: number; metric: Adapt
       issues.push({ index, path: "forDate", message: "must be before the UTC day its live reading was read" });
     }
     if (shape === "point") continue;
-    const total = counterpart.timeframe;
-    const read = counterpart.retrievedAt.getTime();
-    if (
-      !(
-        total.type === "period" &&
-        total.start.getTime() % DAY_MS === 0 &&
-        total.start.getUTCDate() === 1 &&
-        total.start.getTime() <= read &&
-        total.end.getTime() >= read
-      )
-    ) {
+    if (!isRunningTotal(counterpart)) {
       issues.push({
         index,
         path: "timeframe",
