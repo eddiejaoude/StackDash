@@ -11,6 +11,7 @@ import { checkAdapterDeclaration, checkSyncResult, checkWebhookOutcome, dashboar
 import { validateAdapterMetrics, type AdapterMetric } from "@/lib/adapters/metrics";
 import { Secret, type FetchLike, type OAuthContext, type OAuthCredential, type WebhookDescriptor, type WebhookRequest } from "@/lib/adapters/types";
 import {
+  moneyMetrics,
   parseExternalTestLink,
   signStripeWebhook,
   STRIPE_SIGNATURE_HEADER,
@@ -18,6 +19,7 @@ import {
   stripeAdapter,
   toActivityEvent,
 } from "./index";
+import { BalanceTransactionSchema } from "./schemas";
 // Fixtures are from documentation, not recorded: shaped after the sample responses and object
 // fields on docs/providers/stripe.md, trimmed, with synthetic ids, amounts, and personal data.
 import balanceTransactionsFixture from "./fixtures/balance-transactions.json";
@@ -1174,9 +1176,29 @@ describe("stripe fees and revenue past 1,000 balance transactions (#774)", () =>
     expect(keptInPart(third.result.cursor)).toBeUndefined();
   });
 
-  it("reads back only to the page that reaches yesterday, and the last 30 days' first day from their start", async () => {
-    const transactions = tenMinuteCharges("2026-10-01T00:00:00Z", "2026-11-10T12:00:00Z");
+  it("carries refunds, fees billed on their own, and a second currency through the days kept into a later sync", async () => {
+    const transactions: Transaction[] = [
+      ...tenMinuteCharges("2026-10-01T00:00:00Z", "2026-11-10T12:00:00Z"),
+      // A day whose revenue nets below zero.
+      { id: "txn_refund", amount: -250_000, created: seconds("2026-11-05T09:35:00Z"), currency: "usd", fee_details: [], type: "refund" },
+      // A fee billed as its own transaction, and a fee credit that leaves its day's fees below zero.
+      { id: "txn_fee", amount: -1_500, created: seconds("2026-11-03T08:05:00Z"), currency: "usd", fee_details: [], type: "stripe_fee" },
+      { id: "txn_fee_credit", amount: 9_000, created: seconds("2026-10-25T08:05:00Z"), currency: "usd", fee_details: [], type: "stripe_fee" },
+      // A second currency, on one day.
+      {
+        id: "txn_eur",
+        amount: 4_200,
+        created: seconds("2026-10-20T15:05:00Z"),
+        currency: "eur",
+        fee_details: [{ amount: 150, currency: "eur", type: "stripe_fee" }],
+        type: "charge",
+      },
+    ];
     const first = await syncMoneyAt(now, transactions);
+    const kept = keptDays(first.result.cursor);
+    expect(kept["2026-10-20"]?.EUR).toEqual([150, 4_200]);
+    expect(kept["2026-10-25"]?.USD?.[0]).toBeLessThan(0);
+    expect(kept["2026-11-05"]?.USD?.[1]).toBeLessThan(0);
 
     const second = await syncMoneyAt(later, transactions, { cursor: first.result.cursor });
 
@@ -1187,7 +1209,9 @@ describe("stripe fees and revenue past 1,000 balance transactions (#774)", () =>
       [String(seconds("2026-10-11T13:00:00Z")), String(seconds("2026-10-12T00:00:00Z"))],
     ]);
     expect(second.readBackTo).toBe("2026-11-09");
-    expect(amounts(second.result.metrics)).toEqual(usdFigures(transactions, later));
+    // `moneyMetrics` totals the same transactions directly: an independent reading of both windows.
+    const read = BalanceTransactionSchema.array().parse(transactions);
+    expect(amounts(second.result.metrics)).toEqual(amounts(moneyMetrics(read, later, accountId, context(fakeFetch({}).fetch).ctx)));
     expect(checkSyncResult(stripeAdapter, accountId, second.result, { now: later })).toEqual([]);
   });
 
