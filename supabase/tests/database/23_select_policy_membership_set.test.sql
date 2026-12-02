@@ -150,6 +150,10 @@ insert into public.onboarding_checklist_dismissals (workspace_id, user_id)
 select workspace_id, user_id from public.workspace_members
 where workspace_id in ('283000a0-0000-4000-8000-000000000000', '283000b0-0000-4000-8000-000000000000');
 
+-- Each workspace has released one handle (#703).
+insert into public.workspace_handle_history (workspace_id, handle)
+select id, 'released-' || ws from rls283.ws;
+
 -- What the caller reads of A and B, table by table, through row level security.
 create function rls283.visible_counts()
 returns table (tbl text, row_count integer)
@@ -182,6 +186,7 @@ as $$
     union all select 'onboarding_checklist_dismissals', (select count(*)::integer from public.onboarding_checklist_dismissals where workspace_id in (select id from ab))
     union all select 'project_achievements', (select count(*)::integer from public.project_achievements where workspace_id in (select id from ab))
     union all select 'project_achievement_publications', (select count(*)::integer from public.project_achievement_publications where workspace_id in (select id from ab))
+    union all select 'workspace_handle_history', (select count(*)::integer from public.workspace_handle_history where workspace_id in (select id from ab))
   ) as counts (tbl, row_count)
   order by tbl
 $$;
@@ -214,7 +219,8 @@ cross join unnest(array[
   'activity_events', 'activity_event_daily_counts', 'budgets', 'alert_rules', 'triggered_alerts', 'sync_jobs',
   'sync_jobs without a workspace', 'notification_destinations', 'alert_rule_destinations', 'anomaly_mutes',
   'published_metrics', 'published_metric_views', 'project_pages', 'api_keys', 'notification_preferences',
-  'onboarding_checklist_dismissals', 'project_achievements', 'project_achievement_publications'
+  'onboarding_checklist_dismissals', 'project_achievements', 'project_achievement_publications',
+  'workspace_handle_history'
 ]) as t (tbl);
 grant select on rls283.expected to authenticated;
 
@@ -264,7 +270,8 @@ select results_eq(
       ('project_achievement_publications', 'viewer'),
       ('project_achievements', 'viewer'), ('project_pages', 'viewer'), ('projects', 'viewer'),
       ('published_metric_views', 'viewer'), ('published_metrics', 'viewer'), ('sync_jobs', 'viewer'),
-      ('triggered_alerts', 'viewer'), ('usage_snapshots', 'viewer'), ('workspace_members', 'viewer'),
+      ('triggered_alerts', 'viewer'), ('usage_snapshots', 'viewer'), ('workspace_handle_history', 'viewer'),
+      ('workspace_members', 'viewer'),
       ('workspaces', 'viewer')
   $$,
   'membership set policies: every workspace table reads through current_user_workspace_ids at its role');
