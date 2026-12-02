@@ -2,6 +2,7 @@ import { aggregateDashboard, type CurrencyAmounts } from "@/lib/dashboard/aggreg
 import { toSnapshotRow } from "@/lib/jobs/ingest";
 import type { LogFields } from "@/lib/log/logger";
 import { AchievementSchema, achievementRuleMetricKey, achievementRuleTypeIds } from "./achievements";
+import { eventsCoveredFromProblem } from "./backfill";
 import { EventTypeSchema, validateAdapterEvents } from "./events";
 import { CurrencySchema, validateAdapterMetrics, type AdapterMetric, type MetricValidationOptions } from "./metrics";
 import {
@@ -383,24 +384,38 @@ function batchProblems(label: string, batch: BatchValidation<unknown>): string[]
   return batch.ok ? [] : batch.issues.map((issue) => `${label}[${issue.index}].${issue.path}: ${issue.message}`);
 }
 
+/** What `checkSyncResult` needs besides the result: the metrics' `backfillFrom`, and the clock. */
+export type SyncResultCheckOptions = MetricValidationOptions &
+  Readonly<{
+    /** When the sync ran, so a coverage date after its UTC day is a problem. */
+    now?: Date | undefined;
+  }>;
+
 /**
  * One `sync` result against the gates the sync runner applies before storing anything
  * (`src/lib/jobs/sync-connection.ts`), plus what the dashboard and achievements assume: every
  * metric kind is a declared capability, a declared projection is estimated spend, and a declared
  * daily total is usage over exactly one whole UTC day. Pass `backfillFrom` for a result of an
  * account's first sync, as the sync runner does (`SyncInput.backfillFrom`): without it, any past
- * day (`AdapterMetric.forDate`) other than a finished day is a problem.
+ * day (`AdapterMetric.forDate`) other than a finished day is a problem. Pass `now` to check that
+ * `eventsCoveredFrom` is not after the sync's UTC day, as the sync runner does; without it only the
+ * date's form is checked.
  */
 export function checkSyncResult(
   adapter: ProviderAdapter<string>,
   externalAccountId: string,
   result: SyncResult,
-  options: MetricValidationOptions = {},
+  options: SyncResultCheckOptions = {},
 ): string[] {
   const problems = [
     ...batchProblems("metrics", validateAdapterMetrics(adapter.id, result.metrics, options)),
     ...batchProblems("events", validateAdapterEvents(adapter.eventTypes, result.events)),
   ];
+  if (result.eventsCoveredFrom !== undefined) {
+    const problem = eventsCoveredFromProblem(result.eventsCoveredFrom, options.now);
+    if (problem !== undefined) problems.push(problem);
+    if (!adapter.capabilities.events) problems.push("eventsCoveredFrom is set but capabilities.events is false");
+  }
 
   const items = [
     ...result.metrics.map((item, index) => [`metrics[${index}]`, item.externalAccountId] as const),

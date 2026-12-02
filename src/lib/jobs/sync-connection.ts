@@ -7,7 +7,7 @@ import {
   PermissionMissingError,
   RateLimitedError,
 } from "@/lib/adapters/errors";
-import { backfillFrom } from "@/lib/adapters/backfill";
+import { backfillFrom, eventsCoveredFromProblem } from "@/lib/adapters/backfill";
 import { validateAdapterEvents } from "@/lib/adapters/events";
 import { validateAdapterMetrics } from "@/lib/adapters/metrics";
 import { declaredProjectedSpend } from "@/lib/adapters/registry";
@@ -204,9 +204,10 @@ async function syncConnection(
   const missingScopes = new Set(adapter.detectMissingPermissions({ scopes: credential.scopes }));
 
   for (const account of accounts) {
-    // Only an account's first sync may state past days (#706); a later one, a reconnect included
-    // (it keeps first_synced_at), only reads on. The clock is read before the adapter's, so every
-    // past day it states falls before the day it reads.
+    // Only an account's first sync may state past days (#706) and reads events from that day on
+    // (#724); a later one, a reconnect included (it keeps first_synced_at), only reads on, from its
+    // cursor. The clock is read before the adapter's, so every past day it states falls before the
+    // day it reads.
     const backfill = account.first_synced_at === null ? backfillFrom(deps.now()) : undefined;
     const result = await adapter.sync(
       {
@@ -220,9 +221,14 @@ async function syncConnection(
 
     const metrics = validateAdapterMetrics(adapter.id, result.metrics, { backfillFrom: backfill });
     const events = validateAdapterEvents(adapter.eventTypes, result.events);
-    if (!metrics.ok || !events.ok) {
+    const coverage = result.eventsCoveredFrom === undefined ? undefined : eventsCoveredFromProblem(result.eventsCoveredFrom, deps.now());
+    if (!metrics.ok || !events.ok || coverage !== undefined) {
       throw new InvalidResponseError(`${adapter.id} adapter returned an invalid batch`, {
-        cause: { metricIssues: metrics.ok ? [] : metrics.issues, eventIssues: events.ok ? [] : events.issues },
+        cause: {
+          metricIssues: metrics.ok ? [] : metrics.issues,
+          eventIssues: events.ok ? [] : events.issues,
+          ...(coverage === undefined ? {} : { coverageIssue: coverage }),
+        },
       });
     }
     const foreign =
@@ -268,7 +274,17 @@ async function syncConnection(
       extraEvents: summary === null ? [] : [summary],
       cursor: result.cursor,
       syncedAt,
+      eventsCoveredFrom: result.eventsCoveredFrom,
     });
+    // The day the account's events count from, once its event read has reached it (#724).
+    if (account.events_covered_from === null && result.eventsCoveredFrom !== undefined) {
+      deps.log.info("sync.events_covered", {
+        connectionId: key.connectionId,
+        accountId: account.id,
+        provider: adapter.id,
+        coveredFrom: result.eventsCoveredFrom,
+      });
+    }
   }
 
   // Recovery: a success ends any failure episode, so the next failure starts a new one.

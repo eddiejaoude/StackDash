@@ -26,8 +26,11 @@ import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncCo
  * - Events insert on (workspace_id, dedupe_key). An event already stored only gains a body it was
  *   stored without (#499): a webhook delivery that lacks a detail the poll reads, such as Vercel's
  *   error code, gets it from the next poll. Nothing else of a stored event ever changes.
- * - The cursor and the account's first_synced_at (#677) are stored last, in one update, so a crash
- *   before it only makes the next sync re-read events that the dedupe key then skips.
+ * - The cursor, the account's first_synced_at (#677), and its events_covered_from (#724) are stored
+ *   last, in one update, so a crash before it only makes the next sync re-read events that the
+ *   dedupe key then skips, and an account is never marked covered before its events are stored.
+ *   events_covered_from is written once: a later report, such as a read started again after an
+ *   unreadable cursor, never moves it.
  */
 
 export const ALLOWANCE_RESET_TYPE_ID = "stackdash.allowance_reset";
@@ -181,6 +184,9 @@ export type IngestInput = Readonly<{
   cursor: string | undefined;
   // When the sync ran: stored as the account's first_synced_at if it has none yet (#677).
   syncedAt: Date;
+  // Already checked with eventsCoveredFromProblem: the first UTC day from which the adapter has
+  // read every event of the account (#724), stored as events_covered_from if it has none yet.
+  eventsCoveredFrom?: string | undefined;
 }>;
 
 export async function ingestSyncResult(input: IngestInput): Promise<void> {
@@ -211,5 +217,6 @@ export async function ingestSyncResult(input: IngestInput): Promise<void> {
   const cursor = input.cursor ?? null;
   if (cursor !== account.sync_cursor) patch.sync_cursor = cursor;
   if (account.first_synced_at === null) patch.first_synced_at = input.syncedAt.toISOString();
+  if (account.events_covered_from === null && input.eventsCoveredFrom !== undefined) patch.events_covered_from = input.eventsCoveredFrom;
   if (Object.keys(patch).length > 0) await store.updateAccount(connection.workspace_id, account.id, patch);
 }
