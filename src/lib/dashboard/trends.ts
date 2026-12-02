@@ -18,11 +18,20 @@
  *   monthly read returns a month's daily amounts already summed into the month to date they make
  *   from its first day (`usage_snapshot_monthly_latest`), which is the account's value for the
  *   month only when it runs through the month's last day.
+ * - A finished month (`isFinishedMonth`: a running total's final reading, stated on its month's
+ *   last day once the month ended, #732) is plotted as its own amount: in the daily view, the month
+ *   to date of that last day; in the monthly view, the month's value. In the monthly view it has
+ *   the shape of the month to date a month's daily amounts make (`plottedValue`'s
+ *   `pastMonthToDate`: a period from the month's first day through its snapshot date, read on a
+ *   later day), and is plotted because it runs through the month's last day, so a change to that
+ *   test must keep it. When it replaced a first sync's daily amount of the month's last day, the
+ *   monthly read returns two rows for that month, its daily amounts' (above) and the finished
+ *   month, which is the newer, so it is the month's value.
  * - An account is expected in a bucket from its first row on. For an account with a running
- *   total, that is its first row that can make a whole value: a live row, or a daily amount on a
- *   month's first day. So the part month a first sync's daily amounts start in, before the day
- *   they reach back to, counts as not connected yet and never makes another account's figure
- *   unavailable, as before #706. One that has stopped reporting (no
+ *   total, that is its first row that can make a whole value (`firstWhole`): a live row, a finished
+ *   month, or a daily amount on a month's first day. So the part month a first sync's daily
+ *   amounts start in, before the day they reach back to, counts as not connected yet and never
+ *   makes another account's figure unavailable, as before #706. One that has stopped reporting (no
  *   row since `snapshotWindowStart(now)`, the dashboard's window) is expected only up to the
  *   bucket of its last row, in both granularities (#308), so a stopped account never makes a
  *   later day or month unavailable, and the daily and monthly views agree about it. The cost, in
@@ -194,7 +203,8 @@ function plottedValue(builder: SeriesBuilder, account: string, row: TrendRow, gr
   const monthStart = Date.parse(`${row.snapshot_date.slice(0, 7)}-01T00:00:00.000Z`);
   const day = Date.parse(`${row.snapshot_date}T00:00:00.000Z`);
   if (granularity === "monthly") {
-    // Read on a later day, over the month's first day through its snapshot date: daily amounts summed.
+    // Read on a later day, over the month's first day through its snapshot date: daily amounts
+    // summed, or a finished month (`isFinishedMonth`), which runs through the month's last day.
     const pastMonthToDate =
       row.period_start !== null &&
       row.period_end !== null &&
