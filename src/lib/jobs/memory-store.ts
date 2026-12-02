@@ -740,7 +740,8 @@ export class MemoryJobStore implements JobStore {
     if (endpoint === undefined) return [];
     return this.accounts
       .flatMap((account) => {
-        if (account.external_id !== externalAccountId || !account.included) return [];
+        // An account the connection's grant no longer covers is no target (#761).
+        if (account.external_id !== externalAccountId || !account.included || account.not_covered_since !== null) return [];
         const connection = this.#connection({ workspaceId: account.workspace_id, connectionId: account.connection_id });
         if (!this.#isWebhookTarget(connection, provider, endpoint)) return [];
         // Named with the account (#497): only that installation's connections; none recorded is no match.

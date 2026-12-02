@@ -318,6 +318,26 @@ describe("runWebhookJob", () => {
     expect(failures.map((event) => event.workspace_id)).toEqual([WORKSPACE_B]);
   });
 
+  it.each([
+    { name: "events", outcome: events([deployment]) },
+    { name: "an uninstall", outcome: uninstall },
+  ])("applies $name naming an account the reconnect's grant left out to nothing, so the reconnected connection stays active (boundary: not covered, #761)", async ({ outcome }) => {
+    const harness = setup();
+    // Reconnected to another team a minute before StackDash was removed from the first: fake-acct-1,
+    // the first team's account, stays included and is not covered as of the grant.
+    const grantedAt = new Date(UNINSTALLED_AT.getTime() - 60_000).toISOString();
+    const connection = harness.connect(WORKSPACE_A, { granted_at: grantedAt });
+    for (const account of harness.store.accounts) account.not_covered_since = grantedAt;
+    harness.store.addAccount({ workspace_id: WORKSPACE_A, connection_id: connection.id, external_id: "fake-acct-2" });
+    const job = await harness.deliver(outcome);
+
+    expect(await runWebhookJob(job, harness.deps, harness.delivered)).toEqual({ status: "succeeded" });
+    expect(connection).toMatchObject({ status: "active", last_error_code: null });
+    expect(harness.store.events).toEqual([]);
+    expect(harness.delivered.size).toBe(0);
+    expect(harness.infos.map((line) => line.event)).toContain("webhook.no_targets");
+  });
+
   describe("an uninstall naming an installation (#480)", () => {
     const INSTALLATION = "fake-installation-1";
     const installationUninstall = {

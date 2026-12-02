@@ -3,13 +3,14 @@
 -- nullable, which members read and nobody writes through the Data API. mark_accounts_not_covered
 -- marks the connection's accounts a reconnect's grant did not list, as of the grant, keeps the time
 -- of an account already marked, never touches another connection's accounts, and is the service
--- role's alone. Rows are seeded as postgres (the migration owner, which bypasses RLS), and the
--- rollback removes them.
+-- role's alone. list_webhook_targets then leaves a marked account out of the targets of a delivery
+-- naming it, and still matches its connection by installation. Rows are seeded as postgres (the
+-- migration owner, which bypasses RLS), and the rollback removes them.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(17);
+select plan(20);
 
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
 values
@@ -22,11 +23,12 @@ values ('c5400002-0000-4000-8000-000000000001', 'Account errors team', 'c5400001
 insert into public.workspace_members (workspace_id, user_id, role)
 values ('c5400002-0000-4000-8000-000000000001', 'c5400001-0000-4000-8000-000000000001', 'owner');
 
--- The connection a reconnect regrants, and another one with an account of the same external id.
-insert into public.connections (id, workspace_id, provider, status, display_name, poll_interval_seconds)
+-- The connection a reconnect regrants, under an installation, and another one with an account of
+-- the same external id.
+insert into public.connections (id, workspace_id, provider, status, display_name, poll_interval_seconds, external_installation_id)
 values
-  ('c5400003-0000-4000-8000-000000000001', 'c5400002-0000-4000-8000-000000000001', 'fake', 'active', 'Regranted', 3600),
-  ('c5400003-0000-4000-8000-000000000002', 'c5400002-0000-4000-8000-000000000001', 'fake', 'active', 'Other', 3600);
+  ('c5400003-0000-4000-8000-000000000001', 'c5400002-0000-4000-8000-000000000001', 'fake', 'active', 'Regranted', 3600, 'inst-regranted'),
+  ('c5400003-0000-4000-8000-000000000002', 'c5400002-0000-4000-8000-000000000001', 'fake', 'active', 'Other', 3600, null);
 
 insert into public.external_accounts (id, workspace_id, connection_id, external_id, display_name, kind, not_covered_since)
 values
@@ -117,6 +119,21 @@ select throws_ok(
   $$ select public.mark_accounts_not_covered('c5400002-0000-4000-8000-000000000001', 'c5400003-0000-4000-8000-000000000001', null, now()) $$,
   '22023'::char(5), null::text,
   'mark_accounts_not_covered: refuses a call without the listed ids rather than quietly marking nothing');
+
+-- ---------------------------------------------------------------------------
+-- list_webhook_targets: a delivery naming an account reaches it only where the grant covers it.
+-- ---------------------------------------------------------------------------
+select results_eq(
+  $$ select connection_id, account_id from public.list_webhook_targets('fake', 'acct-dropped') $$,
+  $$ values ('c5400003-0000-4000-8000-000000000002'::uuid, 'c5400005-0000-4000-8000-000000000004'::uuid) $$,
+  'list_webhook_targets: an account the grant no longer covers is no target, and another connection''s covered account with that id still is');
+select is_empty(
+  $$ select * from public.list_webhook_targets('fake', 'acct-dropped-earlier') $$,
+  'list_webhook_targets: events or an uninstall naming only a not covered account reach no connection');
+select results_eq(
+  $$ select connection_id, account_id from public.list_webhook_targets('fake', p_installation_id => 'inst-regranted') $$,
+  $$ values ('c5400003-0000-4000-8000-000000000001'::uuid, null::uuid) $$,
+  'list_webhook_targets: an uninstall naming the installation still reaches its connection, whatever its accounts'' coverage');
 
 select * from finish();
 

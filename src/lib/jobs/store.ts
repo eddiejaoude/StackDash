@@ -340,11 +340,12 @@ export interface JobStore {
   loadWebhookDelivery(deliveryRowId: string): Promise<WebhookDeliveryRecord | null>;
   /**
    * Where a delivery's external account lands: every included external account with that
-   * provider and external id on an active, failed, or needs_attention connection (everything but
-   * pending and revoked; failed connections are still polled, so push is the path still working),
-   * across workspaces for an app-level URL, and only within the endpoint's own connection when
-   * `endpointId` is set. With an `installationId` (#497), only on connections whose
-   * `external_installation_id` is that installation: a connection with none recorded is no target.
+   * provider and external id that its connection's grant covers (`not_covered_since` null, #761),
+   * on an active, failed, or needs_attention connection (everything but pending and revoked;
+   * failed connections are still polled, so push is the path still working), across workspaces
+   * for an app-level URL, and only within the endpoint's own connection when `endpointId` is set.
+   * With an `installationId` (#497), only on connections whose `external_installation_id` is that
+   * installation: a connection with none recorded is no target.
    */
   listWebhookTargets(
     input: Readonly<{ provider: ProviderId; externalAccountId: string; installationId: string | null; endpointId: string | null }>,
