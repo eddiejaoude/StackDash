@@ -326,10 +326,17 @@ describe("buildAuthorizeUrl", () => {
   it("is https for every live adapter, the only scheme the start route's handoff page accepts", () => {
     for (const id of liveProviderIds) {
       const adapter = getAdapter(id);
+      // Required extras only: an optional one, such as Stripe's external test link, has its own
+      // format, which the adapter's tests cover.
+      const optional = new Set(adapter.oauth.optionalExtraKeys ?? []);
       const client = {
         clientId: "client-id",
         clientSecret: new Secret("client-secret"),
-        extra: Object.fromEntries(Object.keys(adapter.oauth.extraEnv ?? {}).map((key) => [key, new Secret("stackdash")])),
+        extra: Object.fromEntries(
+          Object.keys(adapter.oauth.extraEnv ?? {})
+            .filter((key) => !optional.has(key))
+            .map((key) => [key, new Secret("stackdash")]),
+        ),
       };
       const url = adapter.buildAuthorizeUrl({
         client,

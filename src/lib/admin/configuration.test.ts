@@ -150,6 +150,19 @@ describe("providers", () => {
     expect(setup.get("resend")).toMatchObject({ status: "info", summary: "Not set", variables: ["RESEND_CLIENT_SECRET"] });
     expect(setup.get("polar")).toMatchObject({ status: "ok", summary: "Set", variables: [] });
   });
+
+  it.each([
+    ["absent: the public link, as before", "", "ok", "Set", []],
+    ["a link under the Marketplace's OAuth path", "https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize", "ok", "Set", ["STRIPE_APP_EXTERNAL_TEST_LINK"]],
+    ["a link on another host", "https://evil.example/oauth/v2/authorize", "attention", "Invalid", ["STRIPE_APP_EXTERNAL_TEST_LINK"]],
+  ])("checks the Stripe external test link when it is %s", (_title, link, status, summary, variables) => {
+    vi.stubEnv("STRIPE_APP_CLIENT_ID", "ca_fixture_client");
+    vi.stubEnv("STRIPE_APP_SECRET_KEY", "sk_live_fixture_owner");
+    vi.stubEnv("STRIPE_APP_EXTERNAL_TEST_LINK", link);
+    const stripe = providerSetup().find(({ provider }) => provider === "stripe")?.check;
+    expect(stripe).toMatchObject({ status, summary, variables });
+    expect(stripe?.detail).not.toContain("evil.example");
+  });
 });
 
 it("never returns a configured value, only whether it is set", () => {

@@ -3,6 +3,7 @@ import "server-only";
 import { FAKE_PROVIDER_ENABLE_ENV } from "@/lib/adapters/fake";
 import { isFakeProviderEnabled, liveProviderSetup } from "@/lib/adapters/registry";
 import { isProviderSimulationEnabled, SIMULATE_PROVIDERS_ENV } from "@/lib/adapters/simulated";
+import { parseExternalTestLink, STRIPE_EXTERNAL_TEST_LINK_ENV } from "@/lib/adapters/stripe";
 import type { LiveProviderId } from "@/lib/adapters/types";
 import { currentKeyId } from "@/lib/crypto/credentials";
 import { clientIpEnv, emailEnv, isComingSoon, launchListEnv, publicEnv, serverEnv, superAdminEmails } from "@/lib/env";
@@ -176,20 +177,46 @@ function launchListCheck(): ConfigCheck {
 
 export type ProviderSetup = Readonly<{ provider: LiveProviderId; check: ConfigCheck }>;
 
+/**
+ * STRIPE_APP_EXTERNAL_TEST_LINK (#754), parsed by the adapter that uses it: null when it is not
+ * set, otherwise whether connecting Stripe goes through it or fails on it.
+ */
+function stripeExternalTestLink(): { valid: true } | { valid: false; message: string } | null {
+  const value = process.env[STRIPE_EXTERNAL_TEST_LINK_ENV];
+  if (value === undefined || isBlank(value)) return null;
+  try {
+    parseExternalTestLink(value);
+    return { valid: true };
+  } catch (error) {
+    return { valid: false, message: messageOf(error) };
+  }
+}
+
 /** Whether each live provider's OAuth app is registered here, in catalog order. */
 export function providerSetup(): ProviderSetup[] {
   const simulated = isProviderSimulationEnabled();
   return liveProviderSetup().map(({ provider, missing }): ProviderSetup => {
     const name = PROVIDER_NAMES[provider];
     if (missing.length === 0) {
+      const registered = simulated ? "OAuth app registered. Simulated while simulation is on." : "OAuth app registered.";
+      const link = provider === "stripe" ? stripeExternalTestLink() : null;
+      if (link?.valid === false) {
+        return {
+          provider,
+          check: { name, variables: [STRIPE_EXTERNAL_TEST_LINK_ENV], status: "attention", summary: "Invalid", detail: link.message },
+        };
+      }
       return {
         provider,
         check: {
           name,
-          variables: [],
+          variables: link === null ? [] : [STRIPE_EXTERNAL_TEST_LINK_ENV],
           status: "ok",
           summary: "Set",
-          detail: simulated ? "OAuth app registered. Simulated while simulation is on." : "OAuth app registered.",
+          detail:
+            link === null
+              ? registered
+              : `${registered} The real app connects through the external test link. Remove ${STRIPE_EXTERNAL_TEST_LINK_ENV} before submitting the app for Stripe's review.`,
         },
       };
     }
