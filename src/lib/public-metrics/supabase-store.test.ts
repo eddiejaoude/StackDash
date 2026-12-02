@@ -234,6 +234,42 @@ describe("createSupabaseMetricStore accounts", () => {
     expect(requests.find((request) => request.table === "connections")?.returned).toBe(2);
   });
 
+  it.each([
+    { name: "one under the list size", connections: ID_FILTER_CHUNK_SIZE - 1, lists: 1 },
+    { name: "exactly the list size", connections: ID_FILTER_CHUNK_SIZE, lists: 1 },
+    { name: "one over the list size", connections: ID_FILTER_CHUNK_SIZE + 1, lists: 2 },
+    { name: "ACCOUNTS_LIMIT", connections: ACCOUNTS_LIMIT, lists: 2 },
+  ])("reads every account on its own connection in requests the gateway accepts (boundary: $name)", async ({ connections: connectionCount, lists }) => {
+    // One account per connection, and the last connection revoked, so its account drops out as in one read.
+    const connections: Row[] = Array.from({ length: connectionCount }, (_, index) => ({
+      id: uuid(3, index),
+      workspace_id: WORKSPACE_ID,
+      provider: "github",
+      status: index === connectionCount - 1 ? "revoked" : "active",
+      created_at: "2026-01-01T00:00:00.000Z",
+      last_synced_at: null,
+      granted_scopes: [],
+    }));
+    const accounts: Row[] = Array.from({ length: connectionCount }, (_, index) => ({
+      id: uuid(1, index),
+      connection_id: uuid(3, index),
+      workspace_id: WORKSPACE_ID,
+      project_id: PROJECT_ID,
+      included: true,
+    }));
+    const { db, requests } = fakeSupabase({ external_accounts: accounts, connections });
+    const read = await createSupabaseMetricStore(db, WORKSPACE_ID, PROJECT_SCOPE).accounts();
+    expect(read.map((account) => account.accountId)).toEqual(Array.from({ length: connectionCount - 1 }, (_, index) => uuid(1, index)));
+
+    const connectionReads = requests.filter((request) => request.table === "connections");
+    expect(connectionReads).toHaveLength(lists);
+    // Each list is an `in.(…)` filter of at most ID_FILTER_CHUNK_SIZE ids, and together they ask for every connection once.
+    const idLists = connectionReads.map((request) => request.filters.find(([column]) => column === "id")?.[1].replace(/^in\.\((.*)\)$/, "$1").split(",") ?? []);
+    for (const ids of idLists) expect(ids.length).toBeLessThanOrEqual(ID_FILTER_CHUNK_SIZE);
+    expect(idLists.flat().sort()).toEqual(Array.from({ length: connectionCount }, (_, index) => uuid(3, index)));
+    for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
+  });
+
   it("leaves out an account of a revoked connection (boundary: revoked)", async () => {
     const connections: Row[] = [
       { id: uuid(3, 0), workspace_id: WORKSPACE_ID, provider: "github", status: "active", created_at: "2026-01-01T00:00:00.000Z", last_synced_at: null, granted_scopes: [] },
