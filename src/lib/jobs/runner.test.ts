@@ -431,6 +431,60 @@ describe("runTick", () => {
     expect(errors).toEqual([{ event: "webhook.achievement_evaluation_failed", fields: { workspaceId: "w", connectionId } }]);
   });
 
+  it("settles a sync the previous tick cut off: records lease_expired and retries it (#760)", async () => {
+    const clock = new Date("2026-10-14T10:00:00.000Z");
+    const store = new QueuedOnlyStore(() => clock);
+    const connection = store.addConnection({ workspace_id: "w", provider: "fake" });
+    store.addAccount({ workspace_id: "w", connection_id: connection.id, external_id: "fake-acct-1" });
+    // A sync job the last tick started (started_at set) whose lease has since expired, with
+    // attempts left: an overrun for this tick to settle.
+    store.jobs.push(
+      store.newJob({
+        workspace_id: "w",
+        connection_id: connection.id,
+        kind: "sync",
+        status: "running",
+        attempts: 1,
+        started_at: new Date(clock.getTime() - 120_000).toISOString(),
+        locked_until: new Date(clock.getTime() - 1000).toISOString(),
+      }),
+    );
+
+    const result = await runTick(deps(store, () => clock));
+
+    expect(result).toMatchObject({ claimed: 1, retried: 1, succeeded: 0, failed: 0 });
+    const settled = store.jobs.find((job) => job.kind === "sync");
+    expect(settled?.status).toBe("queued");
+    expect(settled?.error_code).toBe("lease_expired");
+    expect(store.connections[0]?.last_error_code).toBe("lease_expired");
+    expect(store.connections[0]?.status).toBe("active");
+  });
+
+  it("does not claim a sync whose lease expired before its tick started it as an overrun (#760)", async () => {
+    const clock = new Date("2026-10-14T10:00:00.000Z");
+    const store = new QueuedOnlyStore(() => clock);
+    const connection = store.addConnection({ workspace_id: "w", provider: "fake", status: "needs_attention" });
+    // Never started (started_at null), lease expired: claim_sync_jobs requeues it with its attempt,
+    // and it is not an overrun. needs_attention, so the requeued run is a no-op that succeeds.
+    store.jobs.push(
+      store.newJob({
+        workspace_id: "w",
+        connection_id: connection.id,
+        kind: "sync",
+        status: "running",
+        attempts: 1,
+        started_at: null,
+        locked_until: new Date(clock.getTime() - 1000).toISOString(),
+      }),
+    );
+
+    const result = await runTick(deps(store, () => clock));
+
+    // Claimed once by claim_sync_jobs (not as an overrun) with its attempt kept, then run.
+    expect(result.claimed).toBe(1);
+    expect(store.jobs.find((job) => job.kind === "sync")?.attempts).toBe(1);
+  });
+
   it("returns counts only", async () => {
     const clock = new Date("2026-10-14T10:00:00.000Z");
     const store = new MemoryJobStore(() => clock);

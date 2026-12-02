@@ -7,6 +7,7 @@ import type { Tables } from "@/lib/supabase/database.types";
 import { dailySummaryJobKey } from "./daily-summary";
 import {
   PARKED_SYNC_AFTER_MS,
+  SYNC_ACCOUNT_LIMIT,
   WEBHOOK_TARGET_LIMIT,
   type AccountPatch,
   type AnomalySettings,
@@ -30,10 +31,11 @@ import {
 /*
  * In-memory JobStore for unit tests only. It mirrors the database rules the engine relies on:
  * one open sync per connection, one open sample data build per workspace, claim semantics of
- * claim_sync_jobs (with its hold on a workspace whose sample data is being built) and
- * claim_webhook_jobs, the snapshot and event unique keys, workspace scoping, the retention
- * predicates, and the webhook delivery rules of record_webhook_delivery and list_webhook_targets.
- * Never imported by app code.
+ * claim_sync_jobs (with its hold on a workspace whose sample data is being built),
+ * claim_webhook_jobs, and claim_sync_overruns (what an expired lease means before and after a job
+ * started), the order a sync reads its accounts in, the snapshot and event unique keys, workspace
+ * scoping, the retention predicates, and the webhook delivery rules of record_webhook_delivery and
+ * list_webhook_targets. Never imported by app code.
  */
 
 export type MemoryConnection = Tables<"connections">;
@@ -55,6 +57,24 @@ export type MemoryWebhookDelivery = Omit<Tables<"webhook_deliveries">, "outcome"
 
 function isOpenSync(job: MemoryJob, connectionId: string): boolean {
   return job.kind === "sync" && job.connection_id === connectionId && (job.status === "queued" || job.status === "running");
+}
+
+function isLeaseExpired(job: MemoryJob, now: number): boolean {
+  return job.status === "running" && job.locked_until !== null && new Date(job.locked_until).getTime() < now;
+}
+
+/** What each claim reads back of a claimed row, as CLAIMED_JOB_COLUMNS does in the Supabase store. */
+function claimed({ id, workspace_id, connection_id, kind, attempts, max_attempts, created_at, dedupe_key, webhook_delivery_id }: MemoryJob): ClaimedJob {
+  return { id, workspace_id, connection_id, kind, attempts, max_attempts, created_at, dedupe_key, webhook_delivery_id };
+}
+
+// listIncludedAccounts' order: the latest sync that completed longest ago first, never synced
+// first. Both sides are toISOString() output, so the strings sort as the instants do.
+function byLastSynced(a: MemoryAccount, b: MemoryAccount): number {
+  if (a.last_synced_at === b.last_synced_at) return 0;
+  if (a.last_synced_at === null) return -1;
+  if (b.last_synced_at === null) return 1;
+  return a.last_synced_at.localeCompare(b.last_synced_at);
 }
 
 function isOpenSampleDataBuild(job: MemoryJob, workspaceId: string): boolean {
@@ -243,14 +263,32 @@ export class MemoryJobStore implements JobStore {
     return this.#claim((job) => job.kind === "webhook", limit, leaseSeconds);
   }
 
-  /** claim_sync_jobs and claim_webhook_jobs: the same claim over the jobs `inQueue` selects. */
+  async claimSyncOverruns(limit: number, leaseSeconds: number): Promise<ClaimedJob[]> {
+    const now = this.now().getTime();
+    const overruns = this.jobs
+      .filter((job) => job.kind === "sync" && job.started_at !== null && isLeaseExpired(job, now))
+      .sort((a, b) => String(a.locked_until).localeCompare(String(b.locked_until)) || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of overruns) job.locked_until = new Date(now + leaseSeconds * 1000).toISOString();
+    return overruns.map(claimed);
+  }
+
+  /**
+   * claim_sync_jobs and claim_webhook_jobs: the same claim over the jobs `inQueue` selects. A job
+   * whose lease expired before it started goes back to the queue with its attempt. One that
+   * started is claimed again, or failed with lease_expired on its final attempt, unless it is a
+   * sync, which waits for claimSyncOverruns.
+   */
   #claim(inQueue: (job: MemoryJob) => boolean, limit: number, leaseSeconds: number): ClaimedJob[] {
     const now = this.now().getTime();
-    const expired = (job: MemoryJob) =>
-      job.status === "running" && job.locked_until !== null && new Date(job.locked_until).getTime() < now;
     const queue = this.jobs.filter(inQueue);
     for (const job of queue) {
-      if (expired(job) && job.attempts >= job.max_attempts) {
+      if (!isLeaseExpired(job, now)) continue;
+      if (job.started_at === null) {
+        job.status = "queued";
+        job.locked_until = null;
+        job.attempts = Math.max(0, job.attempts - 1);
+      } else if (job.kind !== "sync" && job.attempts >= job.max_attempts) {
         job.status = "failed";
         job.locked_until = null;
         job.finished_at = this.#nowIso();
@@ -261,7 +299,7 @@ export class MemoryJobStore implements JobStore {
       .filter(
         (job) =>
           job.attempts < job.max_attempts &&
-          ((job.status === "queued" && new Date(job.run_after).getTime() <= now) || expired(job)),
+          ((job.status === "queued" && new Date(job.run_after).getTime() <= now) || (job.kind !== "sync" && isLeaseExpired(job, now))),
       )
       .sort((a, b) => a.run_after.localeCompare(b.run_after) || a.id.localeCompare(b.id))
       .slice(0, limit);
@@ -269,20 +307,15 @@ export class MemoryJobStore implements JobStore {
       job.status = "running";
       job.locked_until = new Date(now + leaseSeconds * 1000).toISOString();
       job.attempts += 1;
-      job.started_at = this.#nowIso();
+      job.started_at = null;
       job.finished_at = null;
     }
-    return claimable.map(({ id, workspace_id, connection_id, kind, attempts, max_attempts, created_at, dedupe_key, webhook_delivery_id }) => ({
-      id,
-      workspace_id,
-      connection_id,
-      kind,
-      attempts,
-      max_attempts,
-      created_at,
-      dedupe_key,
-      webhook_delivery_id,
-    }));
+    return claimable.map(claimed);
+  }
+
+  async startJob(jobId: string, startedAt: Date): Promise<void> {
+    const job = this.#job(jobId);
+    if (job.status === "running") job.started_at = startedAt.toISOString();
   }
 
   async releaseJob(jobId: string): Promise<void> {
@@ -356,8 +389,12 @@ export class MemoryJobStore implements JobStore {
   }
 
   async listIncludedAccounts({ workspaceId, connectionId }: ConnectionKey) {
+    // The sort is stable, so accounts tied on their last sync keep the order they were added in,
+    // as created_at orders them in the database.
     return this.accounts
       .filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included)
+      .sort(byLastSynced)
+      .slice(0, SYNC_ACCOUNT_LIMIT)
       .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from }) => ({
         id,
         external_id,

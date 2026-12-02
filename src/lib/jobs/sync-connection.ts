@@ -76,6 +76,23 @@ class SyncSetupError extends Error {
   }
 }
 
+// What a job whose lease expired ends with, the code its row has always carried, and what the
+// connection records when that job is a sync (#760).
+const SYNC_OVERRUN_CODE = "lease_expired";
+
+/**
+ * A sync its tick did not finish (#760): its job's lease expired while it ran, because the tick
+ * was stopped at the route's maxDuration, or died.
+ */
+class SyncOverrunError extends Error {
+  readonly code = SYNC_OVERRUN_CODE;
+
+  constructor() {
+    super("The sync's lease expired before its tick finished it");
+    this.name = "SyncOverrunError";
+  }
+}
+
 // The user has to act (reconnect, grant scopes, or delete a simulated connection): retrying cannot help.
 const PERMANENT_CODES: Record<string, true> = {
   auth_revoked: true,
@@ -93,7 +110,13 @@ function addMs(at: Date, ms: number): Date {
   return new Date(at.getTime() + ms);
 }
 
-export async function runSyncJob(job: ClaimedJob, deps: SyncDeps): Promise<JobOutcome> {
+/**
+ * Syncs the job's connection. `deadline` is set by the tick (runTick): no account, and no
+ * after-sync pass, starts at or past it, and the accounts left come first in the next sync (#760).
+ * Left out by the syncs that run outside a tick, which hold no lease: the demo seed and event, and
+ * the sample data replay on its moved clock.
+ */
+export async function runSyncJob(job: ClaimedJob, deps: SyncDeps, deadline?: Date): Promise<JobOutcome> {
   if (job.workspace_id === null || job.connection_id === null) {
     // The table's checks make this unreachable for kind 'sync'; fail loudly rather than guess.
     return { status: "failed", errorCode: "invalid_job", errorReference: null };
@@ -108,7 +131,7 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps): Promise<JobOu
 
   let applied: boolean;
   try {
-    const recovery = await syncConnection(deps.getAdapter(connection.provider), connection, key, deps);
+    const recovery = await syncConnection({ adapter: deps.getAdapter(connection.provider), connection, key, job, deadline, deps });
     applied = await writeConnection({ source: "sync", outcome: "succeeded", job, key, patch: recovery, deps });
   } catch (error) {
     return handleFailure({ error, source: "sync", job, connection, key, deps });
@@ -133,8 +156,10 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps): Promise<JobOu
     });
   }
   // An uninstall took the connection out of service while it synced (#487): it waits for a
-  // reconnect, so no webhook is created for it.
-  if (!applied) return { status: "succeeded" };
+  // reconnect, so no webhook is created for it. Nor does the pass start past the deadline, as no
+  // account does (#760): it is provider work of its own, with a budget of its own, and the next
+  // sync tries again.
+  if (!applied || (deadline !== undefined && deps.now().getTime() >= deadline.getTime())) return { status: "succeeded" };
   // A source added since the last sync gets its webhook (#428), and a webhook an older build made is
   // updated (#617). Likewise never fails the sync: the next sync tries again, and polling brings the
   // source's events meanwhile.
@@ -150,13 +175,19 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps): Promise<JobOu
   return { status: "succeeded" };
 }
 
-/** Reads and stores every included account; returns the connection's recovery patch for the caller to write. */
-async function syncConnection(
-  adapter: ProviderAdapter,
-  connection: SyncConnection,
-  key: ConnectionKey,
-  deps: SyncDeps,
-): Promise<ConnectionPatch> {
+/**
+ * Reads and stores the included accounts, the one synced longest ago first, until the deadline;
+ * returns the connection's recovery patch for the caller to write.
+ */
+async function syncConnection(input: {
+  adapter: ProviderAdapter;
+  connection: SyncConnection;
+  key: ConnectionKey;
+  job: ClaimedJob;
+  deadline: Date | undefined;
+  deps: SyncDeps;
+}): Promise<ConnectionPatch> {
+  const { adapter, connection, key, deps } = input;
   let credential = await deps.store.loadCredential(key);
   if (credential === null) throw new SyncSetupError("credential_missing", "Connection has no stored credential");
   // A credential the simulator minted (#131) is made up: it is never handed to a real adapter,
@@ -203,7 +234,19 @@ async function syncConnection(
   const accounts = await deps.store.listIncludedAccounts(key);
   const missingScopes = new Set(adapter.detectMissingPermissions({ scopes: credential.scopes }));
 
-  for (const account of accounts) {
+  for (const [index, account] of accounts.entries()) {
+    // No account starts at or past the deadline (#760). What is stored stays, and the accounts
+    // left are the ones synced longest ago, so the next sync starts with them.
+    if (input.deadline !== undefined && deps.now().getTime() >= input.deadline.getTime()) {
+      deps.log.warn("sync.partial", {
+        jobId: input.job.id,
+        connectionId: key.connectionId,
+        provider: adapter.id,
+        synced: index,
+        unreached: accounts.length - index,
+      });
+      break;
+    }
     // Only an account's first sync may state past days (#706) and reads events from that day on
     // (#724); a later one, a reconnect included (it keeps first_synced_at), only reads on, from its
     // cursor. The clock is read before the adapter's, so every past day it states falls before the
@@ -354,7 +397,9 @@ function syncFailedEvent(input: {
   const body =
     input.status === "needs_attention"
       ? `StackDash can no longer read ${name} data for ${account}. ${action} Reference ${input.errorReference}.`
-      : `${name} did not answer after several attempts. StackDash keeps retrying every hour. If it keeps failing, reconnect ${name} in Connections. Reference ${input.errorReference}.`;
+      : input.errorCode === SYNC_OVERRUN_CODE
+        ? `Syncing ${name} for ${account} did not finish within StackDash's time limit after several attempts, so some of its data is out of date. StackDash keeps retrying every hour. If it keeps failing, exclude the accounts you do not need from this connection in Connections. Reference ${input.errorReference}.`
+        : `${name} did not answer after several attempts. StackDash keeps retrying every hour. If it keeps failing, reconnect ${name} in Connections. Reference ${input.errorReference}.`;
   // The episode starts with the job whose failure took the connection out of `active`. Its
   // created_at is stable across a re-run of that job, so a crash between writing this event and
   // updating the connection cannot produce a second event for the same episode.
@@ -383,7 +428,8 @@ async function handleFailure(input: {
   deps: SyncDeps;
 }): Promise<JobOutcome> {
   const { error, source, job, connection, key, deps } = input;
-  const errorCode = error instanceof AdapterError || error instanceof SyncSetupError ? error.code : "internal_error";
+  const errorCode =
+    error instanceof AdapterError || error instanceof SyncSetupError || error instanceof SyncOverrunError ? error.code : "internal_error";
   const errorReference = deps.logError("sync.failed", error, {
     jobId: job.id,
     connectionId: key.connectionId,
@@ -457,6 +503,24 @@ async function handleFailure(input: {
   }
   await writeConnection({ source, outcome: "failed", job, key, patch, deps });
   return { status: "failed", errorCode, errorReference };
+}
+
+/**
+ * Settles a sync the tick cut off (#760): its job's lease expired while it ran (claimSyncOverruns),
+ * so the connection records `lease_expired` through the same handleFailure path a provider failure
+ * takes. An overrun is not permanent, so the connection stays active while the job has attempts
+ * left, retried with backoff, and the job's last attempt, or any attempt of a connection already
+ * failed, leaves it `failed` with one stackdash.sync_failed event and the hourly retry. A
+ * connection gone or already waiting for the user is left alone, as `runSyncJob` leaves it.
+ */
+export async function settleSyncOverrun(input: { job: ClaimedJob; key: ConnectionKey; deps: SyncDeps }): Promise<JobOutcome> {
+  const { job, key, deps } = input;
+  const connection = await deps.store.getConnection(key);
+  if (connection === null || !SYNCABLE_STATUSES.has(connection.status)) {
+    deps.log.info("sync.skipped", { jobId: job.id, connectionId: key.connectionId, status: connection?.status ?? "missing" });
+    return { status: "succeeded" };
+  }
+  return handleFailure({ error: new SyncOverrunError(), source: "sync", job, connection, key, deps });
 }
 
 /**

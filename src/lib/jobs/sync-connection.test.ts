@@ -16,7 +16,7 @@ import { ALLOWANCE_RESET_TYPE_ID, utcDate } from "./ingest";
 import { MemoryJobStore, type MemoryConnection, type MemoryEvent } from "./memory-store";
 import { runTick, type TickResult } from "./runner";
 import type { ClaimedJob } from "./store";
-import { markConnectionRevoked, SYNC_FAILED_TYPE_ID, type SyncDeps } from "./sync-connection";
+import { markConnectionRevoked, settleSyncOverrun, SYNC_FAILED_TYPE_ID, type SyncDeps } from "./sync-connection";
 
 const WORKSPACE_ID = "11111111-1111-4111-8111-111111111111";
 const silent: Logger = { info: () => {}, warn: () => {}, error: () => {} };
@@ -1228,5 +1228,189 @@ describe("sync job: events covered from (#724)", () => {
     expect(harness.store.snapshots).toEqual([]);
     expect(harness.store.events.filter((event) => event.provider === "fake")).toEqual([]);
     expect(harness.store.accounts[0]).toMatchObject({ sync_cursor: null, first_synced_at: null, events_covered_from: null });
+  });
+});
+
+describe("sync job: the tick's time limit (#760)", () => {
+  // A connection whose accounts are read oldest sync first, with a slow adapter: each account's
+  // sync advances the clock, so the deadline the tick passes stops the sync part way.
+  function timeLimitSetup(accountCount: number, perAccountMs: number) {
+    let clock = new Date("2026-10-14T10:00:00.000Z");
+    const now = () => clock;
+    const store = new MemoryJobStore(now);
+    const connection = store.addConnection({
+      workspace_id: WORKSPACE_ID,
+      provider: "fake",
+      display_name: "Fake connection",
+      authorized_account_label: "Example team",
+    });
+    const externalIds = Array.from({ length: accountCount }, (_, i) => `acct-${String(i + 1).padStart(3, "0")}`);
+    for (const externalId of externalIds) {
+      store.addAccount({ workspace_id: WORKSPACE_ID, connection_id: connection.id, external_id: externalId });
+    }
+    store.credentials.set(connection.id, credential("ok"));
+    // Each account's sync takes perAccountMs of clock time; the adapter handles any external id.
+    const synced: string[][] = [];
+    let thisRun: string[] = [];
+    const adapter: ProviderAdapter = {
+      ...fakeAdapter,
+      sync: async ({ externalAccountId }) => {
+        clock = new Date(clock.getTime() + perAccountMs);
+        thisRun.push(externalAccountId);
+        return { metrics: [], events: [], cursor: `synced:${externalAccountId}` };
+      },
+    };
+    const deps: SyncDeps = {
+      store,
+      getAdapter: () => adapter,
+      loadOAuthClient: () => client,
+      createOAuthContext: (oauthClient) => ({ client: oauthClient, fetch: () => Promise.reject(new Error("no network in tests")), now, timeoutMs: 1000, logger: silent }),
+      now,
+      random: () => 0.5,
+      logError: () => "REF-TEST0000",
+      log: silent,
+      evaluateAlerts: async () => ({ triggered: 0 }),
+      evaluateAchievements: async () => 0,
+      addMissingSourceWebhooks: async () => 0,
+      notifications: () => memoryNotificationDeps(),
+    };
+    // One scheduled sync, run, and the external ids it reached: schedule queues the due sync,
+    // runTick claims and runs it within the lease the options set.
+    const run = async (leaseSeconds: number) => {
+      thisRun = [];
+      await store.enqueueSync({ workspaceId: WORKSPACE_ID, connectionId: connection.id });
+      await runTick(deps, { leaseSeconds });
+      synced.push(thisRun);
+      return thisRun;
+    };
+    const lastSyncedOf = () =>
+      new Map(
+        store.accounts
+          .filter((account) => account.connection_id === connection.id)
+          .map((account) => [account.external_id, account.last_synced_at]),
+      );
+    return { store, connectionId: connection.id, run, synced, lastSyncedOf, now };
+  }
+
+  it("stops a sync inside the time limit and resumes with the accounts it did not reach: three accounts, the second overruns, the third syncs next run (acceptance: clock test)", async () => {
+    // Lease 120 s, so the deadline is 105 s after the tick starts (one adapter timeout of margin).
+    // Each account takes 60 s, so the first two run (0 s, 60 s) and the third would start at 120 s,
+    // past the deadline: it is left for the next run.
+    const harness = timeLimitSetup(3, 60_000);
+
+    const firstRun = await harness.run(120);
+    expect(firstRun).toEqual(["acct-001", "acct-002"]);
+    const afterFirst = harness.lastSyncedOf();
+    expect(afterFirst.get("acct-003")).toBeNull();
+    expect(afterFirst.get("acct-001")).not.toBeNull();
+
+    // The next run starts with the account synced longest ago, which is the one never reached.
+    const secondRun = await harness.run(120);
+    expect(secondRun[0]).toBe("acct-003");
+    expect(harness.lastSyncedOf().get("acct-003")).not.toBeNull();
+  });
+
+  it("syncs 60 accounts across consecutive jobs, each once per round, none left behind (acceptance: 60 accounts on a slow adapter)", async () => {
+    // Each account takes 10 s and the deadline is 105 s in, so about ten accounts sync per run.
+    const harness = timeLimitSetup(60, 10_000);
+
+    const rounds: string[][] = [];
+    for (let round = 0; round < 10; round += 1) {
+      const reached = await harness.run(120);
+      rounds.push(reached);
+      // No account is read twice in one run, and every run starts where the last stopped.
+      expect(new Set(reached).size).toBe(reached.length);
+      if ([...harness.lastSyncedOf().values()].every((at) => at !== null)) break;
+    }
+
+    // More than one run was needed, and every account was reached.
+    expect(rounds.length).toBeGreaterThan(1);
+    const reachedOverall = rounds.flat();
+    expect(new Set(reachedOverall).size).toBe(60);
+    expect([...harness.lastSyncedOf().values()].every((at) => at !== null)).toBe(true);
+  });
+
+  it("reaches every account across runs however often one connection is synced (invariant: no account starves)", async () => {
+    const harness = timeLimitSetup(25, 20_000);
+    for (let round = 0; round < 10; round += 1) {
+      await harness.run(120);
+      if ([...harness.lastSyncedOf().values()].every((at) => at !== null)) break;
+    }
+    // The counts across runs cover all 25 exactly once each by the time all are synced.
+    const counts = new Map<string, number>();
+    for (const id of harness.synced.flat()) counts.set(id, (counts.get(id) ?? 0) + 1);
+    expect(counts.size).toBe(25);
+  });
+});
+
+describe("sync job: a connection cut off by the tick (settleSyncOverrun, #760)", () => {
+  // A sync whose job's lease expired while it ran: the next tick hands it to settleSyncOverrun.
+  function overrunJob(harness: Harness, attempts: number): ClaimedJob {
+    return {
+      id: crypto.randomUUID(),
+      workspace_id: WORKSPACE_ID,
+      connection_id: harness.connectionId,
+      kind: "sync",
+      attempts,
+      max_attempts: 5,
+      created_at: harness.now().toISOString(),
+      dedupe_key: null,
+      webhook_delivery_id: null,
+    };
+  }
+
+  it("records lease_expired on the connection and retries while the job has attempts left (acceptance: overrun recorded)", async () => {
+    const harness = setup();
+    const outcome = await settleSyncOverrun({ job: overrunJob(harness, 1), key: { workspaceId: WORKSPACE_ID, connectionId: harness.connectionId }, deps: harness.deps });
+
+    expect(outcome).toMatchObject({ status: "retry", errorCode: "lease_expired" });
+    const connection = connectionOf(harness);
+    expect(connection.status).toBe("active");
+    expect(connection.last_error_code).toBe("lease_expired");
+    expect(connection.consecutive_failures).toBe(1);
+    // No episode event yet: the connection is still active and syncing.
+    expect(harness.failureEvents()).toHaveLength(0);
+  });
+
+  it("fails the connection with one sync_failed event and the hourly retry on the last attempt (acceptance: repeated overruns reach failed)", async () => {
+    const harness = setup();
+    // Four overruns that record and retry, then a fifth on the final attempt.
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const outcome = await settleSyncOverrun({ job: overrunJob(harness, attempt), key: { workspaceId: WORKSPACE_ID, connectionId: harness.connectionId }, deps: harness.deps });
+      expect(outcome.status).toBe("retry");
+    }
+    expect(connectionOf(harness).status).toBe("active");
+
+    const final = await settleSyncOverrun({ job: overrunJob(harness, 5), key: { workspaceId: WORKSPACE_ID, connectionId: harness.connectionId }, deps: harness.deps });
+    expect(final).toMatchObject({ status: "failed", errorCode: "lease_expired" });
+    const connection = connectionOf(harness);
+    expect(connection.status).toBe("failed");
+    expect(connection.last_error_code).toBe("lease_expired");
+    expect(connection.next_sync_at).toBe(new Date(harness.now().getTime() + BACKOFF_CAP_MS).toISOString());
+
+    const events = harness.failureEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.severity).toBe("warning");
+    expect(events[0]?.body).toContain("did not finish within StackDash's time limit");
+  });
+
+  it("fails an already failed connection on one overrun and adds no second episode event (boundary: already failed)", async () => {
+    const harness = setup();
+    Object.assign(connectionOf(harness), { status: "failed", consecutive_failures: 5, last_error_code: "rate_limited" });
+    const outcome = await settleSyncOverrun({ job: overrunJob(harness, 1), key: { workspaceId: WORKSPACE_ID, connectionId: harness.connectionId }, deps: harness.deps });
+    expect(outcome).toMatchObject({ status: "failed", errorCode: "lease_expired" });
+    // A connection already failed gets one attempt per run, so a single overrun fails it again. Its
+    // episode's event was written when it first failed, so no second one is added.
+    expect(connectionOf(harness).last_error_code).toBe("lease_expired");
+    expect(harness.failureEvents()).toHaveLength(0);
+  });
+
+  it("leaves a connection that is gone or waiting for the user alone (boundary: needs_attention)", async () => {
+    const harness = setup();
+    Object.assign(connectionOf(harness), { status: "needs_attention" });
+    const outcome = await settleSyncOverrun({ job: overrunJob(harness, 3), key: { workspaceId: WORKSPACE_ID, connectionId: harness.connectionId }, deps: harness.deps });
+    expect(outcome).toEqual({ status: "succeeded" });
+    expect(connectionOf(harness).last_error_code).toBeNull();
+    expect(harness.failureEvents()).toHaveLength(0);
   });
 });

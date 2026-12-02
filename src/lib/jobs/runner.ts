@@ -8,7 +8,7 @@ import { runRetention } from "./retention";
 import { runSampleDataJob } from "./sample-data";
 import { scheduleDueJobs, type ScheduleResult } from "./schedule";
 import type { ClaimedJob, ConnectionKey } from "./store";
-import { runSyncJob, type JobOutcome, type SyncDeps } from "./sync-connection";
+import { runSyncJob, settleSyncOverrun, type JobOutcome, type SyncDeps } from "./sync-connection";
 import { evaluateDeliveredConnections, runWebhookJob } from "./webhook-delivery";
 
 /*
@@ -44,6 +44,13 @@ export const TICK_BUDGET_MS = 50_000;
 // to drain a full claim on a normal tick while a slow burst still cannot starve syncs and email.
 export const WEBHOOK_TICK_BUDGET_MS = TICK_BUDGET_MS / 2;
 export const TICK_CONCURRENCY = 3;
+// A sync starts no account once less than this much of its lease is left (#760), one adapter
+// timeout (ADAPTER_TIMEOUT_MS in src/lib/adapters/registry.ts), so the account already in flight
+// when the deadline passes ends within the lease. A sync cut off here keeps what it stored; the
+// accounts it did not reach are synced longest ago, so the next sync starts with them. A sync
+// whose lease still expires (one account outran the whole lease, or the tick died) is settled as
+// an overrun by the next tick (settleSyncOverrun).
+export const SYNC_DEADLINE_MARGIN_MS = 15_000;
 // Generated with `openssl rand -hex 32`; anything shorter is treated as not configured.
 export const CRON_SECRET_MIN_LENGTH = 32;
 
@@ -74,8 +81,9 @@ async function runJob(
   deps: SyncDeps,
   hasTime: () => boolean,
   delivered: Map<string, ConnectionKey>,
+  syncDeadline: Date,
 ): Promise<JobOutcome> {
-  if (job.kind === "sync") return runSyncJob(job, deps);
+  if (job.kind === "sync") return runSyncJob(job, deps, syncDeadline);
   if (job.kind === "webhook") return runWebhookJob(job, deps, delivered);
   if (job.kind === "daily_summary") return runDailySummaryJob(job, deps);
   if (job.kind === "alert_dispatch") return runAlertDispatchJob(job, deps.notifications());
@@ -91,15 +99,36 @@ async function runJob(
   return { status: "failed", errorCode: "unsupported_kind", errorReference: null };
 }
 
+/** Records the outcome on the job row: the only place a job leaves `running`. */
+async function recordOutcome(job: ClaimedJob, outcome: JobOutcome, deps: SyncDeps): Promise<void> {
+  switch (outcome.status) {
+    case "succeeded":
+      await deps.store.completeJob(job.id, deps.now());
+      break;
+    case "retry":
+      await deps.store.retryJob(job.id, outcome.runAfter, outcome);
+      break;
+    case "failed":
+      await deps.store.failJob(job.id, deps.now(), outcome);
+      break;
+  }
+}
+
 async function settle(
   job: ClaimedJob,
   deps: SyncDeps,
   hasTime: () => boolean,
   delivered: Map<string, ConnectionKey>,
+  syncDeadline: Date,
 ): Promise<JobOutcome> {
+  // Mark the job started before its work, so a lease that expires mid-run reads as a job cut off,
+  // not one its tick never reached (#760): the claims tell the two apart by started_at. Kicked off
+  // without awaiting first, so it adds no suspension point that reorders the concurrent workers,
+  // and awaited below before the outcome is recorded.
+  const started = deps.store.startJob(job.id, deps.now());
   let outcome: JobOutcome;
   try {
-    outcome = await runJob(job, deps, hasTime, delivered);
+    outcome = await runJob(job, deps, hasTime, delivered, syncDeadline);
   } catch (error) {
     // Only store failures reach here; provider failures are outcomes. Retry like any transient
     // failure; the job's own attempt limit still applies.
@@ -115,17 +144,22 @@ async function settle(
         : { status: "failed", errorCode: "internal_error", errorReference };
   }
 
-  switch (outcome.status) {
-    case "succeeded":
-      await deps.store.completeJob(job.id, deps.now());
-      break;
-    case "retry":
-      await deps.store.retryJob(job.id, outcome.runAfter, outcome);
-      break;
-    case "failed":
-      await deps.store.failJob(job.id, deps.now(), outcome);
-      break;
+  await started;
+
+  await recordOutcome(job, outcome, deps);
+  return outcome;
+}
+
+/** Settles a sync the previous tick cut off (claimSyncOverruns): it makes no provider call. */
+async function settleOverrun(job: ClaimedJob, deps: SyncDeps): Promise<JobOutcome> {
+  if (job.workspace_id === null || job.connection_id === null) {
+    // claim_sync_overruns reads only `sync` rows, which the table requires a connection for.
+    const outcome: JobOutcome = { status: "failed", errorCode: "invalid_job", errorReference: null };
+    await recordOutcome(job, outcome, deps);
+    return outcome;
   }
+  const outcome = await settleSyncOverrun({ job, key: { workspaceId: job.workspace_id, connectionId: job.connection_id }, deps });
+  await recordOutcome(job, outcome, deps);
   return outcome;
 }
 
@@ -145,9 +179,14 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
 
   const scheduled = await scheduleDueJobs(deps.store, new Date(startedAt));
   const leaseSeconds = options.leaseSeconds ?? TICK_LEASE_SECONDS;
+  // The lease ends about leaseSeconds after the claim below, which runs a moment after startedAt,
+  // so this is a touch before the true end: a sync starts no account past it (#760).
+  const syncDeadline = new Date(startedAt + leaseSeconds * 1000 - SYNC_DEADLINE_MARGIN_MS);
   const webhookJobs = await deps.store.claimWebhookJobs(WEBHOOK_TICK_CLAIM_LIMIT, leaseSeconds);
   const otherJobs = await deps.store.claimJobs(options.claimLimit ?? TICK_CLAIM_LIMIT, leaseSeconds);
-  const claimed = webhookJobs.length + otherJobs.length;
+  // Syncs the previous tick cut off: settled here as failed attempts, with no provider call (#760).
+  const overrunJobs = await deps.store.claimSyncOverruns(options.claimLimit ?? TICK_CLAIM_LIMIT, leaseSeconds);
+  const claimed = webhookJobs.length + otherJobs.length + overrunJobs.length;
 
   const result: TickResult = {
     ...scheduled,
@@ -171,14 +210,25 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
     }
   };
   const delivered = new Map<string, ConnectionKey>();
+  const tally = (outcome: JobOutcome) => {
+    if (outcome.status === "succeeded") result.succeeded += 1;
+    else if (outcome.status === "retry") result.retried += 1;
+    else result.failed += 1;
+  };
   const run = async (job: ClaimedJob) => {
     try {
-      const outcome = await settle(job, deps, hasTime, delivered);
-      if (outcome.status === "succeeded") result.succeeded += 1;
-      else if (outcome.status === "retry") result.retried += 1;
-      else result.failed += 1;
+      tally(await settle(job, deps, hasTime, delivered, syncDeadline));
     } catch (error) {
       // Recording the outcome failed; the lease expires and the job is claimed again.
+      deps.logError("job.settle_failed", error, { jobId: job.id, kind: job.kind });
+      result.failed += 1;
+    }
+  };
+  const runOverrun = async (job: ClaimedJob) => {
+    try {
+      tally(await settleOverrun(job, deps));
+    } catch (error) {
+      // Recording the outcome failed; its fresh lease expires and the next tick settles it again.
       deps.logError("job.settle_failed", error, { jobId: job.id, kind: job.kind });
       result.failed += 1;
     }
@@ -209,9 +259,16 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
         continue;
       }
       const job = otherJobs.shift();
-      if (job === undefined) return;
-      if (hasTime()) await run(job);
-      else await release(job);
+      if (job !== undefined) {
+        if (hasTime()) await run(job);
+        else await release(job);
+        continue;
+      }
+      // Overruns make no provider call, so they are settled whether or not the budget is left: one
+      // left unsettled stays running until its fresh lease expires and the next tick settles it.
+      const overrun = overrunJobs.shift();
+      if (overrun === undefined) return;
+      await runOverrun(overrun);
     }
   };
   await Promise.all(Array.from({ length: Math.min(options.concurrency ?? TICK_CONCURRENCY, claimed) }, worker));
