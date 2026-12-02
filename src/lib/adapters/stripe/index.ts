@@ -414,35 +414,38 @@ async function stripeGet<T>(
   }
 }
 
-type Paged<T> = { items: T[]; truncated: boolean; pages: number };
+type Paged<T> = { items: T[]; truncated: boolean; stopped: boolean; pages: number };
 
 /**
- * Cursor pagination, newest first: up to `maxPages` pages, and none started once `deadlineMs` has
- * passed, when one is set. `truncated` when it stopped with pages left to read.
+ * Cursor pagination, newest first: up to `maxPages` pages, none started once `deadlineMs` has
+ * passed, and none after a page whose last item was created before `stopBeforeMs`, each when set.
+ * With pages left to read, `truncated` when it stopped at `maxPages` or `deadlineMs`, and `stopped`
+ * when it stopped at `stopBeforeMs`.
  */
-async function listPages<T extends { id: string }>(
+async function listPages<T extends { id: string; created: number }>(
   ctx: AdapterContext,
   credential: OAuthCredential,
   url: string,
   baseParams: URLSearchParams,
   schema: z.ZodType<StripeList<T>>,
   permission: string,
-  { maxPages, deadlineMs }: Readonly<{ maxPages: number; deadlineMs?: number }>,
+  { maxPages, deadlineMs, stopBeforeMs }: Readonly<{ maxPages: number; deadlineMs?: number; stopBeforeMs?: number | undefined }>,
 ): Promise<Paged<T>> {
   const items: T[] = [];
   let startingAfter: string | undefined;
   for (let page = 1; page <= maxPages; page += 1) {
-    if (deadlineMs !== undefined && ctx.now().getTime() >= deadlineMs) return { items, truncated: true, pages: page - 1 };
+    if (deadlineMs !== undefined && ctx.now().getTime() >= deadlineMs) return { items, truncated: true, stopped: false, pages: page - 1 };
     const params = new URLSearchParams(baseParams);
     params.set("limit", String(PAGE_LIMIT));
     if (startingAfter !== undefined) params.set("starting_after", startingAfter);
     const list = await stripeGet(ctx, credential, url, params, schema, permission);
     items.push(...list.data);
     const last = list.data.at(-1);
-    if (!list.has_more || last === undefined) return { items, truncated: false, pages: page };
+    if (!list.has_more || last === undefined) return { items, truncated: false, stopped: false, pages: page };
+    if (stopBeforeMs !== undefined && last.created * 1000 < stopBeforeMs) return { items, truncated: false, stopped: true, pages: page };
     startingAfter = last.id;
   }
-  return { items, truncated: true, pages: maxPages };
+  return { items, truncated: true, stopped: false, pages: maxPages };
 }
 
 type MetricWindow = { key: "month" | "last_30_days"; label: string; start: Date; end: Date };
@@ -708,22 +711,48 @@ export function moneyMetrics(
   return moneyFigures(view, now, externalAccountId, ctx, undefined);
 }
 
-/** Balance transactions created from `sinceMs` and, when set, before `untilMs`: whole seconds. */
-type BalanceRange = Readonly<{ sinceMs: number; untilMs?: number | undefined }>;
+/**
+ * Balance transactions created from `sinceMs` and, when set, before `untilMs`: whole seconds. With
+ * `stopBeforeMs`, the read ends at the page that reaches one created before it, as the sync knows
+ * those already.
+ */
+type BalanceRange = Readonly<{ sinceMs: number; untilMs?: number | undefined; stopBeforeMs?: number | undefined }>;
+
+/** Every balance transaction of the UTC day `date` created from `fromMs` on, in whole seconds, with their totals. */
+type PartialDay = Readonly<{ date: string; fromMs: number; totals: CurrencyTotals }>;
 
 type BalanceRead = Folded &
   Readonly<{
     range: BalanceRange;
     /**
-     * Every transaction in the range created from this instant on was read: the range's start, or
-     * the second after the oldest one read when the budget ran out first, since others created in
-     * that second may not have been. Infinity when nothing was read.
+     * Every transaction in the range created from this instant on was read: the range's start, or,
+     * when the read stopped with pages left, the second after the oldest one read, since others
+     * created in that second may not have been. Infinity when nothing was read.
      */
     completeFromMs: number;
+    /** What the read holds of the UTC day it stopped inside, when it stopped with pages left. */
+    cut: PartialDay | undefined;
   }>;
 
 /** What is left of a sync's BALANCE_MAX_PAGES and BALANCE_READ_BUDGET_MS, which its reads take in turn. */
 type BalanceBudget = { pagesLeft: number; readonly deadlineMs: number };
+
+/**
+ * What `transactions` hold of the UTC day `fromMs` falls in, when it falls after the day's start:
+ * those created from `fromMs` on. Those of the second before it are left out even when read, as a
+ * read that stopped there need not have read every one created in it.
+ */
+function partOfDay(transactions: readonly BalanceTransaction[], fromMs: number): PartialDay | undefined {
+  if (!Number.isFinite(fromMs) || fromMs % DAY_MS === 0) return undefined;
+  const date = utcDateOf(fromMs);
+  const endMs = utcDayStartMs(date) + DAY_MS;
+  const totals: CurrencyTotals = new Map();
+  for (const transaction of transactions) {
+    const createdMs = transaction.created * 1000;
+    if (createdMs >= fromMs && createdMs < endMs) addTransaction(totals, transaction);
+  }
+  return { date, fromMs, totals };
+}
 
 async function readBalanceTransactions(
   ctx: AdapterContext,
@@ -734,14 +763,14 @@ async function readBalanceTransactions(
 ): Promise<BalanceRead> {
   const params = new URLSearchParams({ "created[gte]": String(range.sinceMs / 1000) });
   if (range.untilMs !== undefined) params.set("created[lt]", String(range.untilMs / 1000));
-  const { items, truncated, pages } = await listPages(
+  const { items, truncated, stopped, pages } = await listPages(
     ctx,
     credential,
     BALANCE_TRANSACTIONS_URL,
     params,
     stripeListSchema(BalanceTransactionSchema),
     "balance_read",
-    { maxPages: budget.pagesLeft, deadlineMs: budget.deadlineMs },
+    { maxPages: budget.pagesLeft, deadlineMs: budget.deadlineMs, stopBeforeMs: range.stopBeforeMs },
   );
   budget.pagesLeft -= pages;
   // "The transactions return in sorted order, with the most recent transactions appearing first"
@@ -757,8 +786,9 @@ async function readBalanceTransactions(
       ...(oldest === undefined ? {} : { oldestCreatedSeconds: oldest.created }),
     });
   }
-  const completeFromMs = !truncated ? range.sinceMs : oldest === undefined ? Number.POSITIVE_INFINITY : (oldest.created + 1) * 1000;
-  return { range, completeFromMs, ...foldTransactions(items, clock.nowMs, clock.head) };
+  const cutShort = truncated || stopped;
+  const completeFromMs = !cutShort ? range.sinceMs : oldest === undefined ? Number.POSITIVE_INFINITY : (oldest.created + 1) * 1000;
+  return { range, completeFromMs, cut: cutShort ? partOfDay(items, completeFromMs) : undefined, ...foldTransactions(items, clock.nowMs, clock.head) };
 }
 
 /** The UTC days all of whose transactions `read` holds, with their totals: today's up to now. */
@@ -773,22 +803,48 @@ function holdsHead(read: BalanceRead, head: RollingHead): boolean {
   return read.completeFromMs <= head.fromMs && (read.range.untilMs === undefined || read.range.untilMs >= head.endMs);
 }
 
-/** The totals of each whole UTC day a sync keeps in the cursor for the next one (`syncMoney`). */
-type MoneyState = Readonly<{ days: ReadonlyMap<string, CurrencyTotals> }>;
+/** `a` and `b` added up per currency, in a new map. */
+function sumTotals(a: ReadonlyMap<string, Totals> | undefined, b: ReadonlyMap<string, Totals>): CurrencyTotals {
+  const totals: CurrencyTotals = new Map();
+  if (a !== undefined) addTotals(totals, a);
+  addTotals(totals, b);
+  return totals;
+}
+
+/**
+ * `read`, which went on with `partial`'s day from the second it was cut at, with what `partial`
+ * holds of that day added in: as though it had read to the end of the day.
+ */
+function withPartialDay(partial: PartialDay, read: BalanceRead): BalanceRead {
+  const days = new Map(read.days).set(partial.date, sumTotals(read.days.get(partial.date), partial.totals));
+  const cut = read.cut?.date === partial.date ? { ...read.cut, totals: sumTotals(read.cut.totals, partial.totals) } : read.cut;
+  return { ...read, range: { ...read.range, untilMs: utcDayStartMs(partial.date) + DAY_MS }, days, cut };
+}
+
+/**
+ * What a sync keeps in the cursor for the next one (`syncMoney`): the totals of each whole UTC day,
+ * and what is known of the one day a read stopped inside, when there is one.
+ */
+type MoneyState = Readonly<{ days: ReadonlyMap<string, CurrencyTotals>; partial?: PartialDay | undefined }>;
 
 type MoneySync = Readonly<{ metrics: AdapterMetric[]; state: MoneyState }>;
 
 /**
  * Fees and revenue (#774). The cursor keeps the totals of each day of this month and of the last 30
- * days once the day ended DAY_KEEP_DELAY_MS before a sync, so a sync reads, within its budget
- * (BALANCE_READ_BUDGET_MS, BALANCE_MAX_PAGES), only what it does not know yet:
- * 1. the transactions since the last day kept, or from the windows' start when none is (and from
- *    `backfillFrom` on an account's first sync, for its past days);
- * 2. the days kept ones leave unknown, where an earlier read stopped at its budget, as one range;
+ * days once the day ended DAY_KEEP_DELAY_MS before a sync, and, for one such day a read stopped
+ * inside, the totals of its transactions from the second the read stopped at. So a sync reads,
+ * within its budget (BALANCE_READ_BUDGET_MS, BALANCE_MAX_PAGES), only what it does not know yet:
+ * 1. every transaction since the windows' start (since `backfillFrom` on an account's first sync,
+ *    for its past days), up to the page that reaches the newest day known: an account whose
+ *    transactions fit in a page has every day read again, kept ones included, in one request;
+ * 2. the days still unknown, where an earlier read stopped short, as one range, from the second
+ *    the newest of them was cut at when that is the day known in part;
  * 3. the last 30 days' first day from their start, which a day's totals cannot give, unless a read
  *    above held all of it or the day is kept with no transaction.
- * Each read is newest first and stops when the budget does; the next sync goes on from what is kept.
- * A window is reported only when every one of its days is known, and a past day only when it is.
+ * Each read is newest first. One that stops with pages left, at the budget or at what is known,
+ * keeps the days it read whole and, when that day may be kept, what it holds of the day it stopped
+ * inside; the next sync goes on from there. A window is reported only when every one of its days
+ * is known, and a past day only when it is.
  */
 async function syncMoney(
   credential: OAuthCredential,
@@ -805,30 +861,46 @@ async function syncMoney(
   // The last 30 days' first day is kept whole too, so a day with no transaction needs no read (3).
   const keepFrom = monthStart < head.date ? monthStart : head.date;
   const keepBefore = utcDateOf(nowMs - DAY_KEEP_DELAY_MS);
+  const keeps = (date: string) => date >= keepFrom && date < keepBefore;
   const known = new Map<string, CurrencyTotals>();
   for (const [date, totals] of previous?.days ?? []) {
-    if (date >= keepFrom && date < keepBefore) known.set(date, totals);
+    if (keeps(date)) known.set(date, totals);
   }
-  const lastKept = [...known.keys()].sort().at(-1);
+  const previousPartial = previous?.partial;
+  let partial: PartialDay | undefined = previousPartial !== undefined && keeps(previousPartial.date) ? previousPartial : undefined;
 
   const budget: BalanceBudget = { pagesLeft: BALANCE_MAX_PAGES, deadlineMs: nowMs + BALANCE_READ_BUDGET_MS };
   const hasBudget = () => budget.pagesLeft > 0 && ctx.now().getTime() < budget.deadlineMs;
   const reads: BalanceRead[] = [];
-  const read = async (range: BalanceRange): Promise<BalanceRead> => {
+  // A read keeps the days it holds whole, and what it holds of the day it stopped inside when that
+  // day may be kept. One day is known in part: the newest, which the next sync's reads reach first,
+  // and of that day the part from the earliest second. A read that goes on with that day from where
+  // it was cut (`goesOnWith`) adds the part known.
+  const read = async (range: BalanceRange, goesOnWith?: PartialDay): Promise<BalanceRead> => {
     const result = await readBalanceTransactions(ctx, credential, range, budget, { nowMs, head });
     reads.push(result);
-    for (const [date, totals] of wholeDays(result, today)) known.set(date, totals);
+    const taken = goesOnWith === undefined ? result : withPartialDay(goesOnWith, result);
+    for (const [date, totals] of wholeDays(taken, today)) known.set(date, totals);
+    if (partial !== undefined && known.has(partial.date)) partial = undefined;
+    const { cut } = taken;
+    if (cut !== undefined && keeps(cut.date) && !known.has(cut.date)) {
+      if (partial === undefined || cut.date > partial.date || (cut.date === partial.date && cut.fromMs < partial.fromMs)) partial = cut;
+    }
     return result;
   };
 
-  const freshFrom = backfillFrom !== undefined && backfillFrom < keepFrom ? backfillFrom : keepFrom;
-  await read({ sinceMs: utcDayStartMs(lastKept === undefined ? freshFrom : addDays(lastKept, 1)) });
+  const newestKnown = [...known.keys(), ...(partial === undefined ? [] : [partial.date])].sort().at(-1);
+  const readFrom = backfillFrom !== undefined && backfillFrom < keepFrom ? backfillFrom : keepFrom;
+  await read({ sinceMs: utcDayStartMs(readFrom), stopBeforeMs: newestKnown === undefined ? undefined : utcDayStartMs(addDays(newestKnown, 1)) });
   const unknown = utcDates(keepFrom, addDays(keepBefore, -1)).filter((date) => !known.has(date));
   const [firstUnknown] = unknown;
   const lastUnknown = unknown.at(-1);
   if (firstUnknown !== undefined && lastUnknown !== undefined && hasBudget()) {
-    await read({ sinceMs: utcDayStartMs(firstUnknown), untilMs: utcDayStartMs(lastUnknown) + DAY_MS });
+    const goesOnWith = partial?.date === lastUnknown ? partial : undefined;
+    await read({ sinceMs: utcDayStartMs(firstUnknown), untilMs: goesOnWith?.fromMs ?? utcDayStartMs(lastUnknown) + DAY_MS }, goesOnWith);
   }
+  // `reads` holds each read as made: one that went on with the day known in part did not read that
+  // day's later part, so it holds the last 30 days' first day from their start only by its own range.
   let headTotals = reads.find((result) => holdsHead(result, head))?.head ?? (known.get(head.date)?.size === 0 ? new Map<string, Totals>() : undefined);
   // Only worth reading when every later day of the window is known.
   if (headTotals === undefined && utcDates(addDays(head.date, 1), today).every((date) => known.has(date)) && hasBudget()) {
@@ -845,13 +917,10 @@ async function syncMoney(
       lastThirtyDaysStartKnown: headTotals !== undefined,
     });
   }
-  const view = {
-    days: known,
-    head: headTotals,
-    ...currenciesOf([...known, ...reads.flatMap((result) => [...result.days])], reads.map((result) => result.head), now, backfillFrom),
-  };
-  const kept = [...known].filter(([date]) => date >= keepFrom && date < keepBefore).sort(([a], [b]) => (a < b ? -1 : 1));
-  return { metrics: moneyFigures(view, now, externalAccountId, ctx, backfillFrom), state: { days: new Map(kept) } };
+  const seen = [...known, ...reads.flatMap((result) => [...result.days]), ...(partial === undefined ? [] : [[partial.date, partial.totals] as const])];
+  const view = { days: known, head: headTotals, ...currenciesOf(seen, reads.map((result) => result.head), now, backfillFrom) };
+  const kept = [...known].filter(([date]) => keeps(date)).sort(([a], [b]) => (a < b ? -1 : 1));
+  return { metrics: moneyFigures(view, now, externalAccountId, ctx, backfillFrom), state: { days: new Map(kept), partial } };
 }
 
 function parseObject<T>(schema: z.ZodType<T>, value: unknown, eventType: string): T {
@@ -949,23 +1018,42 @@ export function toActivityEvent(event: StripeEvent, externalAccountId: string): 
 }
 
 const EventsBackfillSchema = z.strictObject({ since: z.int().nonnegative(), until: z.int().nonnegative() });
+// A day's fees and revenue per currency, `[fees, revenue]` in minor units.
+const CursorTotalsSchema = z.record(CurrencySchema, z.tuple([z.int(), z.int()]));
 /**
  * The cursor is JSON (#774): `events`, where the event read goes on from, and `money`, the day totals
  * the balance transaction reads keep (`syncMoney`), each left out until its read first succeeds.
  * `events.newest` is the `created` (Unix seconds) of the newest event seen. While a read that stopped
  * at the page cap catches up (#724), `events.backfill` holds the events still to read: created from
  * `since` to `until`, both inclusive, the second the read stopped in. `money.days` holds each kept
- * UTC day's fees and revenue per currency, `[fees, revenue]` in minor units, a day with none `{}`.
- * A cursor from before #774 is the events part alone: `newest` as digits, or `{ v: 2, newest, backfill }`.
+ * UTC day's totals, a day with none `{}`. `money.partial` holds what is known of the day a read
+ * stopped inside: the totals of its transactions created from `from` (Unix seconds, after the day's
+ * first second) on. A cursor from before #774 is the events part alone: `newest` as digits, or
+ * `{ v: 2, newest, backfill }`.
  */
 const CursorSchema = z.strictObject({
   v: z.literal(3),
   events: z.strictObject({ newest: z.int().nonnegative(), backfill: EventsBackfillSchema.optional() }).optional(),
-  money: z.strictObject({ days: z.record(z.iso.date(), z.record(CurrencySchema, z.tuple([z.int(), z.int()]))) }).optional(),
+  money: z
+    .strictObject({
+      days: z.record(z.iso.date(), CursorTotalsSchema),
+      partial: z.strictObject({ date: z.iso.date(), from: z.int().nonnegative(), totals: CursorTotalsSchema }).optional(),
+    })
+    .optional(),
 });
 const LegacyBackfillCursorSchema = z.strictObject({ v: z.literal(2), newest: z.int().nonnegative(), backfill: EventsBackfillSchema });
 type EventsCursor = Readonly<{ newest: number; backfill?: Readonly<{ since: number; until: number }> | undefined }>;
 type StripeCursor = Readonly<{ events?: EventsCursor | undefined; money?: MoneyState | undefined }>;
+
+/** A cursor's `[fees, revenue]` per currency, as totals. Reverses `cursorTotalsJson`. */
+function cursorTotals(json: Readonly<Record<string, readonly [number, number]>>): CurrencyTotals {
+  return new Map(Object.entries(json).map(([currency, [fees, revenue]]) => [currency, { feesMinor: BigInt(fees), revenueMinor: BigInt(revenue) }] as const));
+}
+
+/** Totals as a cursor's `[fees, revenue]` per currency, in currency order. */
+function cursorTotalsJson(totals: ReadonlyMap<string, Totals>): Record<string, [number, number]> {
+  return Object.fromEntries([...totals].sort(([a], [b]) => (a < b ? -1 : 1)).map(([currency, { feesMinor, revenueMinor }]) => [currency, [toSafeMinor(feesMinor), toSafeMinor(revenueMinor)]]));
+}
 
 function parseCursor(cursor: string | undefined, ctx: AdapterContext): StripeCursor {
   if (cursor === undefined) return {};
@@ -979,11 +1067,13 @@ function parseCursor(cursor: string | undefined, ctx: AdapterContext): StripeCur
   const parsed = CursorSchema.safeParse(json);
   if (parsed.success) {
     const { events, money } = parsed.data;
-    const days = Object.entries(money?.days ?? {}).map(([date, totals]) => {
-      const currencies = Object.entries(totals).map(([currency, [fees, revenue]]) => [currency, { feesMinor: BigInt(fees), revenueMinor: BigInt(revenue) }] as const);
-      return [date, new Map(currencies)] as const;
-    });
-    return { events, money: money === undefined ? undefined : { days: new Map(days) } };
+    if (money === undefined) return { events };
+    const days = new Map(Object.entries(money.days).map(([date, totals]) => [date, cursorTotals(totals)] as const));
+    const { partial } = money;
+    return {
+      events,
+      money: { days, partial: partial === undefined ? undefined : { date: partial.date, fromMs: partial.from * 1000, totals: cursorTotals(partial.totals) } },
+    };
   }
   const legacy = LegacyBackfillCursorSchema.safeParse(json);
   if (legacy.success) return { events: { newest: legacy.data.newest, backfill: legacy.data.backfill } };
@@ -993,14 +1083,18 @@ function parseCursor(cursor: string | undefined, ctx: AdapterContext): StripeCur
 
 function cursorString({ events, money }: StripeCursor): string | undefined {
   if (events === undefined && money === undefined) return undefined;
-  const days = [...(money?.days ?? [])].map(([date, totals]) => {
-    const currencies = [...totals].sort(([a], [b]) => (a < b ? -1 : 1));
-    return [date, Object.fromEntries(currencies.map(([currency, { feesMinor, revenueMinor }]) => [currency, [toSafeMinor(feesMinor), toSafeMinor(revenueMinor)]]))] as const;
-  });
+  const partial = money?.partial;
   return JSON.stringify({
     v: 3,
     ...(events === undefined ? {} : { events: { newest: events.newest, backfill: events.backfill } }),
-    ...(money === undefined ? {} : { money: { days: Object.fromEntries(days) } }),
+    ...(money === undefined
+      ? {}
+      : {
+          money: {
+            days: Object.fromEntries([...money.days].map(([date, totals]) => [date, cursorTotalsJson(totals)])),
+            ...(partial === undefined ? {} : { partial: { date: partial.date, from: partial.fromMs / 1000, totals: cursorTotalsJson(partial.totals) } }),
+          },
+        }),
   });
 }
 
