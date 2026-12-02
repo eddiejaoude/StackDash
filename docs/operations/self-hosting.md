@@ -29,9 +29,9 @@ Do these in order: each step needs something an earlier one creates, and [Deploy
 
 1. **Fork the repository** on GitHub and clone your fork. You deploy from your fork, and you upgrade by bringing new commits into it ([Upgrade](#upgrade)).
 2. **Create the Supabase project, turn off public Realtime channels, and apply the migrations**: [Deploy, steps 1 and 2](deploy.md#1-create-the-production-supabase-project), with [Turn off public Realtime channels](deploy.md#turn-off-public-realtime-channels).
-3. **Configure Supabase Auth**: the site URL, GitHub sign-in, the invite hook, and turning off audit log writes to the database, in [Deploy, step 3](deploy.md#3-configure-supabase-auth).
+3. **Configure Supabase Auth**: the site URL (your [production address](deploy.md#the-production-address)), GitHub sign-in, the invite hook, and turning off audit log writes to the database, in [Deploy, step 3](deploy.md#3-configure-supabase-auth).
 4. **Invite yourself** with `npm run invite`: [Deploy, step 4](deploy.md#4-invite-testers).
-5. **Create the Vercel project and set the environment variables**: [Deploy, step 5](deploy.md#5-create-the-vercel-project), with the secrets from [step 6](deploy.md#6-generate-the-deployment-secrets).
+5. **Create the Vercel project, add your domain, and set the environment variables**: [Deploy, step 5](deploy.md#5-create-the-vercel-project), with the secrets from [step 6](deploy.md#6-generate-the-deployment-secrets). Once the first production deployment is live, check that your [production address](deploy.md#the-production-address) answers itself before the next two steps.
 6. **Schedule syncs** by registering the `pg_cron` job: [Jobs, register the pg_cron job](jobs.md#register-the-pg_cron-job).
 7. **Register an app for each provider you want**, set its variables, and deploy again: [Register the OAuth apps](oauth-apps.md). Then connect them from the app: [Connect providers](../connect-providers.md).
 8. **Check the deployment** with the list in [Deploy, step 8](deploy.md#8-verify-the-production-deployment).
@@ -40,7 +40,7 @@ Do these in order: each step needs something an earlier one creates, and [Deploy
 
 Every variable in `.env.example` is documented twice: in `.env.example` itself, one comment per variable saying what it is for and where to get it, and in the table under [Deploy, environment variables](deploy.md#environment-variables), which adds whether it is secret and what to set for production and for previews. Start from that table. The variables that matter most when you host it yourself:
 
-- `NEXT_PUBLIC_SITE_URL`, your public origin. Every provider callback URL starts with it, and a production build sends no alert email or channel message without it.
+- `NEXT_PUBLIC_SITE_URL`, your production address: the host that answers requests itself, not one that redirects to it ([Deploy, the production address](deploy.md#the-production-address)). Every provider callback URL starts with it, and a production build sends no alert email or channel message without it.
 - `STACKDASH_ENCRYPTION_KEY`, which encrypts every stored provider credential. Keep a copy in your password manager: losing it means every connection must reconnect. [Key rotation](deploy.md#key-rotation) changes it without downtime.
 - `STACKDASH_SUPER_ADMIN_EMAILS`, the sign-in emails that can open the instance overview at `/app/admin` ([Instance overview](deploy.md#instance-overview)) and answer support chat. The database keeps a copy that each server start trims to this list, so removing an address and restarting revokes it ([Super admins in the database](deploy.md#super-admins-in-the-database)).
 - `STACKDASH_OPERATOR_NAME`, `STACKDASH_OPERATOR_EMAIL`, and `STACKDASH_GOVERNING_LAW`, which publish the privacy policy and terms of use with your details. Set all three or none.

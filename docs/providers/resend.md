@@ -269,7 +269,7 @@ Mitigations: store tokens encrypted at rest, never log tokens or `Authorization`
 
 Every StackDash deployment registers its own client, because the redirect URI and secret belong to one deployment. Resend has no dashboard page for creating OAuth clients yet; registration is one API call.
 
-1. Pick the deployment's public URL, `<SITE_URL>`. The redirect URI is `<SITE_URL>/api/connections/resend/callback`. It must be `https` (plain `http` is only allowed for loopback addresses, so local development uses `http://127.0.0.1:<port>/api/connections/resend/callback` or `http://localhost:<port>/...`, registered as a separate URI; loopback URIs may vary the port).
+1. Use the production address as `<SITE_URL>` ([Deploy, the production address](../operations/deploy.md#the-production-address)): a client cannot be updated, so a later move means registering a new one. The redirect URI is `<SITE_URL>/api/connections/resend/callback`. It must be `https` (plain `http` is only allowed for loopback addresses, so local development uses `http://127.0.0.1:<port>/api/connections/resend/callback` or `http://localhost:<port>/...`, registered as a separate URI; loopback URIs may vary the port).
 2. Register a confidential client:
 
    ```bash
@@ -279,7 +279,7 @@ Every StackDash deployment registers its own client, because the redirect URI an
         -d '{
      "client_name": "StackDash",
      "client_uri": "<SITE_URL>",
-     "logo_uri": "<SITE_URL>/logo.png",
+     "logo_uri": "<SITE_URL>/brand/stackdash-mark.png",
      "redirect_uris": ["<SITE_URL>/api/connections/resend/callback"],
      "grant_types": ["authorization_code", "refresh_token"],
      "response_types": ["code"],
@@ -288,7 +288,7 @@ Every StackDash deployment registers its own client, because the redirect URI an
    }'
    ```
 
-   Up to 10 redirect URIs, each up to 2048 characters, no fragments.
+   Up to 10 redirect URIs, each up to 2048 characters, no fragments. `logo_uri` is the brand mark every deployment serves from `public/brand/stackdash-mark.png`, a 512 by 512 PNG. Check that `curl -sI <SITE_URL>/brand/stackdash-mark.png` answers `200` with `content-type: image/png` before registering.
 3. Copy `client_id` and `client_secret` from the response immediately. The secret is shown once; Resend stores only a hash. If it is lost, register a new client.
 4. Set the environment variables:
 

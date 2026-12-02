@@ -148,14 +148,16 @@ Without the header, with a wrong secret, or when `CRON_SECRET` is unset or short
 
 ## Register the pg_cron job
 
-The `pg_cron` and `pg_net` extensions are installed by migration. The cron job is environment configuration: it carries the deployment URL and `CRON_SECRET`, so it is registered once per environment in the Supabase SQL editor, never in a migration. Both values are kept in [Supabase Vault](https://supabase.com/docs/guides/database/vault), following the Supabase guide [Scheduling Edge Functions](https://supabase.com/docs/guides/functions/schedule-functions) (pg_cron plus pg_net with secrets in Vault).
+The `pg_cron` and `pg_net` extensions are installed by migration. The cron job is environment configuration: it carries the production address ([Deploy, the production address](deploy.md#the-production-address)) and `CRON_SECRET`, so it is registered once per environment in the Supabase SQL editor, never in a migration. Both values are kept in [Supabase Vault](https://supabase.com/docs/guides/database/vault), following the Supabase guide [Scheduling Edge Functions](https://supabase.com/docs/guides/functions/schedule-functions) (pg_cron plus pg_net with secrets in Vault).
 
 1. Store the app URL and the secret in Vault. Use the same `CRON_SECRET` value as the deployment.
 
    ```sql
-   select vault.create_secret('https://stackdash.example.com', 'stackdash_app_url');
+   select vault.create_secret('https://<production-host>', 'stackdash_app_url');
    select vault.create_secret('<CRON_SECRET value>', 'stackdash_cron_secret');
    ```
+
+   The app URL is the production address from [Deploy, the production address](deploy.md#the-production-address), with no trailing slash: for the hosted instance `https://www.stackda.sh`. Never an address that redirects to it, such as `https://stackda.sh`: pg_net follows the redirect, but libcurl does not send the `Authorization` header on to another host, so every tick reaches the app with no bearer and answers `401`, or `405` after a `301`, `302`, or `303`, which also turns the `POST` into a `GET`.
 
 2. Schedule the tick every minute:
 
@@ -179,6 +181,11 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
 
    The body is ignored; the route reads nothing from it. `timeout_milliseconds` matches the route's `maxDuration`, so pg_net does not give up on a long tick.
 
+   The secret is in plain text for a moment on each tick. `net.http_post` only queues the request: it writes the URL and the headers, the decrypted `Authorization` value included, to `net.http_request_queue`, and pg_net's background worker deletes the row when it sends the request, normally within a second, later if the worker is behind or stopped. pg_net grants every database role access to that table and to `net._http_response` (seen on pg_net 0.20.4 in the local stack, whose `relacl` grants them to `PUBLIC`). Two things follow:
+
+   - Keep `net` out of **Exposed schemas** in the project's [Data API settings](https://supabase.com/dashboard/project/_/integrations/data_api/settings), where it is not by default, so no API key can read the queue.
+   - Treat anyone who can run SQL on the project as holding `CRON_SECRET`, and rotate it ([Change or remove the job](#change-or-remove-the-job)) when such access ends.
+
 3. Check it runs (a minute later):
 
    ```sql
@@ -194,7 +201,22 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
    limit 5;
    ```
 
-   `status_code` 200 means the tick ran; 401 means the Vault secret does not match the deployment's `CRON_SECRET`. `net._http_response` keeps responses for about 6 hours.
+   `status_code` 200 means the tick ran. `net._http_response` keeps responses for about 6 hours. A redirect never shows up as a `3xx` row: pg_net follows it, so the row holds the answer of the last hop.
+
+   - **401** means the tick reached the app without the right bearer. Either the Vault secret does not match the deployment's `CRON_SECRET`, or `stackdash_app_url` redirects with a `307` or `308`, which repeats the `POST` on the new host without the `Authorization` header: check the second before rotating anything. `curl -sI <stackdash_app_url>/` must print `HTTP/2 200` and no `location` header.
+   - **405** means `stackdash_app_url` redirects with a `301`, `302`, or `303`, so the tick arrived as a `GET`, and the tick route answers only `POST`. Set it to the address `curl -sI <stackdash_app_url>/` names in its `location` header (see [Change or remove the job](#change-or-remove-the-job)).
+
+4. Clear old run history once a day. pg_cron writes a row to `cron.job_run_details` for every run, 1,440 a day for the tick, and never deletes one. Supabase recommends a retention job ([Cannot create indexes on cron.job_run_details](https://supabase.com/kb/troubleshooting/supabase_troubleshooting_cron)): the table otherwise grows without end, and a Postgres upgrade copies it, taking longer and using more disk the larger it is.
+
+   ```sql
+   select cron.schedule(
+     'stackdash-cron-history-cleanup',
+     '30 3 * * *',
+     $$ delete from cron.job_run_details where end_time < now() - interval '7 days' $$
+   );
+   ```
+
+   It runs at 03:30 UTC and keeps 7 days, which covers the queries in step 3 and [Where to look when syncs stop](#where-to-look-when-syncs-stop).
 
 ### Change or remove the job
 
@@ -208,7 +230,7 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
   ```
 
 - New URL: the same with `stackdash_app_url`.
-- Pause or remove: `select cron.unschedule('stackdash-jobs-tick');` Run step 2 again to restore it.
+- Pause or remove: `select cron.unschedule('stackdash-jobs-tick');` Run step 2 again to restore it. Remove the history cleanup the same way, `select cron.unschedule('stackdash-cron-history-cleanup');`, only together with the tick.
 
 ### Self-hosted and local Supabase
 

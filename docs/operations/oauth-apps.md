@@ -4,7 +4,7 @@ Connections are OAuth only: StackDash never asks users for API keys. Each deploy
 
 This page lists the settings that must match the code. The provider pages under `docs/providers/` hold the full click paths, the reasons for each permission, and what each permission also allows; follow the linked section for each app.
 
-`<SITE_URL>` below is the deployment's public origin with no trailing slash, the same value as `NEXT_PUBLIC_SITE_URL` (for example `https://stackdash.example.com`). Every provider callback is `<SITE_URL>/api/connections/<provider>/callback`. The app builds the redirect URI from `NEXT_PUBLIC_SITE_URL` when it is set and from the request origin otherwise, and providers compare it byte for byte with the registered value, so set `NEXT_PUBLIC_SITE_URL` before testing a connection.
+`<SITE_URL>` below is the production address ([Deploy, the production address](deploy.md#the-production-address)) with no trailing slash, the same value as `NEXT_PUBLIC_SITE_URL`: for the hosted instance `https://www.stackda.sh`, never `https://stackda.sh`, which redirects to it. Every provider callback is `<SITE_URL>/api/connections/<provider>/callback`. The app builds the redirect URI from `NEXT_PUBLIC_SITE_URL` when it is set and from the request origin otherwise, and providers compare it byte for byte with the registered value, so set `NEXT_PUBLIC_SITE_URL` before testing a connection.
 
 All variables below are server only: never give them a `NEXT_PUBLIC_` prefix. Set them per environment in the host (Vercel: see [Deploy, environment variables](deploy.md#environment-variables)), or in `.env.local` for local development. Never commit them.
 
@@ -14,6 +14,32 @@ All variables below are server only: never give them a `NEXT_PUBLIC_` prefix. Se
 - **Self-hosted StackDash**: every install registers its own apps with the same permissions, because the callback URLs, client secrets, and private keys belong to one deployment. Never reuse the hosted apps' credentials.
 - **Local development and previews**: provider callbacks are fixed per app (Vercel allows a single Redirect URL), so a preview deployment cannot complete a provider connection with the production apps. Register separate development apps with `http://localhost:3000/...` callbacks where the provider allows them. End-to-end tests use the fake provider instead (`STACKDASH_ENABLE_FAKE_PROVIDER=1`, never in production). To try every provider locally without registering any app, simulate them (`STACKDASH_SIMULATE_PROVIDERS=1`, local only and refused on a Vercel production deployment): each connection is labeled "Simulated" and its data is made up on your machine.
 - **Webhooks**: StackDash can receive signed deliveries (see [Webhooks](../adapters.md#webhooks)). Leave every webhook setting empty or inactive unless that provider's section below says to fill it in. Each provider page says whether StackDash receives that provider's webhooks.
+
+## The production address comes first
+
+Settle the production address, and check that it answers `200` itself, before registering anything. Every callback, webhook URL, and the PostHog client id below start with it, and three registrations are costly to move once users have connected:
+
+- **Vercel**: the integration has a single Redirect URL, so it serves one origin at a time. Changing it moves every new connection to the new address at once, with no overlap.
+- **Resend**: a registered client cannot be updated. A new address means registering a new client and setting its id and secret.
+- **PostHog**: the client id is the address of the document, so a new address is a new client to PostHog.
+
+## Lead times and what to prepare
+
+Most registrations take minutes. Two need the provider's review before people outside your own account can connect, so start them first; Vercel's needs one only to be listed:
+
+| App | Review | Lead time | Until it passes |
+|---|---|---|---|
+| Sentry integration | Sentry's publication review, after **Publish** and the publication request form | 4 to 5 weeks ([Sentry Help Center](https://www.sentry.help/en/articles/13964035-how-to-submit-a-public-integration-publication-request-in-sentry), 2026-08-03) | Only the organization that created the integration can install it ([Sentry](../providers/sentry.md#self-hosted-registration)) |
+| Stripe App | Stripe's app review, to publish | About 4 business days, again after any change ([Stripe, External testers and review](../providers/stripe.md#external-testers-and-review)) | Up to 25 external testers through the test link |
+| Vercel Integration | Only for listing on the public marketplace, which needs 500 active installations | Not needed to install through the `/new` link ([Vercel](../providers/vercel.md#self-hosted-registration-steps)). Whether a new integration needs a review before other teams can install it is unconfirmed ([Vercel, Unverified](../providers/vercel.md#unverified)) | Unlisted, with a **Community** badge |
+
+The GitHub OAuth app, the GitHub App, and the Supabase, DigitalOcean, Polar, Railway, and GitLab apps need no review that their provider pages record. Resend has no self-service verification, so an unverified client sees authorize errors on a Resend JSON page instead of StackDash's callback ([Resend](../providers/resend.md)). PostHog has nothing to register.
+
+Have these ready before you start, because the registration forms ask for them:
+
+- **Public legal pages.** `<SITE_URL>/privacy` and `<SITE_URL>/terms` answer only once [the three operator variables](deploy.md#environment-variables) are set, and the Vercel profile requires a Privacy Policy URL and a EULA URL. Deploy with the operator variables first.
+- **PNG images.** `public/brand/stackdash-mark.png` (`<SITE_URL>/brand/stackdash-mark.png`) is the brand mark at 512 by 512 pixels with transparent rounded corners, the logo for Resend's `logo_uri` and for the Sentry integration. Vercel wants a square PNG of at least 256 pixels with no transparency, and at least one 1920 by 1080 PNG of feature media; a Stripe App needs a 300 by 300 PNG icon. None of those three is in the repository: export them from the brand files in `public/brand/` before registering.
+- **Support and contact addresses**, for the Vercel profile and Sentry's publication request.
 
 ## Summary
 
@@ -139,7 +165,7 @@ Reads organization spend, projected spend, usage against each product's free all
 Settings that must match the code:
 
 - `NEXT_PUBLIC_SITE_URL` is the public HTTPS origin. PostHog fetches the document from the internet and requires HTTPS, so local development uses the simulated provider instead.
-- `POSTHOG_OAUTH_CLIENT_ID` is exactly `<SITE_URL>/oauth/posthog/client-metadata`. The route refuses to serve the document under any other client id.
+- `POSTHOG_OAUTH_CLIENT_ID` is exactly `<SITE_URL>/oauth/posthog/client-metadata`, on the address that answers itself: PostHog fetches the document without following redirects. The route refuses to serve the document under any other client id.
 - The document lists `<SITE_URL>/api/connections/posthog/callback` as its only redirect URI, `<SITE_URL>/oauth/posthog/jwks` as its `jwks_uri`, and the four read scopes as its scope ceiling. All three come from the code; there is nothing to configure.
 
 Variables: `POSTHOG_OAUTH_CLIENT_ID`, `POSTHOG_OAUTH_PRIVATE_KEY` (a P-256 or RSA private key in PEM, generated with `openssl`; `\n` escapes are accepted). Check both routes answer JSON after deploying. Whether PostHog grants `billing:read` to a document-registered app is unconfirmed; see [PostHog, Unverified](../providers/posthog.md#unverified).

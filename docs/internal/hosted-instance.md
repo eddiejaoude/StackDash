@@ -4,6 +4,23 @@ Steps only Eddie performs on the hosted StackDash instance. This folder stays in
 
 Agents prepare configuration and preview deployments. They never trigger or promote a production deployment.
 
+## Production address
+
+The hosted instance's production address is `https://www.stackda.sh`, chosen by Eddie on 2026-12-02 (#756). `https://stackda.sh` is not an address for any setting: it answers `308` to `https://www.stackda.sh/`. Check both before changing any registration:
+
+```bash
+curl -sI https://www.stackda.sh/ | grep -iE '^(HTTP|location)'   # HTTP/2 200, no location
+curl -sI https://stackda.sh/ | grep -iE '^(HTTP|location)'       # HTTP/2 308, location: https://www.stackda.sh/
+```
+
+Every setting in [Deploy, the production address](../operations/deploy.md#the-production-address) uses `https://www.stackda.sh`:
+
+- `NEXT_PUBLIC_SITE_URL` for Production in Vercel.
+- The production Supabase project's **Site URL**, and `https://www.stackda.sh/**` in its redirect list.
+- Every provider callback and webhook URL in [OAuth apps](../operations/oauth-apps.md), such as `https://www.stackda.sh/api/connections/github/callback` and `https://www.stackda.sh/api/webhooks/github`.
+- `POSTHOG_OAUTH_CLIENT_ID`, exactly `https://www.stackda.sh/oauth/posthog/client-metadata`.
+- The Vault secret `stackdash_app_url` in the production Supabase project, exactly `https://www.stackda.sh` ([Jobs, register the pg_cron job](../operations/jobs.md#register-the-pg_cron-job)).
+
 ## Promote production (Eddie)
 
 1. Merge to `main` after CI passes and the preview has been checked. Vercel builds a production deployment.
@@ -15,9 +32,13 @@ Agents prepare configuration and preview deployments. They never trigger or prom
 
 The hosted instance has one registration per app ([OAuth apps](../operations/oauth-apps.md)), owned by the StackDash account or organization, with callbacks on the production origin. Eddie registers each one and enters its secrets in Vercel. Hosted users connect through these apps and never create their own.
 
+## Check the staging Auth settings (Eddie)
+
+The staging Supabase project that previews use is a second way in, with its own invite list, so it gets the same two checks as production after any change to its Auth settings: [Deploy, verify the production deployment](../operations/deploy.md#8-verify-the-production-deployment), **Auth settings match step 3** and **An invited address cannot sign up with a password**. Run them with the staging project ref, the staging publishable key, and the staging variables for `npm run invite`, so the check address is invited to and removed from the staging list. Never use a tester's address for the second check. One difference: the staging redirect list also holds the preview wildcard, `https://*-<vercel-team-slug>.vercel.app/**`.
+
 ## What stays Eddie's
 
-- Creating the Vercel project, the production (and staging) Supabase projects, and the SMTP sender.
+- Creating the Vercel project and the production (and staging) Supabase projects. No SMTP sender is needed: with GitHub as the only sign-in provider and the email provider off, Supabase Auth sends no email ([Deploy, custom SMTP sender](../operations/deploy.md#custom-smtp-sender)). Configure one only if a Supabase Auth feature that emails people is turned on.
 - Registering the sign-in OAuth app and one app per provider ([OAuth apps](../operations/oauth-apps.md)), and entering their secrets.
 - Generating and storing the production secrets.
 - Setting the operator variables in the hosted instance's production environment ([Deploy, environment variables](../operations/deploy.md#environment-variables)): `STACKDASH_OPERATOR_NAME` is `Eddie Jaoude`, `STACKDASH_OPERATOR_EMAIL` is `eddie@jaoudestudios.com`, and `STACKDASH_GOVERNING_LAW` is `England and Wales`.

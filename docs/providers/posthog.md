@@ -203,7 +203,7 @@ Disclosed on the connect screen before redirecting:
 
 Each deployment registers itself, because the client id is a URL on the deployment's own domain. There is nothing to create in PostHog.
 
-1. Make sure `NEXT_PUBLIC_SITE_URL` is the deployment's public HTTPS origin, for example `https://stackdash.example.com`. PostHog requires HTTPS for the metadata URL and fetches it from the internet, so a local `http://localhost` instance cannot connect a real PostHog account; use the simulated provider locally.
+1. Make sure `NEXT_PUBLIC_SITE_URL` is the production address ([Deploy, the production address](../operations/deploy.md#the-production-address)), the deployment's public HTTPS origin that answers itself, for example `https://stackdash.example.com`. PostHog fetches the metadata document without following redirects, so an address that redirects cannot be the client id. PostHog requires HTTPS for the metadata URL and fetches it from the internet, so a local `http://localhost` instance cannot connect a real PostHog account; use the simulated provider locally.
 2. Generate the signing key (P-256, PKCS#8 PEM) and keep the file out of the repository:
 
    ```bash

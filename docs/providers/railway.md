@@ -51,7 +51,7 @@ StackDash refreshes through `refreshIfExpiring` in `src/lib/connections/credenti
 ### Disconnect
 
 - From StackDash: there is no revocation endpoint, so StackDash deletes the stored tokens and tells the user to remove its access in Railway.
-- From Railway: where a user reviews and removes an authorized app is not documented (see Unverified). The disconnect screen gives the generic step: remove StackDash's access in your Railway account settings.
+- From Railway: the user opens **Account Settings**, then **Apps**, selects StackDash, and chooses **Revoke Access**, which invalidates every token the app holds at once ([Authorized Apps](https://docs.railway.com/integrations/oauth/authorized-apps)). The disconnect screen still gives the generic step: remove StackDash's access in your Railway account settings.
 - An app deleted or a grant removed in Railway makes the next token refresh or API call fail, and the connection asks for a reconnect.
 
 ### API calls
@@ -202,7 +202,7 @@ Disclosed on the connect screen before redirecting:
 - **`workspace:viewer`** reads everything a viewer can see in the chosen workspaces, not only what StackDash reads. That may include logs and service settings (unverified for viewer access). StackDash only lists projects, deployments, and billing.
 - **`email` and `profile`** let the token read the user's email address, name, and avatar. StackDash never reads them: no query selects those fields and `/oauth/me` is never called.
 - **`offline_access`** issues a refresh token valid for a year from its last rotation, the longest-lived secret in this adapter. It is encrypted at rest with the other credentials.
-- Railway has no revocation endpoint, so disconnecting in StackDash deletes the tokens but the user must remove the app in Railway to end the grant.
+- Railway has no revocation endpoint, so disconnecting in StackDash deletes the tokens but the user must remove the app in Railway (**Account Settings**, **Apps**, **Revoke Access**) to end the grant.
 
 ## Limitations
 
@@ -324,11 +324,10 @@ Confirm with a test account before relying on these:
 8. How an expired or revoked access token answers: HTTP 401, or HTTP 200 with `Not Authorized`.
 9. Whether one query with ten aliased `deployments` fields stays within any query complexity limit.
 10. Whether the rate limit counts per token, per user, or per workspace.
-11. Where a user removes an authorized app in Railway's dashboard.
-12. The exact `Plan` value an Enterprise workspace returns, and so which plan's fee and limits its billing uses.
-13. Whether `deployments(input: { projectId })` lists `REMOVED` deployments without `includeDeleted: true`, and what else `includeDeleted` adds (deployments of deleted services or environments, or ones removed from the history). The adapter passes it either way. If it adds deployments of a deleted service or environment, whether their `service` and `environment` still resolve: the schema's `Service.deletedAt` and `Environment.deletedAt` suggest soft deletion, but a non-null field that fails to resolve would fail the whole deployments query.
-14. That `canRollback` is true for a removed deployment only when it deployed successfully, and stays true for the plan's image retention.
-15. That `endCursor` pages `deployments` in the same newest first order.
+11. The exact `Plan` value an Enterprise workspace returns, and so which plan's fee and limits its billing uses.
+12. Whether `deployments(input: { projectId })` lists `REMOVED` deployments without `includeDeleted: true`, and what else `includeDeleted` adds (deployments of deleted services or environments, or ones removed from the history). The adapter passes it either way. If it adds deployments of a deleted service or environment, whether their `service` and `environment` still resolve: the schema's `Service.deletedAt` and `Environment.deletedAt` suggest soft deletion, but a non-null field that fails to resolve would fail the whole deployments query.
+13. That `canRollback` is true for a removed deployment only when it deployed successfully, and stays true for the plan's image retention.
+14. That `endCursor` pages `deployments` in the same newest first order.
 
 ## Sources
 
@@ -346,3 +345,4 @@ All checked 2026-11-05.
 - [Pricing Plans (prices, included usage, default plan resources, image retention)](https://docs.railway.com/pricing/plans)
 - [Deployment actions (rollback)](https://docs.railway.com/deployments/deployment-actions)
 - [Workspaces (roles and billing access)](https://docs.railway.com/projects/workspaces)
+- [Authorized Apps (where a user revokes an app)](https://docs.railway.com/integrations/oauth/authorized-apps), checked 2026-12-02

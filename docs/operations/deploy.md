@@ -2,7 +2,7 @@
 
 This page takes you from empty Vercel and Supabase accounts to a production deployment of your own StackDash that the people you invite can sign in to.
 
-Placeholders in angle brackets (`<project-ref>`, `<production-host>`) stand for your own values. No real value belongs in this file or in the repository.
+Placeholders in angle brackets (`<project-ref>`, `<production-host>`) stand for your own values. `<production-host>` is always the production address described in [The production address](#the-production-address); for the hosted instance it is `www.stackda.sh`. No secret, key, or project ref belongs in this file or in the repository.
 
 Related pages:
 
@@ -20,13 +20,42 @@ Related pages:
 | Scheduler | `pg_cron` in the Supabase project calls `POST /api/jobs/tick` every minute through `pg_net`. No Vercel Cron, no separate worker |
 | Auth email | None in this setup. A custom SMTP sender in Supabase Auth only if you turn on a feature that emails people |
 
-Order matters: the Supabase project must exist before the Vercel environment variables can be filled in, and the production URL must exist before the OAuth apps and the cron job can point at it.
+Order matters: the Supabase project must exist before the Vercel environment variables can be filled in, and the production address must answer before the OAuth apps and the cron job can point at it.
+
+### The production address
+
+Pick one production address before step 3 and use it everywhere: the host that answers requests itself, not one that redirects to it. For the hosted instance that is `https://www.stackda.sh`, because `https://stackda.sh` answers `308` with `location: https://www.stackda.sh/`. A domain added in Vercel under **Settings, Domains** with one host redirecting to the other, as stackda.sh is, has one address that answers: the one the redirect points at.
+
+Step 3 only stores the address in Supabase, so it need not answer yet. You add the domain to the Vercel project in step 5, once the project exists. Once the first production deployment is live, and before you register any provider app or schedule syncs (step 7), check that the address answers itself:
+
+```bash
+curl -sI https://<production-host>/
+```
+
+The first line must be `HTTP/2 200` and there must be no `location` header. A `301`, `302`, `307`, or `308` means the address redirects: use the host its `location` header names, and check again. Step 8 repeats this check.
+
+Without a domain of your own, the project's production domain on `vercel.app` is the production address: it answers itself. It is `<project name>.vercel.app` unless that name is taken, so check it under **Settings, Domains** in step 5 and correct step 3's **Site URL** and redirect list if it differs. Never use a deployment's own URL or a preview URL, which change with every deployment. If a domain is coming, wait for it rather than starting on the `vercel.app` domain: every registration below would have to change when it arrives, and some of them cannot be changed in place.
+
+Use the production address, with `https://` and no trailing slash, for every one of these:
+
+- `NEXT_PUBLIC_SITE_URL` for Production ([Environment variables](#environment-variables)).
+- The Supabase Auth **Site URL** and the redirect list ([URL configuration](#url-configuration)).
+- Every provider callback and webhook URL, and `POSTHOG_OAUTH_CLIENT_ID` ([OAuth apps](oauth-apps.md)).
+- The Vault secret `stackdash_app_url` that the scheduler calls ([Jobs, register the pg_cron job](jobs.md#register-the-pg_cron-job)).
+
+A redirect is not good enough for any of them:
+
+- **The scheduler.** pg_net follows a redirect, but libcurl does not send the `Authorization` header on to another host, so a tick registered on an address that redirects reaches the app with no bearer and answers `401`. After a `301`, `302`, or `303` it also arrives as a `GET`, and the tick route answers `405`.
+- **PostHog** fetches its client ID metadata document without following redirects, and its client id is that document's address, so it must be the address that answers.
+- **One-click unsubscribe.** Mail clients post to the unsubscribe address in every alert email, and RFC 8058 says that address must not answer with a redirect.
+- **Provider registrations** compare callback URLs byte for byte, and some are costly to move: a Vercel Integration has a single Redirect URL, a Resend OAuth client cannot be updated, and a new PostHog client id is a new client. See [OAuth apps](oauth-apps.md#the-production-address-comes-first).
 
 ## 1. Create the production Supabase project
 
 1. In the [Supabase dashboard](https://supabase.com/dashboard), create a project in the organization that will own StackDash. Pick the region closest to the Vercel functions region (Vercel defaults to Washington, D.C., `iad1`, unless you change it in the project's Functions settings).
 2. Save the database password in your password manager. A connection string needs it (step 2), and it is never stored in the repository or in Vercel.
 3. Note the project ref (the subdomain of `https://<project-ref>.supabase.co`, also under Project Settings, General).
+4. Check **Max rows** in the project's [Data API settings](https://supabase.com/dashboard/project/_/integrations/data_api/settings) (**Integrations, Data API, Settings**): it must stay `1000`, the hosted default and the value in `supabase/config.toml`. StackDash reads long lists in pages of 1000 rows (`MAX_ROWS_PER_REQUEST` in `src/lib/supabase/paging.ts`) and takes a page shorter than that as the last one, because the Data API cuts a longer read without an error. With a lower value every such read stops after its first page, and lists and totals come up short with nothing in the logs.
 
 ### Turn off public Realtime channels
 
@@ -84,9 +113,30 @@ The app itself never connects to Postgres with a connection string: it talks to 
 The migrations create everything the deployment relies on, including:
 
 - `public.hook_before_user_created(jsonb)`, the invite gate, with execute granted only to `supabase_auth_admin` (`20261031090300_jobs_and_invites.sql`).
-- The `pg_cron` extension (schema `pg_catalog`) and the `pg_net` extension (schema `extensions`). The cron job itself is not a migration because it carries the deployment URL and `CRON_SECRET`; see step 7.
+- The `pg_cron` extension (schema `pg_catalog`) and the `pg_net` extension (schema `extensions`). The cron job itself is not a migration because it carries the production address and `CRON_SECRET`; see step 7.
+
+One thing they assume rather than create: `pgcrypto`. The first migration calls `extensions.gen_random_bytes` (`20261031090000_tenancy.sql`), and no migration creates the extension, because a project on supabase.com has it in the `extensions` schema from the start. Before the first `migration up` on a new project, check it in the SQL editor:
+
+```sql
+select extnamespace::regnamespace as schema from pg_extension where extname = 'pgcrypto';
+```
+
+It must print `extensions`. No row: enable **pgcrypto** under **Database, Extensions**, in the schema `extensions`, then apply the migrations.
 
 Every later release repeats `supabase migration list --remote` and `supabase migration up --remote` **before** promoting the matching deployment. Migrations follow expand then contract, so the previous deployment keeps working against the new schema.
+
+### Check who owns the functions
+
+After every `migration up`, check that `postgres` owns every function in `public`:
+
+```sql
+select p.oid::regprocedure as function, pg_get_userbyid(p.proowner) as owner
+from pg_proc p
+where p.pronamespace = 'public'::regnamespace
+  and pg_get_userbyid(p.proowner) <> 'postgres';
+```
+
+It must return no rows. Most of StackDash's functions are `security definer`, so they run with their owner's rights, and later migrations replace them as `postgres`. A function owned by another role, such as one created by a session that did not run as `postgres`, or by hand, runs with that role's rights instead, and the next migration that replaces it fails. If a row comes back, do not promote the deployment: find out how that function was created, and fix it with a new migration.
 
 ## 3. Configure Supabase Auth
 
@@ -96,7 +146,7 @@ All in the Supabase dashboard, under **Authentication**. Do not use `supabase co
 
 **Authentication, URL Configuration**:
 
-- **Site URL**: `https://<production-host>` (the Vercel production URL until a domain is registered; change it when the domain arrives).
+- **Site URL**: `https://<production-host>`, the production address ([The production address](#the-production-address)).
 - **Redirect URLs**: add
   - `https://<production-host>/**`
   - the preview wildcard, only on the Supabase project that previews use (see step 5): `https://*-<vercel-team-slug>.vercel.app/**`
@@ -111,6 +161,10 @@ The sign-in page sends Supabase a `redirectTo` of `<origin>/auth/callback`; Supa
 ### Disable the email provider
 
 **Authentication, Sign In / Providers, Email**: turn it off. Email and password users exist only in the local seed and the end-to-end fixtures; production sign-in is GitHub only. Leave **Allow new users to sign up** on: the invite hook below decides who may sign up.
+
+### Anonymous sign-ins and manual linking
+
+**Authentication, Sign In / Providers**: leave **Allow anonymous sign-ins** and **Allow manual linking** off. StackDash uses neither: an anonymous user has no invited email, and manual linking lets a signed-in user attach another identity to their account. This mirrors `enable_anonymous_sign_ins = false` and `enable_manual_linking = false` in `supabase/config.toml`.
 
 ### Before user created hook
 
@@ -204,8 +258,9 @@ Start the line with a space if your shell is set to skip such lines in history, 
 2. **Framework Preset**: Next.js. Root directory: the repository root. Keep the default install command, build command (`npm run build`), and output directory.
 3. **Settings, General, Node.js Version**: 22.x, the version CI uses.
 4. **Settings, Git**: production branch `main`. Every other branch and every pull request gets a preview deployment automatically. Keep **Git Fork Protection** on, so a pull request from a fork never builds with the project's secrets until someone approves it.
-5. Do not add `crons` to a `vercel.json`: scheduling is `pg_cron` (step 7).
-6. **Analytics** in the project sidebar, then **Enable**, and deploy again. That turns on Vercel Web Analytics, which counts page views and sets no cookies. The app loads its script only when it sees `VERCEL=1` (see the environment variables below), so a self-hosted install loads no analytics script and sends nothing. Each page address goes to Vercel without its query string or fragment, which can carry an unsubscribe token or an OAuth `code` and `state`, and the **Routes** panel groups addresses by route, such as `/w/[workspace]/timeline`. Until analytics is enabled, the script fails to load and nothing is counted.
+5. **Settings, Domains**: add the domain of the production address you picked before step 3, and set the other host (the apex or `www`) to redirect to it if you add that too ([The production address](#the-production-address)). Without a domain of your own, note the project's production `vercel.app` domain listed here instead. The first production deployment can go out without the provider variables below, since a provider whose variables are missing is shown as not configured: once the address answers, register the provider apps ([OAuth apps](oauth-apps.md)), set their variables, and deploy again.
+6. Do not add `crons` to a `vercel.json`: scheduling is `pg_cron` (step 7).
+7. **Analytics** in the project sidebar, then **Enable**, and deploy again. That turns on Vercel Web Analytics, which counts page views and sets no cookies. The app loads its script only when it sees `VERCEL=1` (see the environment variables below), so a self-hosted install loads no analytics script and sends nothing. Each page address goes to Vercel without its query string or fragment, which can carry an unsubscribe token or an OAuth `code` and `state`, and the **Routes** panel groups addresses by route, such as `/w/[workspace]/timeline`. Until analytics is enabled, the script fails to load and nothing is counted.
 
 ### Preview deployments and their Supabase project
 
@@ -217,7 +272,7 @@ Set them in **Settings, Environment Variables**, per environment. `NEXT_PUBLIC_`
 
 | Variable | Kind | Production | Preview | Where it comes from |
 |---|---|---|---|---|
-| `NEXT_PUBLIC_SITE_URL` | Public | `https://<production-host>` | Leave unset (the app falls back to the request origin), unless the preview sends alert emails or channel messages: then the preview URL | The production URL. Also the origin of every provider callback URL, of the `formulaUrl` links in the public metrics route, of the addresses in the sitemap and robots.txt, of the canonical address, `og:url`, and preview image of the landing page, the docs, the privacy policy and terms of use, and public project pages (left out while it is unset), and of the links in alert messages, which a production build will not send without it |
+| `NEXT_PUBLIC_SITE_URL` | Public | `https://<production-host>` | Leave unset (the app falls back to the request origin), unless the preview sends alert emails or channel messages: then the preview URL | The production address ([The production address](#the-production-address)), with no trailing slash. Also the origin of every provider callback URL, of the `formulaUrl` links in the public metrics route, of the addresses in the sitemap and robots.txt, of the canonical address, `og:url`, and preview image of the landing page, the docs, the privacy policy and terms of use, and public project pages (left out while it is unset), and of the links in alert messages, which a production build will not send without it |
 | `NEXT_PUBLIC_SUPABASE_URL` | Public | `https://<project-ref>.supabase.co` | Staging project URL | Supabase, Project Settings, API |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Public | Publishable key (`sb_publishable_...`) | Staging publishable key | Supabase, Project Settings, API Keys |
 | `SUPABASE_SERVICE_ROLE_KEY` | Secret | Service role (secret) key | Staging key | Supabase, Project Settings, API Keys. Bypasses row level security |
@@ -233,7 +288,7 @@ Set them in **Settings, Environment Variables**, per environment. `NEXT_PUBLIC_`
 | `STACKDASH_OPERATOR_NAME` | Server only | `<your name or organization>` | Optional: unset keeps `/privacy` and `/terms` off previews | Who runs the instance, named on the privacy policy and terms of use. Set all three operator variables or none: with none, both pages answer 404 and nothing links to them; with only some, the build fails and names the missing one. The policy names Vercel and Vercel Web Analytics only when the build sees `VERCEL=1`, which Vercel sets only while **Settings, Environment Variables, Enable access to System Environment Variables** is checked ([system environment variables](https://vercel.com/docs/environment-variables/system-environment-variables)), so keep it checked: without it the policy says "Hosting", no page counts views, and nothing fails. After the first production deployment built with these and the email variables, check that `/privacy` lists Vercel, Vercel Web Analytics, and Resend |
 | `STACKDASH_OPERATOR_EMAIL` | Server only | `<privacy contact address>` | Optional, with the name | The address for privacy and data requests, shown on both pages |
 | `STACKDASH_GOVERNING_LAW` | Server only | `<jurisdiction>`, for example `England and Wales` | Optional, with the name | The law the terms of use are governed by, as it reads after "the law of" |
-| `STACKDASH_COMING_SOON` | Server only | `1` on stackda.sh until launch, unset after | Unset | `1` makes the home page the coming soon page and moves the landing page to `/launch-preview`. See [Coming soon mode](#coming-soon-mode) |
+| `STACKDASH_COMING_SOON` | Server only | `1` on the hosted instance until launch, unset after | Unset | `1` makes the home page the coming soon page and moves the landing page to `/launch-preview`. See [Coming soon mode](#coming-soon-mode) |
 | `STACKDASH_LAUNCH_LIST_RESEND_API_KEY` | Secret | From turning the coming soon page on until the launch list is deleted in Resend | Unset | Resend, API Keys, with **Full access**: the launch list creates contacts, which a sending key cannot. Not the alert email key |
 | `STACKDASH_LAUNCH_LIST_SEGMENT_ID` | Server only | Yes, with the key | Unset | Resend, Audience, Segments, then Copy ID on the launch list segment |
 | `GITHUB_APP_ID` | Server only | Yes | Optional | [OAuth apps, GitHub App](oauth-apps.md#github-app) |
@@ -308,20 +363,43 @@ To rotate `POSTHOG_OAUTH_PRIVATE_KEY`, generate a new key, set it, and deploy. I
 
 ## 7. Schedule syncs
 
-After the production deployment exists and `CRON_SECRET` is set, register the `pg_cron` job in the production Supabase project (SQL editor). The SQL, the payload, how to change or remove the job, and how to read failed runs are in [Jobs, register the pg_cron job](jobs.md#register-the-pg_cron-job). Do not copy it here; keep one source.
+After the production deployment answers on the production address and `CRON_SECRET` is set, register the `pg_cron` job in the production Supabase project (SQL editor). The SQL, the payload, how to change or remove the job, and how to read failed runs are in [Jobs, register the pg_cron job](jobs.md#register-the-pg_cron-job). Do not copy it here; keep one source.
 
-The cron job is environment configuration, not a migration, because it carries the production URL and the secret. Register it only on the production project (and on staging only if staging should sync).
+The cron job is environment configuration, not a migration, because it carries the production address and the secret. Register it only on the production project (and on staging only if staging should sync).
 
 ### Provider webhooks
 
-Providers that push signed events deliver them to the production URL, and the tick applies them, so they reach the timeline within a minute. A provider registered once for the whole instance posts to `https://<production-host>/api/webhooks/<provider>`, verified with the secret in the environment variable its adapter names. A provider set up per connection posts to `https://<production-host>/api/webhooks/<provider>/<endpoint id>`, verified with a secret stored encrypted for that connection. [Webhooks](../adapters.md#webhooks) in the adapter guide describes both.
+Providers that push signed events deliver them to the production address, and the tick applies them, so they reach the timeline within a minute. A provider registered once for the whole instance posts to `https://<production-host>/api/webhooks/<provider>`, verified with the secret in the environment variable its adapter names. A provider set up per connection posts to `https://<production-host>/api/webhooks/<provider>/<endpoint id>`, verified with a secret stored encrypted for that connection. [Webhooks](../adapters.md#webhooks) in the adapter guide describes both.
 
 Without a public URL, on a local machine or a self-hosted install on a private network, no delivery arrives and every provider works on polling alone, at its poll interval. The route's answers and log lines are in [Jobs, a webhook job](jobs.md#a-webhook-job).
 
 ## 8. Verify the production deployment
 
-Run every check against the production URL and write down the deployment URL you checked.
+Run every check against the production address, not a deployment's own URL or a preview URL, and write down the deployment URL you checked.
 
+- [ ] **The production address answers itself.** `curl -sI https://<production-host>/` prints `HTTP/2 200` and no `location` header ([The production address](#the-production-address)).
+- [ ] **Auth settings match step 3.** In the production Supabase project, under **Authentication**:
+  - **URL Configuration**: **Site URL** is `https://<production-host>`, and the redirect list holds `https://<production-host>/**` and no preview wildcard.
+  - **Sign In / Providers**: **Email** is off, **GitHub** is on, **Allow new users to sign up** is on, and **Allow anonymous sign-ins** and **Allow manual linking** are off.
+  - **Auth Hooks**: **Before User Created** is enabled, as a Postgres function, `public.hook_before_user_created` (`pg-functions://postgres/public/hook_before_user_created`).
+  - **Emails, SMTP Settings**: custom SMTP off, unless you turned on a Supabase Auth feature that emails people ([Custom SMTP sender](#custom-smtp-sender)).
+  - **Audit Logs**: **Write audit logs to the database** is off ([Audit logs](#audit-logs)).
+- [ ] **An invited address cannot sign up with a password.** Ask Supabase Auth for a password sign-up with an address that is invited but has no account, so only the email provider setting can refuse it. Never use a tester's address: when the address already has an account, the sign-up creates nothing, and the only user under it is that person's real account. Invite a check address nobody signs in with first, with the production variables as in step 4:
+
+  ```bash
+  npm run invite -- signup-check@example.com
+  curl -s -w '\n%{http_code}\n' -X POST https://<project-ref>.supabase.co/auth/v1/signup \
+    -H 'apikey: <publishable key>' -H 'Content-Type: application/json' \
+    -d '{"email":"signup-check@example.com","password":"<a long random value>"}'
+  npm run invite -- signup-check@example.com --remove
+  ```
+
+  It must print `email_provider_disabled` and `400`.
+
+  - `200`, `422` with `user_already_exists`, or `403` with the invite hook's "has not been invited" message mean the email provider is on: someone who does not own an invited address can register it with a password, and with **Confirm email** off that account can sign in at once. Turn the provider off ([Disable the email provider](#disable-the-email-provider)), then under **Authentication, Users** delete the user whose email is `signup-check@example.com` and whose only provider is **Email**. If there is none, the check created nothing.
+  - `400` with `email_address_not_authorized` or `email_address_invalid` also means the email provider is on: the request passed the provider setting and was refused later, by Supabase's email sender or its address check, and created no user. Turn the provider off ([Disable the email provider](#disable-the-email-provider)); there is no user to delete.
+  - `422` with `weak_password`, `401` for a wrong `apikey`, or `429` with `over_request_rate_limit` mean the request never reached the provider setting and the check did not run: fix the request and run it again.
+  - `429` with `over_email_send_rate_limit`, or any other answer: treat the provider as on, and check **Authentication, Sign In / Providers** that **Email** is off.
 - [ ] **Invited tester signs in.** Invite a tester (step 4), open `https://<production-host>/sign-in` in a private window, choose GitHub, and land on the timeline of their personal workspace. Then try a GitHub account that is not invited: sign-in must be refused with the "not been invited" message.
 - [ ] **No secret in the client bundle.** Download every script the sign-in page loads and search it:
 
@@ -356,7 +434,7 @@ Run every check against the production URL and write down the deployment URL you
 
 ## Coming soon mode
 
-Until launch, the hosted instance at stackda.sh shows a coming soon page at `/` instead of the landing page. Everything else is the full app: sign-in (invite only), `/docs`, `/privacy`, `/terms`, the provider callbacks, and the webhooks all work, so provider apps are registered once, against the production host, and tested there before launch.
+Until launch, the hosted instance at www.stackda.sh shows a coming soon page at `/` instead of the landing page. Everything else is the full app: sign-in (invite only), `/docs`, `/privacy`, `/terms`, the provider callbacks, and the webhooks all work, so provider apps are registered once, against the production address, and tested there before launch.
 
 - **Turn it on**: set `STACKDASH_COMING_SOON=1`, `STACKDASH_LAUNCH_LIST_RESEND_API_KEY`, and `STACKDASH_LAUNCH_LIST_SEGMENT_ID` for Production, then deploy. The home page is prerendered, so the change shows only in a deployment built after it.
 - **The landing page** stays at `https://<production-host>/launch-preview` for review. Nothing links to it, the sitemap leaves it out, and the page asks search engines not to index it. It is unlisted, not secret: the repository is public, and who can sign up is still decided by the invite list.
