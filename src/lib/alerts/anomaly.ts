@@ -25,6 +25,13 @@
  *   fee lands, so a backfilled fee day is never flagged. The first running total reading after
  *   daily amounts is unavailable: it can carry corrections to earlier days. So a first sync's own
  *   day has no amount, and the next day is checked against the backfilled days before it.
+ * - A month's final total, restated on its last day once the month ended (`isFinishedMonth`, #732:
+ *   GitHub's previous month, read again for late usage), is the running total's reading of that
+ *   day, in place of the day's last live reading. So the day's amount also holds what was billed
+ *   late for earlier days of the month, and in place of a daily amount it has none, as the first
+ *   running total reading after daily amounts has none. It lies on the month's last day, never
+ *   beside the next month's first day, so the month's last day of a one day series stored on the
+ *   1st is still read on its own.
  * - The checked day depends on when its amount exists. The daily summary job for day D runs in
  *   the first minute after D ends. A running total's reading for D is the last sync of D, so it is
  *   checked on D. A provider reports a finished one day period the day after (Supabase daily
@@ -41,9 +48,11 @@
  *   (`dropSupersededBreakdowns`: `<prefix>.total`, and `github.spend.actions.actions_linux` beside
  *   `github.spend.actions`), and a window inside a longer billing window of the same account,
  *   kind, and currency is dropped (`dropSubWindows`: `github.daily_spend.actions` inside the
- *   month's `github.spend.actions`), so one spike is one event. A daily amount holds its day the
- *   way a month to date holds the days inside it, but the finished day of the same day is stored
- *   the day after, beside no month: so a row of exactly one UTC day that is not a daily amount is
+ *   month's `github.spend.actions`), so one spike is one event. A daily amount is never such a
+ *   window, so another metric's finished month of its day (GitHub's Copilot on the previous
+ *   month's last day) never drops it. A daily amount holds its day the way a month to date holds
+ *   the days inside it, but the finished day of the same day is stored the day after, beside no
+ *   month: so a row of exactly one UTC day that is not a daily amount is
  *   dropped where its account, kind, and currency have a daily amount for that day, whatever the
  *   metric. Any product's first sync day of `github.spend.<product>` holds the day for every
  *   product's `github.daily_spend.<product>` of the account, Copilot included, as a month to date

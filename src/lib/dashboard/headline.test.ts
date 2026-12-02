@@ -1305,3 +1305,80 @@ describe("a connection whose first sync stored past days (#706)", () => {
     expect(strip.otherBillingPeriods).toEqual([]);
   });
 });
+
+describe("a month's final total, restated on its last day (#732)", () => {
+  // GitHub reads the previous month again in a month's first 3 days, for usage it bills late, and
+  // states its final total on the month's last day, in place of the last live reading stored there.
+  const sundayNovember1 = new Date("2026-11-01T12:00:00.000Z");
+  const LATE_MINOR = 250;
+  /** `base` as October's final total, read at `readAt`: 31 days at $1.00 and $2.50 of late usage. */
+  const finishedOctober = (base: SnapshotInput, readAt: string): SnapshotInput => ({
+    ...base,
+    snapshot_date: "2026-10-31",
+    amount_minor: 3_100 + LATE_MINOR,
+    period_start: "2026-10-01T00:00:00.000Z",
+    period_end: "2026-11-01T00:00:00.000Z",
+    retrieved_at: readAt,
+  });
+  // A dollar a day, read late every day, each month's period running to the next month's start.
+  const liveSpend = runningTotal({ connectionId: github.id, metricKey: "github.spend.actions", perDay: 100, from: "2026-09-01", to: "2026-11-01" }).map(
+    (row) => ({ ...row, period_end: nextMonthStart(row.snapshot_date) }),
+  );
+  const restated = liveSpend.map((row) => (row.snapshot_date === "2026-10-31" ? finishedOctober(row, "2026-11-01T00:10:00.000Z") : row));
+
+  it("counts the week that holds the month's last day, the late usage on that day (boundary: the week ending Sunday 2026-11-01)", () => {
+    const week = headline({ snapshots: restated, connections: [github], now: sundayNovember1 });
+    // Monday 2026-10-26 to Sunday 2026-11-01: five days at $1.00, the 31st's $1.00 with the late
+    // $2.50, and November's first $1.00, against 2026-10-19 to 2026-10-25.
+    expect(week.spend).toMatchObject({ included: ["GitHub"], unavailable: [], comparisonGap: null });
+    expect(line(week.spend.lines, "USD")?.verified).toEqual({
+      value: 950,
+      comparison: { status: "change", direction: "up", percent: expect.closeTo(35.7, 1), previous: 700 },
+    });
+    // The month's last live reading in its place: the same week, without the late usage.
+    expect(line(headline({ snapshots: liveSpend, connections: [github], now: sundayNovember1 }).spend.lines, "USD")?.verified?.value).toBe(700);
+  });
+
+  it("counts the whole month at its final total", () => {
+    const october = headline({
+      snapshots: restated,
+      connections: [github],
+      now: sundayNovember1,
+      windows: { kind: "month", complete: true, current: { start: "2026-10-01", end: "2026-10-31" }, previous: { start: "2026-09-01", end: "2026-09-30" } },
+    });
+    expect(line(october.spend.lines, "USD")?.verified).toEqual({
+      value: 3_350,
+      comparison: { status: "change", direction: "up", percent: expect.closeTo(11.7, 1), previous: 3_000 },
+    });
+  });
+
+  it("nets the final total against a first sync's daily amounts when it replaces the last of them (boundary: first sync in the month's first days)", () => {
+    // Connected at 00:10 on 2026-11-01: a daily amount for each day back to 2026-08-31, the 31st
+    // included, and a live reading. A sync at 06:00 states October's final total on the 31st, in
+    // place of its daily amount, and reads November again.
+    const [live] = liveSpend.filter((row) => row.snapshot_date === "2026-11-01");
+    if (live === undefined) throw new Error("no live reading");
+    const days = dates("2026-08-31", "2026-10-31").map(
+      (date): SnapshotInput => ({
+        ...live,
+        snapshot_date: date,
+        amount_minor: 100,
+        period_start: `${date}T00:00:00.000Z`,
+        period_end: new Date(Date.parse(`${date}T00:00:00.000Z`) + DAY_MS).toISOString(),
+        retrieved_at: "2026-11-01T00:10:00.000Z",
+      }),
+    );
+    const laterSyncAt = "2026-11-01T06:00:00.000Z";
+    const snapshots = [
+      ...days.map((row) => (row.snapshot_date === "2026-10-31" ? finishedOctober(row, laterSyncAt) : row)),
+      { ...live, retrieved_at: laterSyncAt },
+    ];
+    const week = headline({ snapshots, connections: [github], now: sundayNovember1 });
+    // The 31st counts what the final total adds to the daily amounts of the 1st to the 30th.
+    expect(week.spend).toMatchObject({ included: ["GitHub"], unavailable: [], comparisonGap: null });
+    expect(line(week.spend.lines, "USD")?.verified).toEqual({
+      value: 950,
+      comparison: { status: "change", direction: "up", percent: expect.closeTo(35.7, 1), previous: 700 },
+    });
+  });
+});

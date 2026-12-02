@@ -166,6 +166,13 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
     provenance,
   };
   const pastStars: AdapterMetric = { ...liveStars, value: 10, forDate: "2026-10-30", timeframe: { type: "point", at: new Date("2026-10-30T12:00:00Z") } };
+  // A sync on 2026-11-02, in November's first 3 days, reads October again for late usage: October's
+  // final month to date, a finished month stated on October's last day, beside November's live one.
+  const rolloverAt = new Date("2026-11-02T08:00:00Z");
+  const liveNovember: AdapterMetric = { ...verifiedSpend, retrievedAt: rolloverAt, timeframe: { type: "period", start: day("2026-11-01"), end: day("2026-12-01") } };
+  const finishedMonth: AdapterMetric = { ...verifiedSpend, retrievedAt: rolloverAt, forDate: "2026-10-31", amountMinor: 2_300 };
+  // February 2028 has 29 days.
+  const leapFebruary = { type: "period", start: day("2028-02-01"), end: day("2028-03-01") } as const;
 
   it.each([
     { name: "a daily amount beside its live month to date reading", metrics: [verifiedSpend, dailyAmount] },
@@ -198,6 +205,10 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
         { ...dailyAmount, metricKey: "resend.spend.monthly.emails" },
       ],
     },
+    {
+      name: "a finished month on a first sync, beside its key's live running total and a daily amount of another day",
+      metrics: [liveNovember, { ...dailyAmount, retrievedAt: rolloverAt }, finishedMonth],
+    },
   ])("accepts $name", ({ metrics }) => {
     expect(validateAdapterMetrics("resend", metrics, backfill)).toEqual({ ok: true, items: metrics });
   });
@@ -207,6 +218,16 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
     { name: "a finished day on a later sync, beside its live reading", metrics: [{ ...liveSignups, timeframe: dayOf("2026-10-30") }, finishedDay] },
     { name: "a finished day on a later sync, 62 days back (boundary)", metrics: [{ ...finishedDay, forDate: "2026-08-30", timeframe: dayOf("2026-08-29") }] },
     { name: "a finished day on a later sync, the day before it was read (boundary)", metrics: [finishedDay] },
+    { name: "a finished month on a later sync, beside its key's live running total", metrics: [liveNovember, finishedMonth] },
+    { name: "a finished month with no live reading of its key", metrics: [finishedMonth] },
+    {
+      name: "a finished month beside its breakdown's finished month",
+      metrics: [liveNovember, finishedMonth, { ...finishedMonth, metricKey: "resend.spend.monthly.emails", amountMinor: 1_000 }],
+    },
+    {
+      name: "a finished month of a leap February, stated on the 29th (boundary: month length)",
+      metrics: [{ ...finishedMonth, retrievedAt: new Date("2028-03-02T08:00:00Z"), forDate: "2028-02-29", timeframe: leapFebruary }],
+    },
   ])("accepts $name, with no backfillFrom", ({ metrics }) => {
     expect(validateAdapterMetrics("resend", metrics)).toEqual({ ok: true, items: metrics });
   });
@@ -217,14 +238,14 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
       metrics: [verifiedSpend, dailyAmount],
       options: {},
       path: "forDate",
-      message: "only a finished day is stated after an account's first sync",
+      message: "only a finished day or a finished month is stated after an account's first sync",
     },
     {
       name: "a point when backfillFrom is unset (not the account's first sync)",
       metrics: [liveStars, pastStars],
       options: {},
       path: "forDate",
-      message: "only a finished day is stated after an account's first sync",
+      message: "only a finished day or a finished month is stated after an account's first sync",
     },
     {
       name: "a finished day on a later sync, 63 days back (boundary)",
@@ -276,18 +297,76 @@ describe("validateAdapterMetrics: past days on the first sync (#706)", () => {
       message: "must fall from 2026-08-30 to the UTC day before retrievedAt",
     },
     {
-      name: "a timeframe of two days, which is none of the three shapes",
+      name: "a timeframe of two days, which is none of the four shapes",
       metrics: [verifiedSpend, { ...dailyAmount, timeframe: dayOf("2026-10-29", 2) }],
       options: backfill,
       path: "timeframe",
-      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, exactly the UTC month that ends with it, or a point inside it",
     },
     {
       name: "a point on the next day (boundary: 00:00 after forDate)",
       metrics: [liveStars, { ...pastStars, timeframe: { type: "point", at: day("2026-10-31") } }],
       options: backfill,
       path: "timeframe",
-      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, exactly the UTC month that ends with it, or a point inside it",
+    },
+    {
+      name: "a finished month stated on a day before its month's last (boundary: the 28th of a leap February)",
+      metrics: [{ ...finishedMonth, retrievedAt: new Date("2028-03-02T08:00:00Z"), forDate: "2028-02-28", timeframe: leapFebruary }],
+      options: { backfillFrom: "2028-01-01" },
+      path: "timeframe",
+      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, exactly the UTC month that ends with it, or a point inside it",
+    },
+    {
+      name: "a finished month whose period starts after its month's first day (boundary: from the 2nd)",
+      metrics: [liveNovember, { ...finishedMonth, timeframe: { type: "period", start: day("2026-10-02"), end: day("2026-11-01") } }],
+      options: backfill,
+      path: "timeframe",
+      message: "a past day must be exactly forDate's UTC day, exactly the UTC day before it, exactly the UTC month that ends with it, or a point inside it",
+    },
+    {
+      name: "a finished month read on its own last day (boundary: the month has not ended)",
+      metrics: [{ ...finishedMonth, retrievedAt: new Date("2026-10-31T23:59:59Z") }],
+      options: {},
+      path: "forDate",
+      message: "must fall from 2026-08-30 to the UTC day before retrievedAt",
+    },
+    {
+      name: "a finished month for the day its key's live reading is stored on, across midnight",
+      metrics: [{ ...verifiedSpend, retrievedAt: new Date("2026-10-31T23:59:00Z") }, { ...finishedMonth, retrievedAt: new Date("2026-11-01T00:00:30Z") }],
+      options: {},
+      path: "forDate",
+      message: "is the UTC day a live reading of the same account and key is stored on",
+    },
+    {
+      name: "a finished month and a daily amount for the same key and day",
+      metrics: [liveNovember, { ...dailyAmount, retrievedAt: rolloverAt, forDate: "2026-10-31", timeframe: dayOf("2026-10-31") }, finishedMonth],
+      options: backfill,
+      path: "forDate",
+      message: "is stated twice for the same account and key in this batch",
+    },
+    {
+      name: "a finished month whose key's live reading is a finished day",
+      metrics: [{ ...verifiedSpend, retrievedAt: rolloverAt, timeframe: dayOf("2026-11-01") }, finishedMonth],
+      options: {},
+      path: "timeframe",
+      message:
+        "a finished month's live reading must be a running total of the same kind and currency or unit: a period from the first day of a UTC month, still open when it was read",
+    },
+    {
+      name: "a finished month whose key's live running total is in another currency",
+      metrics: [{ ...liveNovember, currency: "EUR" }, finishedMonth],
+      options: {},
+      path: "timeframe",
+      message:
+        "a finished month's live reading must be a running total of the same kind and currency or unit: a period from the first day of a UTC month, still open when it was read",
+    },
+    {
+      name: "a finished month that sets resetsAt",
+      metrics: [liveNovember, { ...finishedMonth, resetsAt: day("2026-11-01") }],
+      options: {},
+      path: "resetsAt",
+      message: "a past day never sets resetsAt",
     },
     {
       name: "a daily amount with no live reading in the batch",

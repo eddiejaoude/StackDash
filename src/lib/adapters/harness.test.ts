@@ -847,7 +847,12 @@ describe("checkSyncResult: past days on the first sync (#706)", () => {
   });
 
   it.each<[string, AdapterMetric[], { backfillFrom?: string }, string]>([
-    ["a past day on a later sync, with no backfillFrom", [monthToDate, pastDay], {}, "metrics[1].forDate: only a finished day is stated after an account's first sync"],
+    [
+      "a past day on a later sync, with no backfillFrom",
+      [monthToDate, pastDay],
+      {},
+      "metrics[1].forDate: only a finished day or a finished month is stated after an account's first sync",
+    ],
     [
       "a day before backfillFrom (boundary)",
       [monthToDate, { ...pastDay, forDate: "2026-09-14", timeframe: dayOf("2026-09-14") }],
@@ -861,10 +866,10 @@ describe("checkSyncResult: past days on the first sync (#706)", () => {
       "metrics[1].forDate: must fall from 2026-09-15 to the UTC day before retrievedAt",
     ],
     [
-      "none of the three shapes",
+      "none of the four shapes",
       [monthToDate, { ...pastDay, timeframe: { type: "period", start: new Date("2026-11-14T00:00:00.000Z"), end: NOW } }],
       backfill,
-      "metrics[1].timeframe: a past day must be exactly forDate's UTC day, exactly the UTC day before it, or a point inside it",
+      "metrics[1].timeframe: a past day must be exactly forDate's UTC day, exactly the UTC day before it, exactly the UTC month that ends with it, or a point inside it",
     ],
     ["no live reading", [pastDay], backfill, "metrics[0].metricKey: has no live reading of the same account, kind, and currency or unit in this batch"],
     [

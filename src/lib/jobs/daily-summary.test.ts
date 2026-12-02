@@ -440,6 +440,77 @@ describe("daily summary (#64)", () => {
     );
   });
 
+  it("counts a month's last day once when a sync restated it before the summary ran (#732)", async () => {
+    // The summary for 2026-10-31 runs at 00:05 on the 1st. A GitHub sync at 00:02 read October again
+    // for late usage and stored its final total on the 31st, in place of the day's last live reading.
+    const { store, deps } = setup("2026-11-01T00:05:00.000Z");
+    const github = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "github", status: "needs_attention" });
+    const account = { connection_id: github.id, external_account_id: crypto.randomUUID(), kind: "verified_spend", currency: "USD", point_at: null, snapshot_date: "2026-10-31" } as const;
+    const octoberFinal = { period_start: "2026-10-01T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z", retrieved_at: "2026-11-01T00:02:00.000Z" };
+    store.snapshots.push(
+      snapshot({ ...account, metric_key: "github.spend.actions", amount_minor: 5_400, ...octoberFinal }),
+      snapshot({ ...account, metric_key: "github.spend.actions.actions_linux", amount_minor: 5_400, ...octoberFinal }),
+      // The 30th's daily spend, stored on the 31st: a day inside the month.
+      snapshot({
+        ...account,
+        metric_key: "github.daily_spend.actions",
+        amount_minor: 300,
+        period_start: "2026-10-30T00:00:00.000Z",
+        period_end: "2026-10-31T00:00:00.000Z",
+        retrieved_at: "2026-10-31T23:00:00.000Z",
+      }),
+    );
+
+    await runTick(deps);
+    expect(summaries(store)[0]?.body?.split("\n")).toEqual([
+      "GitHub: Spending $54.00 (verified)",
+      "GitHub: Usage unavailable",
+      "GitHub: Spending projection in USD unavailable (fewer than 3 days of data)",
+    ]);
+  });
+
+  it("reads a month's last day unavailable for an account first synced just after midnight (#732)", async () => {
+    // The summary for 2026-10-31 runs at 00:05 on the 1st, and GitHub was first synced at 00:02. Its
+    // 31st holds October's final totals of each SKU, the minutes, and Copilot, and for Actions either
+    // what it gained that day (a daily amount) or, when the first sync stated no daily amount at all
+    // (`past_days_skipped_for_copilot`), its final total.
+    const summaryOf31st = async (actions: Partial<MemorySnapshot>) => {
+      const { store, deps } = setup("2026-11-01T00:05:00.000Z");
+      const github = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "github", status: "needs_attention" });
+      const firstSync = {
+        connection_id: github.id,
+        external_account_id: crypto.randomUUID(),
+        point_at: null,
+        snapshot_date: "2026-10-31",
+        retrieved_at: "2026-11-01T00:02:00.000Z",
+      } as const;
+      const october = { period_start: "2026-10-01T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z" };
+      const usd = { kind: "verified_spend", currency: "USD" } as const;
+      store.snapshots.push(
+        snapshot({ ...firstSync, ...usd, metric_key: "github.spend.actions", ...actions }),
+        snapshot({ ...firstSync, ...usd, ...october, metric_key: "github.spend.actions.actions_linux", amount_minor: 5_400 }),
+        snapshot({ ...firstSync, ...usd, ...october, metric_key: "github.spend.actions.actions_macos", amount_minor: 1_000 }),
+        snapshot({ ...firstSync, ...usd, ...october, metric_key: "github.spend.copilot", amount_minor: 0 }),
+        snapshot({ ...firstSync, ...october, kind: "usage", metric_key: "github.usage.actions.minutes", label: "Actions minutes", value: 6_750, unit: "minutes" }),
+      );
+      await runTick(deps);
+      return summaries(store)[0]?.body?.split("\n");
+    };
+
+    // Beside a daily amount, the final totals are not the day's month to date: the account was not
+    // connected that day, so it reads unavailable, as a day with only daily amounts does (#727).
+    expect(await summaryOf31st({ amount_minor: 200, period_start: "2026-10-31T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z" })).toEqual([
+      "GitHub: Spending unavailable",
+      "GitHub: Usage unavailable",
+    ]);
+    // Without one, every product's final total is there too: the whole month to date.
+    expect(await summaryOf31st({ amount_minor: 6_400, period_start: "2026-10-01T00:00:00.000Z", period_end: "2026-11-01T00:00:00.000Z" })).toEqual([
+      "GitHub: Spending $64.00 (verified)",
+      "GitHub: Actions minutes 6,750 minutes (verified)",
+      "GitHub: Spending projection in USD unavailable (fewer than 3 days of data)",
+    ]);
+  });
+
   describe("spend the dashboard counts for the current period, and nothing else (#215, #176)", () => {
     const cents = (minor: number): Decimal => ({ coefficient: BigInt(minor), scale: 2 });
     const OCTOBER_INVOICE_MINOR = 12_710;

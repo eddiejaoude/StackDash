@@ -1,7 +1,7 @@
 import { declaredDailyTotals, declaredProjectedSpend } from "@/lib/adapters/registry";
 import type { ProviderAdapter } from "@/lib/adapters/types";
 import { anomalyEvent, anomalySnapshotRange, findAnomalies } from "@/lib/alerts/anomaly";
-import { countedSnapshots, isCurrentPeriod, isDailyAmount, type ProviderId } from "@/lib/dashboard/aggregate";
+import { countedSnapshots, isCurrentPeriod, isDailyAmount, isFinishedMonth, type ProviderId } from "@/lib/dashboard/aggregate";
 import {
   PROJECTION_WINDOW_POINTS,
   projectAllowances,
@@ -31,13 +31,24 @@ import type { JobOutcome, SyncDeps } from "./sync-connection";
  *   had ended when it was read is a final total, not this period's spending (DigitalOcean's last
  *   invoice, #215, and a SKU's day read the day after), and a rolling window repeats the month
  *   inside it (Stripe's last 30 days, #176).
- * - Only live readings are read, for the day and its projections alike. A daily amount
- *   (`isDailyAmount`: a past day an account's first sync stated, #706) is what a running total
- *   gained on its day, never its month to date, and a first sync shortly after midnight stores the
- *   summarized day's before its summary runs (#727). That day then has no live reading, so it
- *   reads unavailable. The daily amount of the month's first day shares the live readings' period,
- *   so a projection would read it as a point of the month to date: after a first sync later than
- *   the 1st, it would set the rate from one day's gain.
+ * - A daily amount (`isDailyAmount`: a past day an account's first sync stated, #706) is never
+ *   read, for the day or its projections: it is what a running total gained on its day, never its
+ *   month to date, and a first sync shortly after midnight stores the summarized day's before its
+ *   summary runs (#727). That day then has no live reading, so it reads unavailable. The daily
+ *   amount of the month's first day shares the live readings' period, so a projection would read
+ *   it as a point of the month to date: after a first sync later than the 1st, it would set the
+ *   rate from one day's gain.
+ * - A finished month (`isFinishedMonth`: a running total's final reading, stated on its month's
+ *   last day once the month ended, #732) that a sync shortly after midnight stored on the
+ *   summarized day is read as the day's month to date (`isCurrentPeriod`), for the day and its
+ *   projections: it replaced the day's last live reading. Not for an account with a daily amount
+ *   on that day, which was first synced after it: the finished months its first sync stated there
+ *   sit beside its daily amounts (GitHub's SKUs, usage, and Copilot, and a product's total only
+ *   where the product has no daily amount), so they are not the day's month to date. They are
+ *   left out too, and the day reads unavailable, as #727 decided. A first sync that states no
+ *   daily amount at all (GitHub's `past_days_skipped_for_copilot`) states every product's final
+ *   total on that day, beside its SKUs, usage, and Copilot: the whole month to date, which is read
+ *   as intended.
  * - Each provider's spend projected to the end of its billing period follows its values (#167),
  *   labeled as an estimate by StackDash, or says why there is none; a quota projected to run out
  *   before its reset, or already used up, gets a line too. Projections are as of the end of the
@@ -132,8 +143,9 @@ function projectionLines(
 /**
  * Builds the summary event, or null when the workspace has no connections. Pure: the caller
  * passes the connections, the snapshots of the summarized day and the days before it (see
- * SUMMARY_HISTORY_DAYS; later days and daily amounts are ignored), the adapters' declared
- * projections, and the provider lookup.
+ * SUMMARY_HISTORY_DAYS; later days, daily amounts, and the summarized day's finished months of an
+ * account with a daily amount on it are ignored), the adapters' declared projections, and the
+ * provider lookup.
  */
 export function buildDailySummary(input: {
   workspaceId: string;
@@ -147,8 +159,16 @@ export function buildDailySummary(input: {
   const providerOf = new Map(input.connections.map((connection) => [connection.id, connection.provider]));
   const byProvider = new Map<ProviderId, { day: SummarySnapshot[]; history: SummarySnapshot[] }>();
   for (const connection of input.connections) byProvider.set(connection.provider, { day: [], history: [] });
-  // Live readings only: see the header on daily amounts (#727).
-  const live = input.snapshots.filter((row) => !isDailyAmount(row));
+  // Live readings only, and the finished months that replaced one: see the header (#727, #732).
+  // An account with a daily amount on the summarized day was first synced after it, so the
+  // finished months it has there sit beside its daily amounts, not in place of a live reading.
+  const firstSyncedAfter = new Set(
+    input.snapshots.flatMap((row) => (row.snapshot_date === input.date && isDailyAmount(row) ? [row.external_account_id] : [])),
+  );
+  const live = input.snapshots.filter(
+    (row) =>
+      !isDailyAmount(row) && !(row.snapshot_date === input.date && isFinishedMonth(row) && firstSyncedAfter.has(row.external_account_id)),
+  );
   for (const row of live) {
     const provider = providerOf.get(row.connection_id);
     if (provider === undefined || row.snapshot_date > input.date) continue;
