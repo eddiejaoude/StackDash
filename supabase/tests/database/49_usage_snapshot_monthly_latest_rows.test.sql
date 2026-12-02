@@ -7,7 +7,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(14);
+select plan(15);
 
 -- Fixtures as postgres: a member and an outsider, one workspace with one account.
 insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
@@ -144,6 +144,33 @@ select results_eq(
     limit 3
   $$,
   'usage_snapshot_monthly_latest_rows: each row comes back whole, with every column');
+
+-- A whole month of daily amounts, which usage_snapshot_monthly_latest returns as one row it builds
+-- (the month to date, 20261201200000_backfilled_past_days.sql) and not as a stored row: the array
+-- holds that built row, so its sum would be lost if the rows were read again from the table by id.
+reset role;
+insert into public.usage_snapshots (workspace_id, connection_id, external_account_id, metric_key, kind, label,
+  snapshot_date, amount_minor, currency, period_start, period_end, retrieved_at, provenance_source)
+select 'b67300a0-0000-4000-8000-000000000000', 'b67300c0-0000-4000-8000-000000000000',
+  'b67300e1-0000-4000-8000-000000000000', 'fake.spend.month', 'verified_spend', 'Spend this month', d::date, 100, 'USD',
+  d::timestamp at time zone 'UTC', (d::date + 1)::timestamp at time zone 'UTC', '2026-11-02T09:00:00Z', 'provider_api'
+from generate_series('2026-10-01'::date, '2026-10-31'::date, '1 day') d;
+set local role authenticated;
+
+select results_eq(
+  $$
+    select r.*
+    from public.usage_snapshot_monthly_latest_rows('b67300a0-0000-4000-8000-000000000000', '2026-10-01', 10000) f
+    cross join lateral unnest(f.rows) r
+    where r.metric_key = 'fake.spend.month'
+  $$,
+  $$
+    select m.*
+    from public.usage_snapshot_monthly_latest('b67300a0-0000-4000-8000-000000000000', '2026-10-01') m
+    where m.metric_key = 'fake.spend.month' and m.amount_minor = 3100
+      and m.period_start = '2026-10-01T00:00:00Z'
+  $$,
+  'usage_snapshot_monthly_latest_rows: a month of daily amounts comes back as usage_snapshot_monthly_latest''s summed row');
 
 -- ---------------------------------------------------------------------------
 -- Limits, an empty read, and readers.
