@@ -86,10 +86,12 @@ export function integrationFigures(capabilities: Pick<AdapterCapabilities, Figur
 }
 
 /**
- * How a provider's events reach StackDash, as its integration page says it: by webhook as they
- * happen and who sets the webhooks up, then the scheduled sync that runs either way. `readOnly` is
- * true when every permission the provider is asked for only reads, so adding webhooks by hand keeps
- * StackDash read-only; without it the page never claims so.
+ * How a provider's events reach StackDash, as its integration page says it: some by webhook as
+ * they happen and who sets the webhooks up, then the scheduled sync that runs either way. No
+ * adapter declares which event types arrive by which path (a webhook carries some, the sync the
+ * rest), so the copy never says every event arrives by webhook. `readOnly` is true when every
+ * permission the provider is asked for only reads, so adding webhooks by hand keeps StackDash
+ * read-only; without it the page never claims so.
  */
 export function deliveryCopy({
   name,
@@ -98,16 +100,16 @@ export function deliveryCopy({
   readOnly,
 }: Readonly<{ name: string; webhooks: IntegrationWebhooks; pollIntervalSeconds: number; readOnly: boolean }>): string[] {
   const frequency = syncFrequency(pollIntervalSeconds);
-  const alsoSyncs = `StackDash also syncs ${name} ${frequency}, for figures and for any event a webhook missed.`;
+  const alsoSyncs = `StackDash also syncs ${name} ${frequency}, for figures, for the events that do not arrive by webhook, and for any a webhook missed.`;
   switch (webhooks.kind) {
     case "none":
       return [
         `StackDash syncs ${name} ${frequency}. It does not receive webhooks from ${name}, so a new event shows up after the next sync.`,
       ];
     case "app":
-      return [`${name} sends events to StackDash by webhook as they happen, with nothing for you to set up.`, alsoSyncs];
+      return [`${name} sends some events to StackDash by webhook as they happen, with nothing for you to set up.`, alsoSyncs];
     case "connection": {
-      const once = `${name} sends events to StackDash by webhook as they happen once webhooks are set up from the connection's page in StackDash.`;
+      const once = `${name} sends some events to StackDash by webhook as they happen once webhooks are set up from the connection's page in StackDash.`;
       const yourself = `you can add them in ${name} yourself`;
       const { automatic } = webhooks;
       const who =

@@ -100,15 +100,26 @@ function copy(webhooks: IntegrationWebhooks, readOnly = true, pollIntervalSecond
 describe("deliveryCopy", () => {
   it("says a polling only provider shows new events after the next sync, at its own interval", () => {
     const text = copy({ kind: "none" }, true, 900);
-    expect(text).toBe(
-      "StackDash syncs Acme every 15 minutes. It does not receive webhooks from Acme, so a new event shows up after the next sync.",
-    );
+    expect(text).toContain("every 15 minutes");
+    expect(text).toContain("after the next sync");
+    expect(text).not.toContain("by webhook");
   });
 
   it("asks nothing of the member when the provider sends to StackDash's own registration", () => {
-    expect(copy({ kind: "app" })).toBe(
-      "Acme sends events to StackDash by webhook as they happen, with nothing for you to set up. StackDash also syncs Acme every hour, for figures and for any event a webhook missed.",
-    );
+    const text = copy({ kind: "app" }, true, 7_200);
+    expect(text).toContain("with nothing for you to set up");
+    expect(text).toContain("every 2 hours");
+  });
+
+  // No adapter declares which event types its webhooks carry, and some arrive by the sync only
+  // (GitHub releases, Sentry releases), so neither webhook kind may claim every event arrives live.
+  it.each<[string, IntegrationWebhooks]>([
+    ["StackDash's own registration", { kind: "app" }],
+    ["a connection's webhooks", { kind: "connection", automatic: null }],
+  ])("says webhooks carry only some events, and the sync the rest, for %s", (_title, webhooks) => {
+    const text = copy(webhooks);
+    expect(text).toContain("Acme sends some events to StackDash by webhook");
+    expect(text).toContain("for the events that do not arrive by webhook");
   });
 
   it("has the member add a connection's webhooks when StackDash cannot", () => {
