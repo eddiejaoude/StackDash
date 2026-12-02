@@ -53,6 +53,15 @@ export const TeamSchema = z.object({
   name: z.string().nullish(),
 });
 
+/**
+ * The error body Vercel documents for its REST API, `{ "error": { "code", "message" } }` (REST API
+ * errors, checked 2026-12-02). Only `error.code` is read, and only when it is a short identifier,
+ * so the log line it goes to never carries the message or anything else from the body.
+ */
+export const ApiErrorSchema = z.object({
+  error: z.object({ code: z.string().regex(/^[\w.-]{1,64}$/) }),
+});
+
 export const chargeCategories = ["Usage", "Purchase", "Tax", "Credit", "Adjustment"] as const;
 
 /**
