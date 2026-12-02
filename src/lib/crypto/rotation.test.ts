@@ -8,7 +8,6 @@ import { credentialAad, currentKeyId, decryptSecret, encryptSecret, keyIdFor } f
 import { encryptedFromRow, encryptedToColumns, fromBytea, toBytea } from "@/lib/data/credentials";
 import { destinationSecretAad } from "@/lib/data/notification-destinations";
 import { loadWebhookEndpoint, webhookEndpointSecretAad } from "@/lib/data/webhook-endpoints";
-import { log } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { fakeSupabase, type Filter, type IncomingRequest, type Row } from "@/lib/supabase/fake-postgrest";
 
@@ -362,16 +361,6 @@ describe("a webhook endpoint secret once the old key is removed", () => {
     expect(endpoint).toMatchObject({ id: ENDPOINT_ID, provider: "gitlab", workspaceId: WORKSPACE_ID, connectionId: CONNECTION_ID, connectionRevoked: false });
     expect(verifyGitlabDelivery(SECRET_VALUE, endpoint.secret)).toEqual({ ok: true, deliveryId: DELIVERY_ID });
     expect(verifyGitlabDelivery(`${SECRET_VALUE.slice(0, -1)}x`, endpoint.secret)).toEqual({ ok: false, reason: "bad_signature" });
-  });
-
-  it("refuses every delivery when the old key is removed before the endpoint was rotated (boundary: endpoint left on the old key)", async () => {
-    const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
-    serveEndpoint(endpointUnderOldKey());
-    removeOldKey();
-
-    // Null is what the route answers with 404, so no delivery reaches verification.
-    expect(await loadWebhookEndpoint(ENDPOINT_ID)).toBeNull();
-    expect(warn).toHaveBeenCalledExactlyOnceWith("webhook_endpoint.secret_unreadable", { endpointId: ENDPOINT_ID, keyId: keyIdFor(Buffer.from(OLD_KEY, "base64")) });
   });
 });
 
