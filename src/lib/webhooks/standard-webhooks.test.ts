@@ -13,7 +13,8 @@ import {
 
 /*
  * The shared Standard Webhooks check (#429): what every provider that signs this way gets. Each
- * adapter tests only what is its own (Polar: the two keys one secret stands for).
+ * adapter tests only what is its own (Polar: the two keys one secret stands for; Resend: Svix's
+ * `svix-*` headers and the key its stored `whsec_` secret stands for).
  */
 
 // Made up, and built from parts so CI's secret scan (gitleaks) does not read it as a credential.

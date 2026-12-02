@@ -202,6 +202,8 @@ Received per connection through the shared webhook route (see [Webhooks set up p
 | Rejected | Unsigned, wrongly signed, stale, or malformed deliveries are answered `401` and logged with the reason only, never the body |
 | Not pushed | Quota and usage: no webhook exists for them |
 
+The code shares the Standard Webhooks check with any other provider that signs that way (`verifyStandardWebhook` in `src/lib/webhooks/standard-webhooks.ts`).
+
 ### Automatic setup
 
 `POST /webhooks` with `{ "endpoint": "<the connection's URL>", "events": ["domain.updated"] }`, using the `full_access` token the connection already holds: no new scope and no second consent. The webhook is visible in the user's Resend team, which the setup panel says before anything is created.
