@@ -11,7 +11,7 @@ All facts below come from Stripe's documentation, checked 2026-10-31. Anything n
 | Item | Value |
 |---|---|
 | Authentication | Stripe App with OAuth 2.0 (`stripe_api_access_type: "oauth"`, `distribution_type: "public"`) |
-| Install link | `https://marketplace.stripe.com/oauth/v2/authorize?client_id=...&redirect_uri=...&state=...` |
+| Install link | `https://marketplace.stripe.com/oauth/v2/authorize?client_id=...&redirect_uri=...&state=...` once the app is published; until then the external test link in `STRIPE_APP_EXTERNAL_TEST_LINK` (see [Install link](#install-link)) |
 | Token endpoint | `POST https://api.stripe.com/v1/oauth/token`, HTTP Basic auth with the app developer account's secret key |
 | Access token lifetime | 1 hour |
 | Refresh token | Rotated on every refresh, expires 1 year after it was issued or last rotated |
@@ -48,9 +48,19 @@ https://marketplace.stripe.com/oauth/v2/authorize?client_id=${clientId}&redirect
 
 Links differ by where the app is installed:
 
-- External test links (the **External test** or **External testing** section of the app in the Dashboard) work before the app is published. Use these until it is.
+- External test links (the **External test** or **External testing** section of the app in the Dashboard) work before the app is published. Use these until it is. Stripe's publishing guide calls them channel install links and documents no path for them.
 - Public links (the **Settings** tab) only work after the app is published to the Stripe App Marketplace. App review needs the live mode public link.
 - There are separate links for live mode, the legacy test mode sandbox, and general sandboxes. Send each tester the link for the environment they will install into.
+
+Which link **Connect Stripe** sends a user to:
+
+| `STRIPE_APP_EXTERNAL_TEST_LINK` | Connect Stripe goes to |
+|---|---|
+| Not set | The public link above. Use it once Stripe has published the app, and while the app is in review |
+| Set | That link, with `redirect_uri` and `state` set by StackDash exactly as for the public link. A `client_id` already on the copied link is kept, because it is the one Stripe showed for that link's environment ([Unverified](#unverified) item 4); a link without one gets `STRIPE_APP_CLIENT_ID` |
+
+- The value must start with `https://marketplace.stripe.com/oauth/v2/`, the path every Stripe install link shares. Anything else is refused: **Connect Stripe** fails with a reference and logs `connections.start_failed` with a message naming the variable, and the instance overview shows Stripe as **Invalid** with the same message. The message never shows the value.
+- An instance holds one link, so it supports one environment through **Connect Stripe**: copy the **Live mode link** for production and the **Test mode link** for a development instance. The test mode key (`STRIPE_APP_TEST_SECRET_KEY`) still redeems a test mode install's code, whichever link was used.
 
 ### Code exchange
 
@@ -132,6 +142,15 @@ curl -X POST https://api.stripe.com/v1/oauth/token \
 - Changing the external test version updates every tester's install.
 - Testers must be told the app is in development and has not been reviewed by Stripe.
 - Publishing needs Stripe's app review, about 4 business days. Any change to the app or the listing needs review again.
+
+When to set and remove `STRIPE_APP_EXTERNAL_TEST_LINK`:
+
+1. **Before review**: set it to the external test link, so testers (at most 25 accounts) can connect Stripe from StackDash. Without it nobody can, because the public link does not work yet.
+2. **Submitting for review**: remove it and redeploy. Stripe's review team installs through the live mode public link, which works for them before publication, and the publishing guide says to replace the external test link with the public link before submitting ([Publish your app](https://docs.stripe.com/stripe-apps/publish-app), "OAuth 2.0"). While it is in review, testers cannot connect new accounts; installs they already made keep syncing.
+3. **Rejected**: set it again while you fix the app, and remove it before submitting again.
+4. **Published**: leave it unset. The public link works for everyone.
+
+Reaching the Connect page in review: sign-up is invite only, and sign-in is GitHub only. Create a GitHub account for Stripe's review team, invite its primary verified email with `npm run invite` ([Deploy, Invite testers](../operations/deploy.md#4-invite-testers)), and give its sign-in details under **Test credentials of test accounts** in the review submission, with the steps: **Sign in**, **Continue with GitHub**, then in the personal workspace **Connections**, **Connect Stripe**. Stripe asks for credentials without two-factor authentication, or instructions to pass it.
 
 ## Packaging the Stripe App
 
@@ -379,10 +398,10 @@ Every self-hosted instance registers its own Stripe App, because the app's redir
 4. Edit `stripe-app.json` as in [Packaging the Stripe App](#packaging-the-stripe-app). Set `allowed_redirect_uris` to `["<SITE_URL>/api/connections/stripe/callback"]`, with `<SITE_URL>` your public HTTPS origin. Add the five permissions with `stripe apps grant permission`.
 5. Run `stripe apps upload` from the app directory. The authentication type is fixed after this.
 6. In the Dashboard, open **Created apps** in the account's live mode, select the app, click **Set external test version**, pick the uploaded version, and set **Access** to **Anyone with the link**.
-7. Copy the OAuth install link for each environment you want to support. The `client_id` query parameter of that link is your client id.
+7. Copy the OAuth install link for the environment your users will install into (the **Live mode link** for production) into `STRIPE_APP_EXTERNAL_TEST_LINK`. The `client_id` query parameter of that link is your client id.
 8. Optional, for webhooks: in the Dashboard, in the account's live mode, open **Developers**, **Webhooks**, add an endpoint at `<SITE_URL>/api/webhooks/stripe`, select **Listen to events on Connected accounts**, and choose the eight events in [Webhooks](#webhooks). Copy its signing secret (`whsec_...`) into `STRIPE_WEBHOOK_SECRET`. To push test mode installs' events too, switch the Dashboard to test mode and add a second endpoint at the same URL with the same settings, and copy its signing secret into `STRIPE_WEBHOOK_TEST_SECRET`. Without either, Stripe is polled only.
-9. Set the environment variables below and restart StackDash.
-10. To go beyond 25 testers, submit the app for review and switch to the public links from the **Settings** tab after publishing.
+9. Set the environment variables below and restart StackDash. On Vercel, redeploy after changing one.
+10. To go beyond 25 testers, submit the app for review. Remove `STRIPE_APP_EXTERNAL_TEST_LINK` before you submit, and keep it removed once the app is published: see [External testers and review](#external-testers-and-review).
 
 Environment variables (server only, never `NEXT_PUBLIC_`):
 
@@ -391,6 +410,7 @@ Environment variables (server only, never `NEXT_PUBLIC_`):
 | `STRIPE_APP_CLIENT_ID` | The `client_id` from the install link | Yes |
 | `STRIPE_APP_SECRET_KEY` | Live mode secret key (`sk_live_...`) of the account that owns the app. Used as Basic auth username for code exchange and refresh of live mode installs | Yes, for live mode installs |
 | `STRIPE_APP_TEST_SECRET_KEY` | Test mode secret key (`sk_test_...`) of the same account. Used for installs from the test mode link | Only to support test mode installs |
+| `STRIPE_APP_EXTERNAL_TEST_LINK` | The external test install link from step 7, starting with `https://marketplace.stripe.com/oauth/v2/`. **Connect Stripe** goes there instead of the public link, which works only after publication. Any other value is refused | Until you submit the app for review. Leave it unset during review and after publication |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret (`whsec_...`) of the live mode webhook endpoint from step 8. Verifies live mode deliveries to `/api/webhooks/stripe`, and the test mode events of an account installed in both modes, which Stripe sends there too | Only to receive live mode webhooks. A delivery while neither webhook secret is set is answered `503` |
 | `STRIPE_WEBHOOK_TEST_SECRET` | Signing secret (`whsec_...`) of the test mode webhook endpoint from step 8. Verifies test mode deliveries only: one it alone verifies that is not a test mode event is refused | Only to receive test mode webhooks |
 
@@ -527,7 +547,7 @@ Go. Self-serve OAuth with five read-only permissions. StackDash reads Stripe fee
 
 ## Sources
 
-All checked 2026-10-31, except the webhook pages, checked 2026-11-16, the mode routing pages ([Handle different modes](https://docs.stripe.com/stripe-apps/handling-modes), [Event behavior depends on install mode](https://docs.stripe.com/stripe-apps/build-backend#event-behavior-depends-on-install-mode), and "Retrieving your endpoint's secret" in [Webhooks](https://docs.stripe.com/webhooks)), checked 2026-11-18, and the versions and permissions pages (`stripe apps revoke permission`, reauthorization on a permission change), checked 2026-11-22.
+All checked 2026-10-31, except the webhook pages, checked 2026-11-16, the mode routing pages ([Handle different modes](https://docs.stripe.com/stripe-apps/handling-modes), [Event behavior depends on install mode](https://docs.stripe.com/stripe-apps/build-backend#event-behavior-depends-on-install-mode), and "Retrieving your endpoint's secret" in [Webhooks](https://docs.stripe.com/webhooks)), checked 2026-11-18, the versions and permissions pages (`stripe apps revoke permission`, reauthorization on a permission change), checked 2026-11-22, and the install link pages ([OAuth 2.0](https://docs.stripe.com/stripe-apps/api-authentication/oauth), "Create your OAuth install link" and "Publish your app"; [Test your app externally](https://docs.stripe.com/stripe-apps/test-app); [Publish your app](https://docs.stripe.com/stripe-apps/publish-app), "OAuth 2.0"), checked 2026-12-02.
 
 - [Stripe Apps: OAuth 2.0](https://docs.stripe.com/stripe-apps/api-authentication/oauth)
 - [Stripe Apps: API authentication methods](https://docs.stripe.com/stripe-apps/api-authentication)
