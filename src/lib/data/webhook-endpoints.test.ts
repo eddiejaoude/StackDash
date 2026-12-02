@@ -79,14 +79,15 @@ function readFrom(rows: readonly Row[], deliveries: readonly Row[] = []) {
 
 /**
  * Serves loadWebhookEndpoint's read of `row`, with its connection's `status` embedded as PostgREST
- * answers `connections!inner(status)`; the fake PostgREST does not embed.
+ * answers `connections!inner(status)`, and no row for any other id or when `row` is null; the fake
+ * PostgREST refuses a hinted embed such as `!inner`.
  */
-function readEndpoint(row: Row, status: "active" | "revoked") {
-  const { db } = fakeSupabase({}, {}, ({ table, filters }) =>
-    table === "webhook_endpoints" && filters.some(([column, filter]) => column === "id" && filter === `eq.${String(row.id)}`)
-      ? Response.json([{ ...row, connections: { status } }])
-      : undefined,
-  );
+function readEndpoint(row: Row | null, status: "active" | "revoked" = "active") {
+  const { db } = fakeSupabase({}, {}, ({ table, filters }) => {
+    if (table !== "webhook_endpoints") return undefined;
+    const found = row !== null && filters.some(([column, filter]) => column === "id" && filter === `eq.${String(row.id)}`);
+    return Response.json(found ? [{ ...row, connections: { status } }] : []);
+  });
   vi.mocked(createAdminClient).mockReturnValue(db);
 }
 
@@ -173,7 +174,7 @@ describe("insertWebhookEndpoint and loadWebhookEndpoint (#28)", () => {
   });
 
   it("loads nothing for an endpoint that does not exist (boundary: unknown id)", async () => {
-    readFrom([]);
+    readEndpoint(null);
 
     expect(await loadWebhookEndpoint(ENDPOINT_ID)).toBeNull();
   });
@@ -183,7 +184,7 @@ describe("insertWebhookEndpoint and loadWebhookEndpoint (#28)", () => {
     { name: "moved to another workspace's row", change: (row: Row): Row => ({ ...row, workspace_id: OTHER_WORKSPACE_ID }) },
   ])("refuses a sealed secret $name and logs it without the secret (boundary: associated data)", async ({ change }) => {
     const secret = randomBytes(24).toString("hex");
-    readFrom([change(await sealed(secret))]);
+    readEndpoint(change(await sealed(secret)));
     const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
 
     expect(await loadWebhookEndpoint(ENDPOINT_ID)).toBeNull();
@@ -192,7 +193,7 @@ describe("insertWebhookEndpoint and loadWebhookEndpoint (#28)", () => {
   });
 
   it("loads nothing once the key that sealed the secret is no longer configured (boundary: key rotated away)", async () => {
-    readFrom([await sealed("whsec-test")]);
+    readEndpoint(await sealed("whsec-test"));
     vi.stubEnv("STACKDASH_ENCRYPTION_KEY", randomBytes(32).toString("base64"));
     vi.spyOn(log, "warn").mockImplementation(() => undefined);
 

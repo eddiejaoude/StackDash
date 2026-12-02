@@ -169,11 +169,16 @@ describe("fakeSupabase embeds", () => {
     expect(data).toEqual([{ id: "e1", external_accounts: { display_name: "Acme web" }, connections: { display_name: "Acme", granted_scopes: ["read"] } }]);
   });
 
-  it("embeds null for a null or dangling reference, and refuses a table it does not hold (boundary: no related row)", async () => {
+  it("embeds null for a null or dangling reference, and refuses a table it does not hold or an embed it cannot answer (boundary: no related row)", async () => {
     const { db } = fakeSupabase(tables);
     const { data } = await db.from("activity_events").select("id, external_accounts(display_name), connections(display_name)").eq("id", "e2");
     expect(data).toEqual([{ id: "e2", external_accounts: null, connections: null }]);
     const unknown = await db.from("activity_events").select("id, projects(name)");
     expect(unknown.status).toBe(400);
+    for (const select of ["id, connections!inner(display_name)", "id, external_accounts!fk(display_name)", "id, account:external_accounts(display_name)"]) {
+      const refused = await db.from("activity_events").select(select);
+      expect(refused.status, select).toBe(400);
+      expect(refused.data, select).toBeNull();
+    }
   });
 });

@@ -16,7 +16,10 @@ import type { Database } from "@/lib/supabase/database.types";
  * `offset`, `limit`, `select` by column name or as a many-to-one embed (`table(columns)`, the row
  * of `table` whose `id` is this row's `<table less its final s>_id`, or null when there is none),
  * and an exact count (`count: "exact"`, with `head` or
- * without); any other query fails as PostgREST would rather than answer wrongly. One query PostgREST
+ * without); any other query fails as PostgREST would rather than answer wrongly. That includes a
+ * `select` term of any other shape: an embed with a hint (`connections!inner(status)`,
+ * `workspaces!fk(id)`), an alias (`last_workspace:workspaces(id)`), or a cast is answered with 400,
+ * as the fake would otherwise ignore the join or the name it asks for. One query PostgREST
  * answers fails here too: a `cs` with more than one value inside an `or` or `and` list
  * (`or=(tags.cs.{a,b})`) is answered with 400, because the fake splits that list at every top level
  * comma, the value's own included. A `cs` with one value works there, and any `cs` works as a
@@ -201,17 +204,19 @@ function logicTest(operator: "and" | "or", list: string): RowTest | null {
 /**
  * A `select` list as a projection of one row: `*`, column names, and many-to-one embeds
  * (`external_accounts(display_name)` reads the `external_accounts` row whose `id` is the row's
- * `external_account_id`). Null when an embed names a table the fake does not hold.
+ * `external_account_id`). Null when a term is none of those, such as a hinted or aliased embed, or
+ * when an embed names a table the fake does not hold.
  */
 function projection(select: string, tables: Readonly<Record<string, readonly Row[]>>): ((row: Row) => Readonly<Record<string, unknown>>) | null {
   if (select === "*") return (row) => row;
   const parts: ((row: Row) => [string, unknown])[] = [];
   for (const column of logicTerms(select)) {
-    const embed = /^(\w+)\((.*)\)$/.exec(column);
-    if (embed === null) {
+    if (/^\w+$/.test(column)) {
       parts.push((row) => [column, row[column] ?? null]);
       continue;
     }
+    const embed = /^(\w+)\((.*)\)$/.exec(column);
+    if (embed === null) return null;
     const [, name = "", inner = ""] = embed;
     const related = tables[name];
     const embedded = projection(inner, tables);
