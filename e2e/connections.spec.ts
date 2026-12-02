@@ -16,6 +16,7 @@ import {
 } from "./fixtures/db";
 import { expectFailureInDialog } from "./fixtures/dialogs";
 import { expectHydrated } from "./fixtures/hydration";
+import { tabTo } from "./fixtures/keyboard";
 import { insertUnheard } from "./fixtures/realtime";
 import { EVIDENCE, HIDE_DEV_INDICATOR } from "./fixtures/webhook-panel";
 
@@ -29,6 +30,8 @@ const PROVIDER_NAME = "Example provider";
 // The catalog's connect link, as "Connect another Example provider account" once one is connected.
 const CONNECT_FAKE = /^Connect (?:another )?Example provider(?: account)?$/;
 const START_HERE = ["Vercel", "GitHub", "Stripe"];
+// The reference a seeded account failure was logged under (#761), in REFERENCE_ID_PATTERN's shape.
+const ACCOUNT_FAILURE_REFERENCE = "REF-761AC0DE";
 
 /** The catalog's card for `provider`, in whichever group it is listed. */
 function catalogCard(page: Page, provider: string): Locator {
@@ -98,7 +101,10 @@ const retriedFailureTest = ownerTest.extend({
 /** A named element screenshot for the pull request (PW_PR_EVIDENCE=1). */
 async function capture(of: Locator, name: string): Promise<void> {
   if (!EVIDENCE) return;
-  await of.screenshot({ path: `pr-evidence/after/${name}.png`, animations: "disabled", style: HIDE_DEV_INDICATOR });
+  // The sticky header and the support launcher would be stitched over a capture taller than the
+  // viewport, so they are hidden for it.
+  const style = `${HIDE_DEV_INDICATOR} header.sticky, .fixed.bottom-4.right-4 { visibility: hidden !important; }`;
+  await of.screenshot({ path: `pr-evidence/after/${name}.png`, animations: "disabled", style });
 }
 
 /**
@@ -179,6 +185,20 @@ async function connectThroughUi(page: Page, workspace: TestWorkspace): Promise<s
   await expect(page).toHaveURL(CONNECTION_URL);
   await makeConnectionsNotDue(page, workspace.id);
   return connectionIdFrom(page);
+}
+
+/**
+ * Reconnects the connection from its page's Manage section, consenting as a person does, and lands
+ * back on the connection, which is then made not due (#621).
+ */
+async function reconnectThroughUi(page: Page, workspace: TestWorkspace, connectionId: string): Promise<void> {
+  await page.goto(`/w/${workspace.slug}/connections/${connectionId}`);
+  await page.getByRole("region", { name: "Manage" }).getByRole("link", { name: "Reconnect" }).click();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(`Reconnect ${PROVIDER_NAME}`);
+  await page.getByRole("checkbox", { name: `I understand StackDash gets full access to my ${PROVIDER_NAME} account` }).check();
+  await page.getByRole("button", { name: `Continue to ${PROVIDER_NAME}` }).click();
+  await expect(page).toHaveURL(CONNECTION_URL);
+  await makeConnectionsNotDue(page, workspace.id);
 }
 
 ownerTest.describe("connecting a provider as the owner", () => {
@@ -433,6 +453,71 @@ ownerTest.describe("connecting a provider as the owner", () => {
       await expect(attentionLink).toHaveAttribute("href", reconnectHref);
       await attentionLink.click();
       await expect(page.getByRole("heading", { level: 1 })).toHaveText(`Reconnect ${PROVIDER_NAME}`);
+    } finally {
+      await deleteTestWorkspace(workspace);
+    }
+  });
+
+  ownerTest("names an account the reconnect dropped and one the last sync could not read, with what to do (#761)", async ({ page }) => {
+    const workspace = await createTestWorkspace("Accounts not syncing");
+    try {
+      const connectionId = await connectThroughUi(page, workspace);
+      // An account an earlier grant listed, which the fake provider's grant never does: the
+      // reconnect leaves it not covered, as a reconnect to another team leaves the first team.
+      const { error: seedError } = await adminClient().from("external_accounts").insert({
+        workspace_id: workspace.id,
+        connection_id: connectionId,
+        external_id: "fake-acct-archived",
+        display_name: "Example archive",
+        kind: "team",
+      });
+      if (seedError) throw new Error(`Seeding the account failed (code ${seedError.code}).`);
+      await reconnectThroughUi(page, workspace, connectionId);
+      // A covered account whose last read failed, recorded as the sync records it.
+      const { error: failureError } = await adminClient()
+        .from("external_accounts")
+        .update({ last_error_code: "timeout", last_error_reference: ACCOUNT_FAILURE_REFERENCE })
+        .eq("connection_id", connectionId)
+        .eq("external_id", "fake-acct-2");
+      if (failureError) throw new Error(`Recording the failure failed (code ${failureError.code}).`);
+      const { data: regrant, error: readError } = await adminClient().from("connections").select("granted_at").eq("id", connectionId).single();
+      if (readError) throw new Error(`Reading the connection failed (code ${readError.code}).`);
+      // External accounts send no live refresh, so the page shows the failure once it loads again,
+      // here without the reconnect's "connected" banner.
+      await page.goto(`/w/${workspace.slug}/connections/${connectionId}`);
+
+      const notice = page.getByRole("region", { name: "2 accounts are not syncing" });
+      await expect(notice).toContainText("The other accounts of this connection keep syncing.");
+      const named = notice.getByRole("listitem");
+      await expect(named).toHaveText([
+        /^Example archive: not covered by the Example provider grant since \d{4}-\d{2}-\d{2} \d{2}:\d{2} (GMT|BST), so StackDash skips it\. Its last readings still count in totals until you exclude it under Accounts\. To sync it again, reconnect Example provider and grant access to it\.$/,
+        `Example sandbox: the last sync could not read it. Example provider did not answer in time. StackDash tries again on every sync. If the account was deleted or you no longer use it, exclude it under Accounts. Reference ${ACCOUNT_FAILURE_REFERENCE}.`,
+      ]);
+      // Not covered as of the reconnect's grant.
+      await expect(named.first().locator("time")).toHaveAttribute("datetime", new Date(regrant.granted_at ?? "").toISOString());
+      const accounts = page.getByRole("list", { name: "Accounts", exact: true });
+      const row = (name: string) => accounts.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+      await expect(row("Example archive")).toContainText("Included in totals · Not covered by the grant");
+      await expect(row("Example sandbox")).toContainText("Included in totals · Last sync could not read it");
+      await expect(row("Example team")).not.toContainText("Not covered");
+      await expect(row("Example team")).not.toContainText("could not read");
+      const reconnectLink = notice.getByRole("link", { name: `Reconnect ${PROVIDER_NAME}` });
+      await expect(reconnectLink).toHaveAttribute("href", `/w/${workspace.slug}/connections/new/fake?connection=${connectionId}`);
+      await expectNoAxeViolations(page);
+      await capture(page.getByRole("main"), "connection-accounts-not-syncing");
+      await capture(notice, "account-notice");
+
+      // Keyboard only: the notice's link is reached in order, and Exclude under Accounts takes the
+      // dropped account out of the notice.
+      await tabTo(page, reconnectLink, 60);
+      const exclude = row("Example archive").getByRole("button", { name: "Exclude Example archive" });
+      await tabTo(page, exclude, 60);
+      await page.keyboard.press("Enter");
+      await expect(row("Example archive").getByRole("status").filter({ hasText: "Account excluded." })).toBeVisible();
+      const remaining = page.getByRole("region", { name: "1 account is not syncing" });
+      await expect(remaining.getByRole("listitem")).toHaveText([/^Example sandbox: the last sync could not read it\./]);
+      await expect(remaining.getByRole("link", { name: `Reconnect ${PROVIDER_NAME}` })).toHaveCount(0);
+      await expectNoAxeViolations(page);
     } finally {
       await deleteTestWorkspace(workspace);
     }
@@ -829,6 +914,27 @@ viewerTest.describe("connections as a viewer", () => {
         .select("id")
         .single();
       if (error) throw new Error(`Seeding a connection failed (code ${error.code}).`);
+      // One account a reconnect left not covered and one whose last read failed (#761).
+      const { error: accountsError } = await adminClient().from("external_accounts").insert([
+        {
+          workspace_id: workspace.id,
+          connection_id: seeded.id,
+          external_id: "fake-acct-archived",
+          display_name: "Example archive",
+          kind: "team",
+          not_covered_since: new Date().toISOString(),
+        },
+        {
+          workspace_id: workspace.id,
+          connection_id: seeded.id,
+          external_id: "fake-acct-2",
+          display_name: "Example sandbox",
+          kind: "team",
+          last_error_code: "provider_unavailable",
+          last_error_reference: ACCOUNT_FAILURE_REFERENCE,
+        },
+      ]);
+      if (accountsError) throw new Error(`Seeding the accounts failed (code ${accountsError.code}).`);
 
       await page.goto(`/w/${workspace.slug}/connections`);
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Connections");
@@ -842,7 +948,12 @@ viewerTest.describe("connections as a viewer", () => {
       for (const name of ["Sync now", "Disconnect", "Delete connection and history"]) {
         await expect(page.getByRole("button", { name })).toHaveCount(0);
       }
+      // The account notice names both for a viewer too, without the Reconnect link it gives an admin.
+      const notice = page.getByRole("region", { name: "2 accounts are not syncing" });
+      await expect(notice.getByRole("listitem")).toHaveText([/^Example archive: not covered by/, /^Example sandbox: the last sync could not read it\./]);
+      await expect(notice).toContainText(`Reference ${ACCOUNT_FAILURE_REFERENCE}.`);
       await expect(page.getByRole("link", { name: "Reconnect" })).toHaveCount(0);
+      await expectNoAxeViolations(page);
 
       // The start route refuses a viewer even when called directly.
       const response = await postStart(page, "fake", { workspace: workspace.slug, consent: "1" });

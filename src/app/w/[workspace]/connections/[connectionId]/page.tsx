@@ -301,7 +301,7 @@ async function ConnectionContent({
           {accounts.some((account) => account.included && !problemNoteOf.has(account.id)) ? (
             <p className="mt-1 leading-6 text-muted">The other accounts of this connection keep syncing.</p>
           ) : null}
-          <ul aria-label="Accounts not syncing" className="mt-3 space-y-3">
+          <ul className="mt-3 space-y-3">
             {accountProblems.map(({ account, problem }) => (
               <li key={account.id} className="leading-6">
                 <span className="font-medium break-words">{account.display_name}</span>
