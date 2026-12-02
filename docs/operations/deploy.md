@@ -396,7 +396,9 @@ Run every check against the production address, not a deployment's own URL or a 
   It must print `email_provider_disabled` and `400`.
 
   - `200`, `422` with `user_already_exists`, or `403` with the invite hook's "has not been invited" message mean the email provider is on: someone who does not own an invited address can register it with a password, and with **Confirm email** off that account can sign in at once. Turn the provider off ([Disable the email provider](#disable-the-email-provider)), then under **Authentication, Users** delete the user whose email is `signup-check@example.com` and whose only provider is **Email**. If there is none, the check created nothing.
-  - Any other answer, such as `422` with `weak_password`, `401` for a wrong `apikey`, or `429` for a rate limit, means the request never reached the provider setting and the check did not run: fix the request and run it again.
+  - `400` with `email_address_not_authorized` or `email_address_invalid` also means the email provider is on: the request passed the provider setting and was refused later, by Supabase's email sender or its address check, and created no user. Turn the provider off ([Disable the email provider](#disable-the-email-provider)); there is no user to delete.
+  - `422` with `weak_password`, `401` for a wrong `apikey`, or `429` for a rate limit mean the request never reached the provider setting and the check did not run: fix the request and run it again.
+  - Any other answer: treat the provider as on, and check **Authentication, Sign In / Providers** that **Email** is off.
 - [ ] **Invited tester signs in.** Invite a tester (step 4), open `https://<production-host>/sign-in` in a private window, choose GitHub, and land on the timeline of their personal workspace. Then try a GitHub account that is not invited: sign-in must be refused with the "not been invited" message.
 - [ ] **No secret in the client bundle.** Download every script the sign-in page loads and search it:
 
