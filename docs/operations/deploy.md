@@ -53,6 +53,7 @@ A redirect is not good enough for any of them:
 1. In the [Supabase dashboard](https://supabase.com/dashboard), create a project in the organization that will own StackDash. Pick the region closest to the Vercel functions region (Vercel defaults to Washington, D.C., `iad1`, unless you change it in the project's Functions settings).
 2. Save the database password in your password manager. A connection string needs it (step 2), and it is never stored in the repository or in Vercel.
 3. Note the project ref (the subdomain of `https://<project-ref>.supabase.co`, also under Project Settings, General).
+4. Check **Max rows** in the project's [Data API settings](https://supabase.com/dashboard/project/_/integrations/data_api/settings) (**Integrations, Data API, Settings**): it must stay `1000`, the hosted default and the value in `supabase/config.toml`. StackDash reads long lists in pages of 1000 rows (`MAX_ROWS_PER_REQUEST` in `src/lib/supabase/paging.ts`) and takes a page shorter than that as the last one, because the Data API cuts a longer read without an error. With a lower value every such read stops after its first page, and lists and totals come up short with nothing in the logs.
 
 ### Turn off public Realtime channels
 
