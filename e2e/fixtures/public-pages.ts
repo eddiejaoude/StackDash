@@ -9,6 +9,22 @@ export const STAR_HISTORY_DAYS = 35;
 /** Today's star count; each earlier day has 35 fewer. */
 export const STARS_TODAY = 1204;
 
+/**
+ * The UTC day and read time of each seeded star reading, today first. The day comes from the
+ * calendar, never from the read time: today's reading is a few minutes old, but in the first
+ * minutes after 00:00 UTC "a few minutes ago" is yesterday, which collided with yesterday's row on
+ * (external_account_id, metric_key, snapshot_date) (#739). Today's read time is clamped to
+ * 00:00 UTC today; earlier days are read at 23:00 UTC that day.
+ */
+export function starHistoryReadings(now: Date): { snapshotDate: string; retrievedAt: string }[] {
+  const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return Array.from({ length: STAR_HISTORY_DAYS }, (_, daysAgo) => {
+    const dayStart = todayStart - daysAgo * DAY_MS;
+    const readAt = daysAgo === 0 ? Math.max(now.getTime() - 5 * 60_000, dayStart) : dayStart + 23 * 60 * 60 * 1000;
+    return { snapshotDate: new Date(dayStart).toISOString().slice(0, 10), retrievedAt: new Date(readAt).toISOString() };
+  });
+}
+
 /** One real (not simulated) connection and its account, synced a few minutes ago, in the project. */
 async function seedAccount(workspace: TestWorkspace, projectId: string, provider: "github" | "vercel", now: Date): Promise<{ connectionId: string; accountId: string }> {
   const admin = adminClient();
@@ -61,25 +77,20 @@ export async function seedProjectWithHistory(workspace: TestWorkspace): Promise<
   const github = await seedAccount(workspace, project.id, "github", now);
   const vercel = await seedAccount(workspace, project.id, "vercel", now);
 
-  const today = now.toISOString().slice(0, 10);
-  const snapshots = Array.from({ length: STAR_HISTORY_DAYS }, (_, daysAgo) => {
-    // Today's reading from a few minutes ago; earlier days' last reading late that day.
-    const retrievedAt = daysAgo === 0 ? new Date(now.getTime() - 5 * 60_000) : new Date(Date.parse(`${today}T23:00:00Z`) - daysAgo * DAY_MS);
-    return {
-      workspace_id: workspace.id,
-      connection_id: github.connectionId,
-      external_account_id: github.accountId,
-      metric_key: "github.stars.total",
-      kind: "usage" as const,
-      label: "Stars across connected repositories",
-      snapshot_date: retrievedAt.toISOString().slice(0, 10),
-      value: STARS_TODAY - daysAgo * 35,
-      unit: "stars",
-      point_at: retrievedAt.toISOString(),
-      retrieved_at: retrievedAt.toISOString(),
-      provenance_source: "provider_api",
-    };
-  });
+  const snapshots = starHistoryReadings(now).map(({ snapshotDate, retrievedAt }, daysAgo) => ({
+    workspace_id: workspace.id,
+    connection_id: github.connectionId,
+    external_account_id: github.accountId,
+    metric_key: "github.stars.total",
+    kind: "usage" as const,
+    label: "Stars across connected repositories",
+    snapshot_date: snapshotDate,
+    value: STARS_TODAY - daysAgo * 35,
+    unit: "stars",
+    point_at: retrievedAt,
+    retrieved_at: retrievedAt,
+    provenance_source: "provider_api",
+  }));
   const { error: snapshotError } = await admin.from("usage_snapshots").insert(snapshots);
   if (snapshotError) throw new Error(`Seeding snapshots failed (code ${snapshotError.code}).`);
 
