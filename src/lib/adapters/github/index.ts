@@ -27,9 +27,12 @@ import {
 import { collectBilling, CURRENCY } from "./billing";
 import { collectRepositories, CursorSchema, eventTypes, POLL_INTERVAL_SECONDS, starMetricNames, type Cursor } from "./repositories";
 import {
+  AuthenticatedUserSchema,
+  OrgMembershipsSchema,
   TokenResponseSchema,
   UserInstallationsPageSchema,
   type Installation,
+  type OrgMembership,
   type TokenSuccess,
 } from "./schemas";
 import { githubWebhooks } from "./webhooks";
@@ -42,7 +45,8 @@ import { githubWebhooks } from "./webhooks";
  *    (see `readCallback`), which is untrusted.
  * 2. `buildUserAuthorizeUrl` starts the user authorization (PKCE). Its callback carries `code`;
  *    the route passes the pending `installation_id` from leg 1 in `callbackParams`, and
- *    `exchangeCode` verifies the authorizing user can access that installation before trusting it.
+ *    `exchangeCode` trusts that installation only once the authorizing user owns its account: an
+ *    active owner of the organization, or the personal account itself.
  *
  * Sync mints a short-lived installation token from the app JWT every run. Personal accounts keep
  * the user token as well, because personal billing endpoints only accept user tokens.
@@ -55,9 +59,10 @@ import { githubWebhooks } from "./webhooks";
 
 const OAUTH_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 const OAUTH_TOKEN_URL = "https://github.com/login/oauth/access_token";
-const INSTALLATIONS_PAGE_SIZE = 100;
-// Bounded verification: at most 1,000 installations are searched for the callback's id.
-const MAX_INSTALLATION_PAGES = 10;
+const VERIFICATION_PAGE_SIZE = 100;
+// Bounded verification: at most 1,000 installations, and then at most 1,000 organization
+// memberships, are searched for the callback's installation and its account.
+const MAX_VERIFICATION_PAGES = 10;
 
 // GitHub App permissions configured on the app registration, as `<permission>:<level>`. GitHub
 // Apps have no OAuth scopes, so nothing is sent on the authorize URL; the grant's `scopes` hold the
@@ -125,6 +130,18 @@ async function requestToken(ctx: OAuthContext, params: Record<string, string>): 
   return response;
 }
 
+/**
+ * The authorizing user does not own the installation's account (#753), which the callback route
+ * shows as `owner_required`. An installation missing from `GET /user/installations` gets the same
+ * refusal, so the answer never tells a made-up id from an installation the user reaches through one
+ * repository.
+ */
+export class InstallationOwnerRequiredError extends PermissionMissingError {
+  constructor() {
+    super("The authorizing user does not own the GitHub installation's account", []);
+  }
+}
+
 /** `GET /user/installations`, paginated and bounded, looking for one installation id. */
 async function findUserInstallation(
   ctx: OAuthContext,
@@ -132,17 +149,58 @@ async function findUserInstallation(
   installationId: string,
 ): Promise<Installation | undefined> {
   let seen = 0;
-  for (let page = 1; page <= MAX_INSTALLATION_PAGES; page += 1) {
+  for (let page = 1; page <= MAX_VERIFICATION_PAGES; page += 1) {
     const response = await getJson(ctx, "/user/installations", userToken, UserInstallationsPageSchema, {
-      per_page: String(INSTALLATIONS_PAGE_SIZE),
+      per_page: String(VERIFICATION_PAGE_SIZE),
       page: String(page),
     });
     const match = response.installations.find((installation) => String(installation.id) === installationId);
     if (match !== undefined) return match;
     seen += response.installations.length;
-    if (response.installations.length < INSTALLATIONS_PAGE_SIZE || seen >= response.total_count) return undefined;
+    if (response.installations.length < VERIFICATION_PAGE_SIZE || seen >= response.total_count) return undefined;
   }
   return undefined;
+}
+
+/**
+ * `GET /user/memberships/orgs`, paginated and bounded: the authorizing user's own membership in one
+ * organization, matched by id because a login can be renamed. The list needs no app permission;
+ * `GET /user/memberships/orgs/{org}` needs Members read, which the app does not request.
+ */
+async function findOrganizationMembership(
+  ctx: OAuthContext,
+  userToken: Secret,
+  organizationId: number,
+): Promise<OrgMembership | undefined> {
+  for (let page = 1; page <= MAX_VERIFICATION_PAGES; page += 1) {
+    const memberships = await getJson(ctx, "/user/memberships/orgs", userToken, OrgMembershipsSchema, {
+      per_page: String(VERIFICATION_PAGE_SIZE),
+      page: String(page),
+    });
+    const match = memberships.find((membership) => membership.organization.id === organizationId);
+    if (match !== undefined) return match;
+    if (memberships.length < VERIFICATION_PAGE_SIZE) return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * `GET /user/installations` lists every installation the user reaches through any repository, as
+ * an organization member or an outside collaborator too, while a connection reads the whole
+ * account: its billing and every repository the installation covers. So the authorizing user must
+ * own the account: an `active` organization membership with role `admin` (an owner), or, for a
+ * personal account, the account's own id from `GET /user`.
+ */
+async function assertOwnsAccount(ctx: OAuthContext, userToken: Secret, installation: Installation): Promise<void> {
+  const { account } = installation;
+  if (account.type === "Organization") {
+    const membership = await findOrganizationMembership(ctx, userToken, account.id);
+    if (membership?.state === "active" && membership.role === "admin") return;
+  } else {
+    const user = await getJson(ctx, "/user", userToken, AuthenticatedUserSchema);
+    if (user.id === account.id) return;
+  }
+  throw new InstallationOwnerRequiredError();
 }
 
 /**
@@ -386,11 +444,11 @@ export const githubAdapter: ProviderAdapter = {
     const userToken = new Secret(token.access_token);
 
     // `installation_id` arrived on the query string and can be spoofed: it is trusted only if the
-    // authorizing user can access that installation.
+    // authorizing user can access that installation and owns its account.
     const installation = await findUserInstallation(ctx, userToken, installationId);
-    if (installation === undefined) {
-      throw new PermissionMissingError("The GitHub installation does not belong to the authorizing user", []);
-    }
+    if (installation === undefined) throw new InstallationOwnerRequiredError();
+    // Before the suspension check, so a refused user learns nothing about the installation.
+    await assertOwnsAccount(ctx, userToken, installation);
     assertNotSuspended(installation);
 
     const scopes = Object.entries(installation.permissions)
