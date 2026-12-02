@@ -24,15 +24,17 @@ Order matters: the Supabase project must exist before the Vercel environment var
 
 ### The production address
 
-Pick one production address and use it everywhere: the host that answers requests itself, not one that redirects to it. For the hosted instance that is `https://www.stackda.sh`, because `https://stackda.sh` answers `308` with `location: https://www.stackda.sh/`. A domain added in Vercel under **Settings, Domains** with one host redirecting to the other, as stackda.sh is, has one address that answers: the one the redirect points at.
+Pick one production address before step 3 and use it everywhere: the host that answers requests itself, not one that redirects to it. For the hosted instance that is `https://www.stackda.sh`, because `https://stackda.sh` answers `308` with `location: https://www.stackda.sh/`. A domain added in Vercel under **Settings, Domains** with one host redirecting to the other, as stackda.sh is, has one address that answers: the one the redirect points at.
 
-Add the domain to the Vercel project before step 3, and check it:
+Step 3 only stores the address in Supabase, so it need not answer yet. You add the domain to the Vercel project in step 5, once the project exists. Once the first production deployment is live, and before you register any provider app or schedule syncs (step 7), check that the address answers itself:
 
 ```bash
 curl -sI https://<production-host>/
 ```
 
-The first line must be `HTTP/2 200` and there must be no `location` header. A `301`, `307`, or `308` means the address redirects: use the host its `location` header names, and check again. Do not use the project's `*.vercel.app` address as the production address while a domain is coming: every registration below would have to change when it arrives, and some of them cannot be changed in place.
+The first line must be `HTTP/2 200` and there must be no `location` header. A `301`, `302`, `307`, or `308` means the address redirects: use the host its `location` header names, and check again. Step 8 repeats this check.
+
+Without a domain of your own, the project's production domain on `vercel.app` is the production address: it answers itself. It is `<project name>.vercel.app` unless that name is taken, so check it under **Settings, Domains** in step 5 and correct step 3's **Site URL** and redirect list if it differs. Never use a deployment's own URL or a preview URL, which change with every deployment. If a domain is coming, wait for it rather than starting on the `vercel.app` domain: every registration below would have to change when it arrives, and some of them cannot be changed in place.
 
 Use the production address, with `https://` and no trailing slash, for every one of these:
 
@@ -256,8 +258,9 @@ Start the line with a space if your shell is set to skip such lines in history, 
 2. **Framework Preset**: Next.js. Root directory: the repository root. Keep the default install command, build command (`npm run build`), and output directory.
 3. **Settings, General, Node.js Version**: 22.x, the version CI uses.
 4. **Settings, Git**: production branch `main`. Every other branch and every pull request gets a preview deployment automatically. Keep **Git Fork Protection** on, so a pull request from a fork never builds with the project's secrets until someone approves it.
-5. Do not add `crons` to a `vercel.json`: scheduling is `pg_cron` (step 7).
-6. **Analytics** in the project sidebar, then **Enable**, and deploy again. That turns on Vercel Web Analytics, which counts page views and sets no cookies. The app loads its script only when it sees `VERCEL=1` (see the environment variables below), so a self-hosted install loads no analytics script and sends nothing. Each page address goes to Vercel without its query string or fragment, which can carry an unsubscribe token or an OAuth `code` and `state`, and the **Routes** panel groups addresses by route, such as `/w/[workspace]/timeline`. Until analytics is enabled, the script fails to load and nothing is counted.
+5. **Settings, Domains**: add the domain of the production address you picked before step 3, and set the other host (the apex or `www`) to redirect to it if you add that too ([The production address](#the-production-address)). Without a domain of your own, note the project's production `vercel.app` domain listed here instead. The first production deployment can go out without the provider variables below, since a provider whose variables are missing is shown as not configured: once the address answers, register the provider apps ([OAuth apps](oauth-apps.md)), set their variables, and deploy again.
+6. Do not add `crons` to a `vercel.json`: scheduling is `pg_cron` (step 7).
+7. **Analytics** in the project sidebar, then **Enable**, and deploy again. That turns on Vercel Web Analytics, which counts page views and sets no cookies. The app loads its script only when it sees `VERCEL=1` (see the environment variables below), so a self-hosted install loads no analytics script and sends nothing. Each page address goes to Vercel without its query string or fragment, which can carry an unsubscribe token or an OAuth `code` and `state`, and the **Routes** panel groups addresses by route, such as `/w/[workspace]/timeline`. Until analytics is enabled, the script fails to load and nothing is counted.
 
 ### Preview deployments and their Supabase project
 
@@ -371,7 +374,7 @@ Without a public URL, on a local machine or a self-hosted install on a private n
 
 ## 8. Verify the production deployment
 
-Run every check against the production address, not a `*.vercel.app` address, and write down the deployment URL you checked.
+Run every check against the production address, not a deployment's own URL or a preview URL, and write down the deployment URL you checked.
 
 - [ ] **The production address answers itself.** `curl -sI https://<production-host>/` prints `HTTP/2 200` and no `location` header ([The production address](#the-production-address)).
 - [ ] **Auth settings match step 3.** In the production Supabase project, under **Authentication**:

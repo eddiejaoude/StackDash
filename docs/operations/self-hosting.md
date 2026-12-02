@@ -31,7 +31,7 @@ Do these in order: each step needs something an earlier one creates, and [Deploy
 2. **Create the Supabase project, turn off public Realtime channels, and apply the migrations**: [Deploy, steps 1 and 2](deploy.md#1-create-the-production-supabase-project), with [Turn off public Realtime channels](deploy.md#turn-off-public-realtime-channels).
 3. **Configure Supabase Auth**: the site URL (your [production address](deploy.md#the-production-address)), GitHub sign-in, the invite hook, and turning off audit log writes to the database, in [Deploy, step 3](deploy.md#3-configure-supabase-auth).
 4. **Invite yourself** with `npm run invite`: [Deploy, step 4](deploy.md#4-invite-testers).
-5. **Create the Vercel project and set the environment variables**: [Deploy, step 5](deploy.md#5-create-the-vercel-project), with the secrets from [step 6](deploy.md#6-generate-the-deployment-secrets).
+5. **Create the Vercel project, add your domain, and set the environment variables**: [Deploy, step 5](deploy.md#5-create-the-vercel-project), with the secrets from [step 6](deploy.md#6-generate-the-deployment-secrets). Once the first production deployment is live, check that your [production address](deploy.md#the-production-address) answers itself before the next two steps.
 6. **Schedule syncs** by registering the `pg_cron` job: [Jobs, register the pg_cron job](jobs.md#register-the-pg_cron-job).
 7. **Register an app for each provider you want**, set its variables, and deploy again: [Register the OAuth apps](oauth-apps.md). Then connect them from the app: [Connect providers](../connect-providers.md).
 8. **Check the deployment** with the list in [Deploy, step 8](deploy.md#8-verify-the-production-deployment).
