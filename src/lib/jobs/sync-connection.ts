@@ -363,8 +363,9 @@ async function syncConnection(input: {
 
 /**
  * Reads one account from the provider and stores what it returned: its snapshots, its events, its
- * cursor, and, on its first completed read, its first sync summary. Clears a failure its last read
- * recorded (#761). Throws whatever the adapter or the store throws, for the caller to sort out.
+ * cursor, and, on its first completed read, its first sync summary. The update that marks it read
+ * also clears a failure its last read recorded (#761, ingestSyncResult). Throws whatever the
+ * adapter or the store throws, for the caller to sort out.
  */
 async function readAccount(input: {
   adapter: ProviderAdapter;
@@ -457,10 +458,6 @@ async function readAccount(input: {
       provider: adapter.id,
       coveredFrom: result.eventsCoveredFrom,
     });
-  }
-  // A completed read ends the account's failure, which the connection page names until then (#761).
-  if (account.last_error_code !== null) {
-    await deps.store.updateAccount(connection.workspace_id, account.id, { last_error_code: null, last_error_reference: null });
   }
 }
 

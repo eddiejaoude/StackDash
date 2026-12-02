@@ -1012,7 +1012,7 @@ describe("sync: daily spend, one row per UTC day", () => {
   it("stores one row per day across daily syncs, and unusual day checks read only the days no month to date holds", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-1", workspace_id: "ws-1" };
-    const account = { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, events_covered_from: null };
+    const account = { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, events_covered_from: null, last_error_code: null };
     const firstSyncAt = new Date("2026-10-29T12:00:00Z");
     // What `/usage` holds so far, today's open day included: each sync reads its months' items up to its own day.
     const items = [item("2026-10-27", 0.4), ...october.slice(0, 4), item("2026-10-31", 0.4), item("2026-11-01", 0.1)];
@@ -1126,7 +1126,15 @@ describe("sync: the previous month in a month's first 3 days (#732)", () => {
   it("stores the previous month's readings on its last day, beside this month's, and late usage changes them until the 3rd (boundary: month rollover)", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-1", workspace_id: "ws-1" };
-    const account = { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: "2026-09-01T09:00:00.000Z", events_covered_from: null };
+    const account = {
+      id: "acct-row-1",
+      external_id: ACCOUNT_ID,
+      display_name: "example-org",
+      sync_cursor: null,
+      first_synced_at: "2026-09-01T09:00:00.000Z",
+      events_covered_from: null,
+      last_error_code: null,
+    };
     const bills: Record<string, Bill> = { "2026-10": { actions: 30, minutes: 3_750, copilot: 1 } };
     const syncAndStore = async (at: string) => {
       const syncedAt = new Date(at);
@@ -1385,7 +1393,7 @@ describe("sync: a first sync's past days of spend", () => {
         store,
         provider: "github",
         connection: { id: "conn-1", workspace_id: "ws-1" },
-        account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: firstSyncedAt, events_covered_from: null },
+        account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: firstSyncedAt, events_covered_from: null, last_error_code: null },
         metrics,
         events: [],
         cursor: undefined,
@@ -1485,7 +1493,7 @@ describe("sync: a first sync's past days of spend", () => {
       store,
       provider: "github",
       connection: { id: "conn-1", workspace_id: "ws-1" },
-      account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: null, events_covered_from: null },
+      account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: null, events_covered_from: null, last_error_code: null },
       metrics: result.metrics,
       events: [],
       cursor: undefined,
@@ -1678,7 +1686,7 @@ describe("sync: a first sync's past days of spend", () => {
       store,
       provider: "github",
       connection: { id: "conn-1", workspace_id: "ws-1" },
-      account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: null, events_covered_from: null },
+      account: { id: "acct-row-1", external_id: ACCOUNT_ID, display_name: "example-org", sync_cursor: null, first_synced_at: null, events_covered_from: null, last_error_code: null },
       metrics: validated.items,
       events: [],
       cursor: undefined,

@@ -1809,6 +1809,7 @@ describe("vercelAdapter.sync: a month's last billing day, which ends on the next
       sync_cursor: null,
       first_synced_at: firstSync ? null : "2026-09-01T09:00:00.000Z",
       events_covered_from: null,
+      last_error_code: null,
     };
     await ingestSyncResult({
       store,
@@ -2197,7 +2198,7 @@ describe("vercelAdapter webhooks", () => {
   it("keeps a failure stored from the delivery and adds the error code once the next poll reads it (#499)", async () => {
     const store = new MemoryJobStore(() => NOW);
     const connection = { id: "conn-vercel", workspace_id: "ws-vercel" };
-    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null, events_covered_from: null };
+    const account = { id: "acct-row-vercel", external_id: TEAM_ID, display_name: "Acme", sync_cursor: null, first_synced_at: null, events_covered_from: null, last_error_code: null };
     const outcome = parsed(JSON.stringify(webhookDeploymentError));
     if (outcome.kind !== "events") throw new Error("the delivery maps to no events");
     // Written as the webhook job writes a delivery's events (src/lib/jobs/webhook-delivery.ts).

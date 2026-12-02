@@ -4,7 +4,7 @@ import type { ProviderId } from "@/lib/adapters/types";
 import type { SnapshotInput } from "@/lib/dashboard/aggregate";
 import { providerName } from "@/lib/providers";
 
-import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncConnection } from "./store";
+import type { AccountPatch, EventRow, IncludedAccount, JobStore, SnapshotRow, SyncAccount, SyncConnection } from "./store";
 
 /*
  * Writes one external account's validated sync output (#44, #53).
@@ -29,10 +29,12 @@ import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncCo
  * - Events insert on (workspace_id, dedupe_key). An event already stored only gains a body it was
  *   stored without (#499): a webhook delivery that lacks a detail the poll reads, such as Vercel's
  *   error code, gets it from the next poll. Nothing else of a stored event ever changes.
- * - The cursor, the account's first_synced_at (#677), its events_covered_from (#724), and its
- *   last_synced_at (#760) are stored last, in one update, so a crash before it only makes the next
- *   sync re-read events that the dedupe key then skips, and an account is never marked covered or
- *   synced before its events are stored. events_covered_from is written once: a later report,
+ * - The cursor, the account's first_synced_at (#677), its events_covered_from (#724), its
+ *   last_synced_at (#760), and the end of a failure its last read recorded (last_error_code and
+ *   last_error_reference cleared, #761) are stored last, in one update, so a crash before it only
+ *   makes the next sync re-read events that the dedupe key then skips, and an account is never
+ *   marked covered or synced, or its failure cleared, before its events are stored, nor marked
+ *   synced with its failure still on record. events_covered_from is written once: a later report,
  *   such as a read started again after an unreadable cursor, never moves it.
  */
 
@@ -176,7 +178,8 @@ export type IngestInput = Readonly<{
   store: JobStore;
   provider: ProviderId;
   connection: Pick<SyncConnection, "id" | "workspace_id">;
-  account: SyncAccount;
+  // As the sync listed it: its failure on record (#761) is cleared only when there is one.
+  account: SyncAccount & Pick<IncludedAccount, "last_error_code">;
   // Already validated with validateAdapterMetrics/validateAdapterEvents and checked to belong to
   // this account.
   metrics: readonly AdapterMetric[];
@@ -218,11 +221,16 @@ export async function ingestSyncResult(input: IngestInput): Promise<void> {
 
   // Last, so an account is marked synced only once its events and snapshots are stored: a sync
   // that fails before this point is retried as the account's first sync again. Every sync moves
-  // last_synced_at, so the update always runs.
+  // last_synced_at, so the update always runs, and it ends a failure the account's last read
+  // recorded (#761), so the read and its cleared failure land together.
   const patch: AccountPatch = { last_synced_at: input.syncedAt.toISOString() };
   const cursor = input.cursor ?? null;
   if (cursor !== account.sync_cursor) patch.sync_cursor = cursor;
   if (account.first_synced_at === null) patch.first_synced_at = input.syncedAt.toISOString();
   if (account.events_covered_from === null && input.eventsCoveredFrom !== undefined) patch.events_covered_from = input.eventsCoveredFrom;
+  if (account.last_error_code !== null) {
+    patch.last_error_code = null;
+    patch.last_error_reference = null;
+  }
   await store.updateAccount(connection.workspace_id, account.id, patch);
 }
