@@ -1,8 +1,11 @@
-import { createHmac } from "node:crypto";
-
 import { z } from "zod";
 import { PROVIDER_NAMES } from "@/lib/providers";
-import { isFresh, readDeliveryId, safeEqual } from "@/lib/webhooks/signature";
+import {
+  type StandardWebhookHeaders,
+  standardWebhookKey,
+  standardWebhookSignature,
+  verifyStandardWebhook,
+} from "@/lib/webhooks/standard-webhooks";
 import type { Achievement } from "../achievements";
 import {
   AuthRevokedError,
@@ -441,73 +444,38 @@ function permissionGap(error: unknown, what: string): PermissionMissingError | u
 
 /* Webhook -------------------------------------------------------------------------------------- */
 
-// Svix's headers, as Resend's "Verify webhook requests" guide passes them to its SDK.
+// Svix's headers, as Resend's "Verify webhook requests" guide passes them to its SDK. Svix signs
+// with the Standard Webhooks scheme under these names, so the shared check verifies them with its
+// five minute tolerance; Svix signs every retry attempt with its own timestamp, so a retry later in
+// Resend's 28 hour schedule is never stale.
 export const RESEND_WEBHOOK_HEADERS = {
   delivery: "svix-id",
   timestamp: "svix-timestamp",
   signature: "svix-signature",
-} as const;
-// Five minutes either side of now: the tolerance of the `standardwebhooks` library Resend's SDK
-// verifies with, and of Svix's own libraries. Svix signs every retry attempt with its own
-// timestamp, so a retry later in Resend's 28 hour schedule is never stale.
-export const RESEND_WEBHOOK_TOLERANCE_SECONDS = 5 * 60;
-const SIGNING_SECRET_PREFIX = "whsec_";
-const SIGNATURE_VERSION = "v1,";
-// Svix generates 24 random bytes. A pasted secret that decodes to fewer than 16 is not one Resend
-// made, and a key that short could be guessed, so it verifies nothing.
-const MIN_SIGNING_KEY_BYTES = 16;
-// Whole seconds since the epoch; twelve digits reach far past any real clock.
-const TIMESTAMP_SECONDS = /^\d{1,12}$/;
+} as const satisfies StandardWebhookHeaders;
 
 // `domain.updated` only: it carries the domain verification changes the timeline already shows.
 // Email events (`email.bounced`, `email.complained`, `email.failed`) carry recipients and subjects
 // and have no event type here; bounce and complaint counts come from `/emails/metrics` instead.
 const WEBHOOK_SUBSCRIPTIONS = ["domain.updated"] as const;
 
-/** The HMAC key a Svix signing secret encodes (base64 after `whsec_`), or null when it is too short. */
-function signingKey(secret: Secret): Buffer | null {
-  const value = secret.reveal().trim();
-  const key = Buffer.from(value.startsWith(SIGNING_SECRET_PREFIX) ? value.slice(SIGNING_SECRET_PREFIX.length) : value, "base64");
-  return key.length >= MIN_SIGNING_KEY_BYTES ? key : null;
-}
-
-function svixSignature(key: Buffer, deliveryId: string, timestamp: string, rawBody: Uint8Array): string {
-  // Signed as bytes, never decoded first: decoding would map invalid UTF-8 onto U+FFFD and let two
-  // different bodies share one signature.
-  const signed = Buffer.concat([Buffer.from(`${deliveryId}.${timestamp}.`, "utf8"), rawBody]);
-  return `${SIGNATURE_VERSION}${createHmac("sha256", key).update(signed).digest("base64")}`;
-}
-
 /**
  * The `svix-signature` value Resend sends for a delivery: `v1,` and the base64 HMAC-SHA256 of
  * `<svix-id>.<svix-timestamp>.<raw body>` under the secret's decoded key. For tests and e2e runs.
  */
 export function resendWebhookSignature(secret: Secret, deliveryId: string, timestamp: string, rawBody: Uint8Array): string {
-  const key = signingKey(secret);
+  const key = standardWebhookKey(secret);
   if (key === null) throw new RangeError("A Resend signing secret decodes to at least 16 bytes");
-  return svixSignature(key, deliveryId, timestamp, rawBody);
+  return standardWebhookSignature(key, deliveryId, timestamp, rawBody);
 }
 
 /**
- * Svix verification: headers, then freshness, then the delivery id (the signature covers it, so a
- * missing one is malformed), then the signature in constant time against each `v1` entry. Svix
- * sends several space-separated entries while a secret rotates; one match is enough.
+ * The shared Standard Webhooks check under Svix's header names. A stored secret that decodes to
+ * fewer than 16 bytes is not one Resend made, so it gives no key and verifies nothing.
  */
-function verifyWebhook({ headers, rawBody }: WebhookRequest, secret: Secret, now: Date): WebhookVerification {
-  const timestamp = headers.get(RESEND_WEBHOOK_HEADERS.timestamp)?.trim();
-  const signatures = headers.get(RESEND_WEBHOOK_HEADERS.signature)?.trim();
-  if (!timestamp || !signatures) return { ok: false, reason: "missing_signature" };
-  if (!TIMESTAMP_SECONDS.test(timestamp)) return { ok: false, reason: "malformed" };
-  if (!isFresh(Number(timestamp), now, RESEND_WEBHOOK_TOLERANCE_SECONDS)) return { ok: false, reason: "stale" };
-  const deliveryId = readDeliveryId(headers, RESEND_WEBHOOK_HEADERS.delivery);
-  if (deliveryId === undefined) return { ok: false, reason: "malformed" };
-  const key = signingKey(secret);
-  if (key === null) return { ok: false, reason: "bad_signature" };
-  const expected = svixSignature(key, deliveryId, timestamp, rawBody);
-  // Every entry is compared, as Stripe's verify does, so the time taken does not say which matched.
-  let matched = false;
-  for (const candidate of signatures.split(/\s+/)) matched = safeEqual(candidate, expected) || matched;
-  return matched ? { ok: true, deliveryId } : { ok: false, reason: "bad_signature" };
+function verifyWebhook(request: WebhookRequest, secret: Secret, now: Date): WebhookVerification {
+  const key = standardWebhookKey(secret);
+  return verifyStandardWebhook(request, key === null ? [] : [key], RESEND_WEBHOOK_HEADERS, now);
 }
 
 /**
@@ -569,7 +537,7 @@ async function createWebhook({ credential, url }: CreateWebhookInput, ctx: OAuth
     CreateWebhookResponseSchema,
   );
   const signingSecret = typeof created.signing_secret === "string" ? created.signing_secret.trim() : "";
-  if (signingSecret !== "" && signingKey(new Secret(signingSecret)) !== null) {
+  if (signingSecret !== "" && standardWebhookKey(new Secret(signingSecret)) !== null) {
     return { webhookId: created.id, secret: new Secret(signingSecret) };
   }
   try {

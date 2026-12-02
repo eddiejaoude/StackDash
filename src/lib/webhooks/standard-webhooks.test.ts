@@ -97,9 +97,12 @@ describe("verifyStandardWebhook", () => {
     ["with a changed body", { signedBody: BODY.replace("order_1", "order_2") }, "bad_signature"],
     ["replayed under a new delivery id", { id: "msg_synthetic0000000000000002", signedId: DELIVERY_ID }, "bad_signature"],
     ["with an entry of another version", { signature: sign(SECRET, DELIVERY_ID, NOW_SECONDS, BODY).replace(/^v1,/, "v1a,") }, "bad_signature"],
+    ["with an entry missing its v1 prefix", { signature: sign(SECRET, DELIVERY_ID, NOW_SECONDS, BODY).slice("v1,".length) }, "bad_signature"],
     ["without a delivery id", { id: null, signedId: DELIVERY_ID }, "malformed"],
     ["with a delivery id longer than 200 characters (boundary)", { id: "m".repeat(201) }, "malformed"],
+    ["with a blank delivery id", { id: "   ", signedId: DELIVERY_ID }, "malformed"],
     ["with a timestamp that is not whole seconds", { timestamp: "1763283600.5" }, "malformed"],
+    ["with a timestamp in milliseconds, past twelve digits", { timestamp: String(NOW.getTime() * 10) }, "malformed"],
     ["one second past the tolerance (boundary)", { timestamp: String(Number(NOW_SECONDS) - STANDARD_WEBHOOK_TOLERANCE_SECONDS - 1) }, "stale"],
     ["one second past the tolerance in the future (boundary)", { timestamp: String(Number(NOW_SECONDS) + STANDARD_WEBHOOK_TOLERANCE_SECONDS + 1) }, "stale"],
   ])("rejects a delivery %s", (_name, options, reason) => {
@@ -136,5 +139,12 @@ describe("standardWebhookKey", () => {
     ["16 bytes (boundary: the minimum)", Buffer.alloc(16, 1), 16],
   ] as const)("refuses or keeps a secret decoding to %s", (_name, bytes, length) => {
     expect(standardWebhookKey(new Secret(`whsec_${bytes.toString("base64")}`))?.length ?? null).toBe(length);
+  });
+
+  it.each([
+    ["whsec_ alone", "whsec_"],
+    ["whitespace only", "   "],
+  ])("refuses a secret that is %s (boundary: empty)", (_name, stored) => {
+    expect(standardWebhookKey(new Secret(stored))).toBeNull();
   });
 });
