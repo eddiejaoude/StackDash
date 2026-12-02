@@ -315,8 +315,10 @@ async function ConnectionContent({
                   </>
                 ) : (
                   <>
-                    : the last sync could not read it. {problem.reason} StackDash tries again on every sync. If the
-                    account was deleted or you no longer use it, exclude it under Accounts.
+                    : the last sync could not read it. {problem.reason} StackDash tries again on every sync. Until a
+                    sync reads it or you exclude it, this connection&apos;s last synced time stays where it is, so the
+                    dashboard shows the connection as out of date. If the account was deleted or you no longer use it,
+                    exclude it under Accounts.
                     <ReferenceNote referenceId={problem.reference ?? undefined} />
                   </>
                 )}

@@ -491,7 +491,7 @@ ownerTest.describe("connecting a provider as the owner", () => {
       const named = notice.getByRole("listitem");
       await expect(named).toHaveText([
         /^Example archive: not covered by the Example provider grant since \d{4}-\d{2}-\d{2} \d{2}:\d{2} (GMT|BST), so StackDash skips it\. Its last readings still count in totals until you exclude it under Accounts\. To sync it again, reconnect Example provider and grant access to it\.$/,
-        `Example sandbox: the last sync could not read it. Example provider did not answer in time. StackDash tries again on every sync. If the account was deleted or you no longer use it, exclude it under Accounts. Reference ${ACCOUNT_FAILURE_REFERENCE}.`,
+        `Example sandbox: the last sync could not read it. Example provider did not answer in time. StackDash tries again on every sync. Until a sync reads it or you exclude it, this connection's last synced time stays where it is, so the dashboard shows the connection as out of date. If the account was deleted or you no longer use it, exclude it under Accounts. Reference ${ACCOUNT_FAILURE_REFERENCE}.`,
       ]);
       // Not covered as of the reconnect's grant.
       await expect(named.first().locator("time")).toHaveAttribute("datetime", new Date(regrant.granted_at ?? "").toISOString());
