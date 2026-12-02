@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import type { ConnectionInput } from "@/lib/dashboard/aggregate";
-import { buildHeadline, headlineEventTypes, headlineWindows, type HeadlineWindowKind } from "@/lib/dashboard/headline";
+import type { ConnectionInput, SnapshotInput } from "@/lib/dashboard/aggregate";
+import {
+  buildHeadline,
+  headlineEventTypes,
+  headlineWindows,
+  type DateRange,
+  type FigureValue,
+  type HeadlineWindowKind,
+  type MoneyFigure,
+} from "@/lib/dashboard/headline";
 import { ingestSyncResult, toEventRow, toSnapshotRow } from "@/lib/jobs/ingest";
 import { MemoryJobStore } from "@/lib/jobs/memory-store";
 import { hmacHex } from "@/lib/webhooks/signature";
@@ -97,13 +105,22 @@ function nextDate(date: string): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + 24 * HOUR_MS).toISOString().slice(0, 10);
 }
 
+/** One FOCUS row as the fake billing endpoint serves it: the fields StackDash reads. */
+type ChargeRow = Readonly<{
+  BilledCost: number | string;
+  BillingCurrency: string;
+  ChargeCategory: string;
+  ChargePeriodStart: string;
+  ChargePeriodEnd: string;
+}>;
+
 /** One FOCUS row for the Vercel billing day `date`, or for `period` when it is given. */
 function charge(
   date: string,
   category: string,
   cost: number | string,
   options: Readonly<{ currency?: string; period?: readonly [string, string] }> = {},
-) {
+): ChargeRow {
   const [start, end] = options.period ?? [billingMidnight(date), billingMidnight(nextDate(date))];
   return { BilledCost: cost, BillingCurrency: options.currency ?? "USD", ChargeCategory: category, ChargePeriodStart: start, ChargePeriodEnd: end };
 }
@@ -163,6 +180,27 @@ function amounts(metrics: readonly { metricKey: string }[]) {
   return Object.fromEntries(
     metrics.map((metric) => [metric.metricKey, "amountMinor" in metric ? metric.amountMinor : undefined]),
   );
+}
+
+/** Every date from `from` up to, not including, `to`. */
+function datesUntil(from: string, to: string): string[] {
+  const out: string[] = [];
+  for (let date = from; date < to; date = nextDate(date)) out.push(date);
+  return out;
+}
+
+/** Billing that answers the month request (from `monthFrom`) with `month`, and any other range with `other`. */
+function billing(monthFrom: string, month: Route, other: Route): Route {
+  return (url) => (url.searchParams.get("from") === monthFrom ? month(url) : other(url));
+}
+
+function liveReadings(metrics: readonly AdapterMetric[]) {
+  return amounts(metrics.filter((metric) => metric.forDate === undefined));
+}
+
+function ctxAt(at: Date, fetch: FetchLike) {
+  const { ctx, logger } = makeCtx(fetch);
+  return { ctx: { ...ctx, now: () => at }, logger };
 }
 
 describe("vercelAdapter declaration", () => {
@@ -832,31 +870,10 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
   const MONTH_FROM = "2026-10-01T00:00:00.000Z";
   const firstSync = { ...teamSync, backfillFrom: BACKFILL_FROM };
 
-  /** Every date from `from` up to, not including, `to`. */
-  function datesUntil(from: string, to: string): string[] {
-    const out: string[] = [];
-    for (let date = from; date < to; date = nextDate(date)) out.push(date);
-    return out;
-  }
-
-  /** Billing that answers the month request (from `monthFrom`) with `month`, and any earlier range with `earlier`. */
-  function billing(monthFrom: string, month: Route, earlier: Route): Route {
-    return (url) => (url.searchParams.get("from") === monthFrom ? month(url) : earlier(url));
-  }
-
   function pastDays(metrics: readonly AdapterMetric[]): Record<string, number | undefined> {
     return Object.fromEntries(
       metrics.flatMap((metric) => (metric.forDate === undefined ? [] : [[metric.forDate, "amountMinor" in metric ? metric.amountMinor : undefined]])),
     );
-  }
-
-  function liveReadings(metrics: readonly AdapterMetric[]) {
-    return amounts(metrics.filter((metric) => metric.forDate === undefined));
-  }
-
-  function ctxAt(at: Date, fetch: FetchLike) {
-    const { ctx, logger } = makeCtx(fetch);
-    return { ctx: { ...ctx, now: () => at }, logger };
   }
 
   it("reads the days before the month in one more request and states a daily total for each of the 62 days before today", async () => {
@@ -961,42 +978,63 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
   });
 
   it.each([
-    // Los Angeles is still on 2026-10-31: no billing day of November has started.
-    { name: "before November's first billing day starts", at: "2026-11-01T03:00:00.000Z", today: [], monthToDate: 0 },
+    // Los Angeles is still on 2026-10-31: its billing day runs until 07:00 UTC, and no billing day
+    // of November has started.
+    {
+      name: "before November's first billing day starts",
+      at: "2026-11-01T03:00:00.000Z",
+      today: [],
+      monthToDate: 0,
+      lastOfOctober: undefined,
+      pastDayCount: 61,
+      unfinished: [["vercel.billing.past_day_unfinished", { date: "2026-10-31" }]],
+    },
     // November's first billing day started at 07:00 UTC and lasts 25 hours (daylight saving ends).
     {
       name: "after November's first billing day starts",
       at: "2026-11-01T12:00:00.000Z",
       today: [charge("2026-11-01", "Usage", 2, { period: ["2026-11-01T07:00:00.000Z", "2026-11-02T08:00:00.000Z"] })],
       monthToDate: 200,
+      lastOfOctober: 400,
+      pastDayCount: 62,
+      unfinished: [],
     },
-  ])("counts the billing day that runs into a month's first day once: in the month before ($name, boundary)", async ({ at, today, monthToDate }) => {
-    const now = new Date(at);
-    const from = backfillFrom(now);
-    // The month request may return the row of 2026-10-31, which runs until 07:00 UTC on the 1st.
-    const lastOfOctober = charge("2026-10-31", "Usage", 4);
-    const api = fakeVercel({
-      "/v1/billing/charges": billing(
-        "2026-11-01T00:00:00.000Z",
-        () => jsonl([lastOfOctober, ...today]),
-        () => jsonl([charge("2026-10-30", "Usage", 1), lastOfOctober]),
-      ),
-    });
-    const { ctx } = ctxAt(now, api.fetch);
+  ])(
+    "counts the billing day that runs into a month's first day once: in the month before, as a past day once it has ended ($name, boundary)",
+    async ({ at, today, monthToDate, lastOfOctober, pastDayCount, unfinished }) => {
+      const now = new Date(at);
+      const from = backfillFrom(now);
+      // The month request may return the row of 2026-10-31, which runs until 07:00 UTC on the 1st.
+      const lastOfOctoberRow = charge("2026-10-31", "Usage", 4);
+      const api = fakeVercel({
+        "/v1/billing/charges": billing(
+          "2026-11-01T00:00:00.000Z",
+          () => jsonl([lastOfOctoberRow, ...today]),
+          () => jsonl([charge("2026-10-30", "Usage", 1), lastOfOctoberRow]),
+        ),
+      });
+      const { ctx, logger } = ctxAt(now, api.fetch);
 
-    const result = await vercelAdapter.sync({ ...teamSync, backfillFrom: from }, ctx);
+      const result = await vercelAdapter.sync({ ...teamSync, backfillFrom: from }, ctx);
 
-    expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { backfillFrom: from })).toEqual([]);
-    expect(liveReadings(result.metrics)).toEqual({
-      "vercel.spend.usage": monthToDate,
-      "vercel.spend.purchase": 0,
-      "vercel.spend.tax": 0,
-      "vercel.spend.total": monthToDate,
-    });
-    const past = pastDays(result.metrics);
-    expect(Object.keys(past)).toHaveLength(62);
-    expect(past).toMatchObject({ "2026-10-30": 100, "2026-10-31": 400 });
-  });
+      expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { backfillFrom: from })).toEqual([]);
+      expect(liveReadings(result.metrics)).toEqual({
+        "vercel.spend.usage": monthToDate,
+        "vercel.spend.purchase": 0,
+        "vercel.spend.tax": 0,
+        "vercel.spend.total": monthToDate,
+      });
+      // A first sync reads October once, in the request for the days before the month, and states
+      // October's last day only once its billing day has ended: before then it is still running,
+      // and a past day is never read again.
+      expect(api.callsTo("/v1/billing/charges")).toHaveLength(2);
+      const past = pastDays(result.metrics);
+      expect(Object.keys(past)).toHaveLength(pastDayCount);
+      expect(past["2026-10-30"]).toBe(100);
+      expect(past["2026-10-31"]).toBe(lastOfOctober);
+      expect(logger.warn.mock.calls.filter(([event]) => event === "vercel.billing.past_day_unfinished")).toEqual(unfinished);
+    },
+  );
 
   it.each([
     // Daylight saving ends: 2026-11-01 runs from 07:00 UTC to 08:00 UTC the next day.
@@ -1212,6 +1250,324 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
       "/v1/billing/charges": billing(MONTH_FROM, () => new Response(billingJsonl), () => new Response(null, { status: 500 })),
     });
     await expect(vercelAdapter.sync(firstSync, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(ProviderUnavailableError);
+  });
+});
+
+describe("vercelAdapter.sync: a month's last billing day, which ends on the next month's 1st (#731)", () => {
+  const WORKSPACE = "ws-vercel";
+  const NOVEMBER_FROM = "2026-11-01T00:00:00.000Z";
+  const OCTOBER = { from: "2026-10-01T00:00:00.000Z", to: NOVEMBER_FROM };
+
+  /**
+   * Billing that answers each request with the rows that have started by `at` and whose charge
+   * period overlaps the requested range, the wider of the two ways Vercel may select rows
+   * (docs/providers/vercel.md, Unverified): each read also returns the billing day that runs into
+   * its first day.
+   */
+  function overlapping(rows: () => readonly ChargeRow[], at: Date): Route {
+    return (url) => {
+      const from = url.searchParams.get("from") ?? "";
+      const to = url.searchParams.get("to") ?? "";
+      const started = rows().filter((row) => row.ChargePeriodStart <= at.toISOString());
+      return jsonl(started.filter((row) => row.ChargePeriodStart < to && row.ChargePeriodEnd > from));
+    };
+  }
+
+  function statedFor(metrics: readonly AdapterMetric[], date: string) {
+    return amounts(metrics.filter((metric) => metric.forDate === date));
+  }
+
+  const connection: ConnectionInput = {
+    id: "c-vercel",
+    provider: "vercel",
+    display_name: "Vercel",
+    status: "active",
+    last_synced_at: "2026-12-01T08:00:00.000Z",
+    last_sync_requested_at: null,
+    poll_interval_seconds: vercelAdapter.pollIntervalSeconds,
+    granted_scopes: [...vercelAdapter.oauth.scopes],
+  };
+
+  /** Syncs the team at `at` and stores the result, validated as the sync runner validates a first or a later sync. */
+  async function syncAndStore(store: MemoryJobStore, rows: () => readonly ChargeRow[], at: string, firstSync: boolean): Promise<void> {
+    const syncedAt = new Date(at);
+    const from = firstSync ? backfillFrom(syncedAt) : undefined;
+    const api = fakeVercel({ "/v1/billing/charges": overlapping(rows, syncedAt) });
+    const result = await vercelAdapter.sync(from === undefined ? teamSync : { ...teamSync, backfillFrom: from }, ctxAt(syncedAt, api.fetch).ctx);
+    const validated = validateAdapterMetrics("vercel", result.metrics, { backfillFrom: from });
+    if (!validated.ok) throw new Error(JSON.stringify(validated.issues));
+    const account = {
+      id: "acct-row-vercel",
+      external_id: TEAM_ID,
+      display_name: "Acme",
+      sync_cursor: null,
+      first_synced_at: firstSync ? null : "2026-09-01T09:00:00.000Z",
+      events_covered_from: null,
+    };
+    await ingestSyncResult({
+      store,
+      provider: "vercel",
+      connection: { id: connection.id, workspace_id: WORKSPACE },
+      account,
+      metrics: validated.items,
+      events: [],
+      cursor: undefined,
+      syncedAt,
+    });
+  }
+
+  /** The headline's spend over the whole of `month`, against the whole month `before` it. */
+  function monthSpend(snapshots: readonly SnapshotInput[], month: DateRange, before: DateRange): MoneyFigure {
+    return buildHeadline({
+      snapshots,
+      connections: [connection],
+      events: { current: [], previous: [], firstReadings: new Map(), eventsFrom: new Map() },
+      eventTypes: headlineEventTypes(declaredEventTypes, declaredSignupDailyTotals),
+      projectedSpend: declaredProjectedSpend,
+      revenueProviders: revenueProviderIds,
+      spendProviders: spendProviderIds,
+      windows: { kind: "month", complete: true, current: month, previous: before },
+    }).spend;
+  }
+
+  function verifiedUsd(figure: MoneyFigure): FigureValue | null | undefined {
+    return figure.lines?.find((entry) => entry.currency === "USD")?.verified;
+  }
+
+  // Each month's last billing day runs into the next month's 1st, when that month's first starts.
+  const rows: readonly ChargeRow[] = [
+    charge("2026-09-30", "Usage", 7),
+    charge("2026-10-15", "Usage", 1),
+    charge("2026-10-31", "Usage", 4),
+    charge("2026-10-31", "Purchase", 20),
+    charge("2026-10-31", "Tax", 2.5),
+    charge("2026-10-31", "Credit", -5.1),
+    charge("2026-11-01", "Usage", 2),
+    charge("2026-11-15", "Usage", 1),
+    charge("2026-11-30", "Usage", 3),
+    charge("2026-12-01", "Usage", 2),
+  ];
+  // Neither September's last day, which runs into October's 1st, nor November's first is October's.
+  const october = {
+    ...OCTOBER,
+    lastDay: "2026-10-31",
+    totals: { "vercel.spend.usage": 500, "vercel.spend.purchase": 2_000, "vercel.spend.tax": 250, "vercel.spend.total": 2_240 },
+  };
+  const november = {
+    from: NOVEMBER_FROM,
+    to: "2026-12-01T00:00:00.000Z",
+    lastDay: "2026-11-30",
+    totals: { "vercel.spend.usage": 600, "vercel.spend.purchase": 0, "vercel.spend.tax": 0, "vercel.spend.total": 600 },
+  };
+
+  it.each([
+    // October's last billing day runs until 07:00 UTC on 2026-11-01, in Pacific daylight time.
+    { name: "a millisecond before October's last billing day ends", at: "2026-11-01T06:59:59.999Z", monthToDate: 0, previous: null },
+    { name: "as October's last billing day ends", at: "2026-11-01T07:00:00.000Z", monthToDate: 200, previous: october },
+    // November's first billing day lasts 25 hours, until 08:00 UTC on 2026-11-02 (daylight saving ends).
+    { name: "a millisecond before November's first billing day ends", at: "2026-11-02T07:59:59.999Z", monthToDate: 200, previous: october },
+    { name: "as November's first billing day ends", at: "2026-11-02T08:00:00.000Z", monthToDate: 200, previous: null },
+    // November's last billing day runs until 08:00 UTC on 2026-12-01, in Pacific standard time.
+    { name: "a millisecond before November's last billing day ends", at: "2026-12-01T07:59:59.999Z", monthToDate: 0, previous: null },
+    { name: "as November's last billing day ends", at: "2026-12-01T08:00:00.000Z", monthToDate: 200, previous: november },
+  ])(
+    "reads the previous month once more on a later sync while Los Angeles is on the month's 1st, and states its final total on its last day ($name, boundary)",
+    async ({ at, monthToDate, previous }) => {
+      const now = new Date(at);
+      const api = fakeVercel({ "/v1/billing/charges": overlapping(() => rows, now) });
+
+      const result = await vercelAdapter.sync(teamSync, ctxAt(now, api.fetch).ctx);
+
+      expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { now })).toEqual([]);
+      // The month to date leaves out the previous month's last billing day, which runs into its 1st.
+      expect(liveReadings(result.metrics)).toMatchObject({ "vercel.spend.usage": monthToDate, "vercel.spend.total": monthToDate });
+      const reads = api.callsTo("/v1/billing/charges").map((call) => [call.url.searchParams.get("from"), call.url.searchParams.get("to")]);
+      expect(reads.slice(1)).toEqual(previous === null ? [] : [[previous.from, previous.to]]);
+      const stated = result.metrics.filter((metric) => metric.forDate !== undefined);
+      expect(amounts(stated)).toEqual(previous?.totals ?? {});
+      for (const metric of stated) {
+        expect(metric).toMatchObject({
+          forDate: previous?.lastDay,
+          label: result.metrics.find((live) => live.forDate === undefined && live.metricKey === metric.metricKey)?.label,
+          retrievedAt: now,
+          timeframe: { type: "period", start: new Date(previous?.from ?? ""), end: new Date(previous?.to ?? "") },
+        });
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "October, whose last billing day ends at 07:00 UTC in Pacific daylight time",
+      month: { start: "2026-10-01", end: "2026-10-31" },
+      before: { start: "2026-09-01", end: "2026-09-30" },
+      nextDay: "2026-11-01",
+      endsAt: "2026-11-01T07:00:00.000Z",
+      lastRead: 3_300,
+      final: 3_500,
+    },
+    {
+      name: "November, whose last billing day ends at 08:00 UTC in Pacific standard time",
+      month: { start: "2026-11-01", end: "2026-11-30" },
+      before: { start: "2026-10-01", end: "2026-10-31" },
+      nextDay: "2026-12-01",
+      endsAt: "2026-12-01T08:00:00.000Z",
+      lastRead: 3_200,
+      final: 3_400,
+    },
+  ])(
+    "stores a month's total with its last billing day in full once a sync runs after that day ends: $name (boundary)",
+    async ({ month, before, nextDay, endsAt, lastRead, final }) => {
+      // A dollar a day, then a last day that has billed $3.00 by 22:00 UTC, $4.00 a millisecond
+      // before it ends, and $5.00 in all; the next month's first day bills $2.00.
+      let lastDayCost = 3;
+      const monthRows = () => [
+        ...datesUntil(month.start, month.end).map((date) => charge(date, "Usage", 1)),
+        charge(month.end, "Usage", lastDayCost),
+        charge(nextDay, "Usage", 2),
+      ];
+      const store = new MemoryJobStore(() => new Date(endsAt));
+      const stored = () => store.listSnapshotsBetween(WORKSPACE, month.start, nextDay);
+      const totals = async () =>
+        (await stored())
+          .filter((row) => row.metric_key === "vercel.spend.total")
+          .map((row) => [row.snapshot_date, row.period_start, row.amount_minor, row.retrieved_at])
+          .sort();
+      const lastReadAt = `${month.end}T22:00:00.000Z`;
+      const justBefore = new Date(Date.parse(endsAt) - 1).toISOString();
+
+      await syncAndStore(store, monthRows, lastReadAt, false);
+      lastDayCost = 4;
+      await syncAndStore(store, monthRows, justBefore, false);
+      // Until the last day ends, the month's stored total is its last read before 00:00 UTC on the 1st.
+      expect(await totals()).toEqual([
+        [month.end, `${month.start}T00:00:00.000Z`, lastRead, lastReadAt],
+        [nextDay, `${nextDay}T00:00:00.000Z`, 0, justBefore],
+      ]);
+      expect(verifiedUsd(monthSpend(await stored(), month, before))?.value).toBe(lastRead);
+
+      lastDayCost = 5;
+      await syncAndStore(store, monthRows, endsAt, false);
+      // The month's final total replaces that read, and the next month's first day stays its own.
+      expect(await totals()).toEqual([
+        [month.end, `${month.start}T00:00:00.000Z`, final, endsAt],
+        [nextDay, `${nextDay}T00:00:00.000Z`, 200, endsAt],
+      ]);
+      expect(verifiedUsd(monthSpend(await stored(), month, before))?.value).toBe(final);
+    },
+  );
+
+  it("leaves a running last day out of a first sync, so the month has no figure, until a later sync after it ends states the month in full (boundary: first sync on the 1st)", async () => {
+    // A dollar a day from 2026-08-31, the first day read, and October's last day: $4.00 by 03:00
+    // UTC on the 1st, $5.00 in all.
+    let lastDayCost = 4;
+    const monthRows = () => [...datesUntil("2026-08-31", "2026-10-31").map((date) => charge(date, "Usage", 1)), charge("2026-10-31", "Usage", lastDayCost)];
+    const store = new MemoryJobStore(() => new Date("2026-11-01T07:00:00.000Z"));
+    const octoberSpend = async () =>
+      monthSpend(await store.listSnapshotsBetween(WORKSPACE, "2026-08-31", "2026-11-01"), { start: "2026-10-01", end: "2026-10-31" }, { start: "2026-09-01", end: "2026-09-30" });
+
+    await syncAndStore(store, monthRows, "2026-11-01T03:00:00.000Z", true);
+    // October's last day has no daily amount, so October is unavailable, never a smaller amount.
+    expect(await octoberSpend()).toMatchObject({ included: [], unavailable: ["Vercel"] });
+
+    lastDayCost = 5;
+    await syncAndStore(store, monthRows, "2026-11-01T07:00:00.000Z", false);
+    // October's final total nets against the daily amounts of the 1st to the 30th: the 31st in full.
+    const october = await octoberSpend();
+    expect(october).toMatchObject({ included: ["Vercel"], unavailable: [] });
+    expect(verifiedUsd(october)).toEqual({
+      value: 3_500,
+      comparison: { status: "change", direction: "up", percent: expect.closeTo(16.7, 1), previous: 3_000 },
+    });
+  });
+
+  const status = (code: number) => () => new Response(null, { status: code });
+  const novemberSoFar = () => jsonl([charge("2026-11-01", "Usage", 2)]);
+
+  it.each([
+    {
+      name: "a 404 after the month request answered 200, as a month of no costs",
+      month: novemberSoFar,
+      previous: status(404),
+      stated: { "vercel.spend.usage": 0, "vercel.spend.purchase": 0, "vercel.spend.tax": 0, "vercel.spend.total": 0 },
+      logged: [],
+    },
+    {
+      name: "a 404 when the month request answered 404 too, as nothing (boundary)",
+      month: status(404),
+      previous: status(404),
+      stated: {},
+      logged: [["warn", "vercel.billing.previous_month_not_found", { status: 404, errorCode: undefined, ...OCTOBER }]],
+    },
+    {
+      name: "a 403, as nothing",
+      month: novemberSoFar,
+      previous: status(403),
+      stated: {},
+      logged: [["warn", "vercel.billing.previous_month_refused", { status: 403 }]],
+    },
+    {
+      name: "a 400, as nothing",
+      month: novemberSoFar,
+      previous: status(400),
+      stated: {},
+      logged: [["error", "vercel.billing.previous_month_invalid_response", { status: 400, ...OCTOBER }]],
+    },
+    {
+      name: "a charge category below zero, as nothing",
+      month: novemberSoFar,
+      previous: () => jsonl([charge("2026-10-31", "Usage", -1)]),
+      stated: {},
+      logged: [["error", "vercel.billing.previous_month_invalid_response", { status: undefined, ...OCTOBER }]],
+    },
+    {
+      name: "credits above charges, as its categories without the net total",
+      month: novemberSoFar,
+      previous: () => jsonl([charge("2026-10-31", "Usage", 1), charge("2026-10-31", "Credit", -5)]),
+      stated: { "vercel.spend.usage": 100, "vercel.spend.purchase": 0, "vercel.spend.tax": 0 },
+      logged: [["warn", "vercel.billing.negative_total", { amountMinor: -400, ...OCTOBER }]],
+    },
+  ])("states the previous month's final total from $name, and keeps the month and the deployments", async ({ month, previous, stated, logged }) => {
+    const now = new Date("2026-11-01T12:00:00.000Z");
+    const api = fakeVercel({ "/v1/billing/charges": billing(NOVEMBER_FROM, month, previous) });
+    const { ctx, logger } = ctxAt(now, api.fetch);
+
+    const result = await vercelAdapter.sync(teamSync, ctx);
+
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { now })).toEqual([]);
+    expect(statedFor(result.metrics, "2026-10-31")).toEqual(stated);
+    expect(Object.keys(liveReadings(result.metrics))).toEqual(["vercel.spend.usage", "vercel.spend.purchase", "vercel.spend.tax", "vercel.spend.total"]);
+    expect(result.events).toHaveLength(3);
+    expect(result.partialErrors).toBeUndefined();
+    const calls = [...logger.warn.mock.calls.map((call) => ["warn", ...call]), ...logger.error.mock.calls.map((call) => ["error", ...call])];
+    expect(calls.filter(([, event]) => event === "vercel.billing.negative_total" || String(event).startsWith("vercel.billing.previous_month"))).toEqual(logged);
+  });
+
+  it("states the previous month's final total when credits exceed charges this month (negative net)", async () => {
+    const now = new Date("2026-11-01T12:00:00.000Z");
+    const api = fakeVercel({
+      "/v1/billing/charges": billing(
+        NOVEMBER_FROM,
+        () => jsonl([charge("2026-11-01", "Usage", 1), charge("2026-11-01", "Credit", -5)]),
+        () => jsonl([charge("2026-10-31", "Usage", 3)]),
+      ),
+    });
+
+    const result = await vercelAdapter.sync(teamSync, ctxAt(now, api.fetch).ctx);
+
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { now })).toEqual([]);
+    expect(liveReadings(result.metrics)).toEqual({ "vercel.spend.usage": 100, "vercel.spend.purchase": 0, "vercel.spend.tax": 0 });
+    expect(statedFor(result.metrics, "2026-10-31")).toEqual({
+      "vercel.spend.usage": 300,
+      "vercel.spend.purchase": 0,
+      "vercel.spend.tax": 0,
+      "vercel.spend.total": 300,
+    });
+  });
+
+  it("fails the sync, so it is retried with the previous month, when the previous month's request fails (500)", async () => {
+    const api = fakeVercel({ "/v1/billing/charges": billing(NOVEMBER_FROM, novemberSoFar, status(500)) });
+    await expect(vercelAdapter.sync(teamSync, ctxAt(new Date("2026-11-01T12:00:00.000Z"), api.fetch).ctx)).rejects.toBeInstanceOf(ProviderUnavailableError);
   });
 });
 
