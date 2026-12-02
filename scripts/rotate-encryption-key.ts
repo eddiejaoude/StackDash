@@ -33,22 +33,27 @@
  *
  * The rotation, its printed counts, and its exit code are `src/lib/crypto/rotation.ts`, unit tested
  * there; this file only loads the environment, builds the service role client, prints the key id,
+ * adds the Supabase project host and where its URL came from to every line (#785),
  * and hands the exit code to the process.
  */
 import { existsSync } from "node:fs";
 
 import { currentKeyId } from "@/lib/crypto/credentials";
 import { rotateAll, sealedTables } from "@/lib/crypto/rotation";
+import { publicEnv } from "@/lib/env";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { describeTarget, scriptTarget } from "@/lib/supabase/script-target";
 
 async function main(): Promise<number> {
+  const shellUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   if (existsSync(".env.local")) process.loadEnvFile(".env.local");
 
   const supabase = createAdminClient();
+  const target = describeTarget(scriptTarget(shellUrl, publicEnv().NEXT_PUBLIC_SUPABASE_URL));
   const keyId = currentKeyId();
-  console.log(`Current key id: ${keyId}`);
+  console.log(`Current key id: ${keyId} ${target}`);
 
-  return rotateAll(sealedTables(supabase, keyId), (line) => console.log(line));
+  return rotateAll(sealedTables(supabase, keyId), (line) => console.log(`${line} ${target}`));
 }
 
 main().then(
