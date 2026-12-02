@@ -300,6 +300,8 @@ describe("stripeAdapter.sync", () => {
     expect(result.events[0]?.occurredAt).toEqual(new Date(1794308400 * 1000));
     expect(result.cursor).toBe("1794308400");
     expect(result.partialErrors).toBeUndefined();
+    // The first sync read back to the start of the 30 days Stripe keeps, 2026-10-11T12:00Z (#724).
+    expect(result.eventsCoveredFrom).toBe("2026-10-12");
 
     const balanceCall = calls.find((call) => call.url.pathname === "/v1/balance_transactions");
     expect(balanceCall?.url.searchParams.get("created[gte]")).toBe(String(thirtyDaysAgo.getTime() / 1000));
@@ -415,6 +417,7 @@ describe("stripeAdapter.sync", () => {
     expect(second.metrics.map((metric) => metric.metricKey)).toEqual(first.metrics.map((metric) => metric.metricKey));
     expect(second.events.map((event) => event.dedupeKey)).toEqual(first.events.map((event) => event.dedupeKey));
     expect(second.cursor).toBe(first.cursor);
+    expect(second.eventsCoveredFrom).toBeUndefined();
     const eventCalls = calls.filter((call) => call.url.pathname === "/v1/events");
     expect(eventCalls[1]?.url.searchParams.get("created[gte]")).toBe("1794308400");
   });
@@ -436,7 +439,7 @@ describe("stripeAdapter.sync", () => {
 
     const result = await stripeAdapter.sync({ credential: credential(), externalAccountId: accountId }, ctx);
 
-    expect(result).toEqual({ metrics: [], events: [], cursor: String(retentionStartSeconds) });
+    expect(result).toEqual({ metrics: [], events: [], cursor: String(retentionStartSeconds), eventsCoveredFrom: "2026-10-12" });
   });
 
   it("stops at the pagination cap of 10 pages and reports no partial money totals", async () => {
@@ -462,8 +465,110 @@ describe("stripeAdapter.sync", () => {
     expect(balanceCalls[1]?.url.searchParams.get("starting_after")).toMatch(/^txn_page_/);
     expect(result.metrics).toEqual([]);
     expect(result.events).toHaveLength(10);
+    // Where the events stopped is kept for the next sync, and nothing is covered yet (#724). Both
+    // lists share one page counter, so the times come from the events read.
+    const created = result.events.map((event) => event.occurredAt.getTime() / 1000);
+    expect(JSON.parse(result.cursor ?? "")).toEqual({
+      v: 2,
+      newest: Math.max(...created),
+      backfill: { since: retentionStartSeconds, until: Math.min(...created) },
+    });
+    expect(result.eventsCoveredFrom).toBeUndefined();
     expect(logger.warn).toHaveBeenCalledWith("stripe.balance_transactions.truncated", expect.any(Object));
     expect(logger.warn).toHaveBeenCalledWith("stripe.events.truncated", expect.any(Object));
+  });
+
+  describe("events from the first whole day of the 30 days GET /v1/events keeps (#724)", () => {
+    const HOUR_SECONDS = 3_600;
+
+    /**
+     * GET /v1/events over customer.created events at `times` (Unix seconds), newest first, with
+     * `created[gte]`, `created[lte]`, `starting_after`, and `limit` applied the way Stripe documents
+     * them, and nothing older than 30 days before `at()`.
+     */
+    function eventHistory(times: readonly number[], at: () => Date): Route {
+      return (url) => {
+        const keptFrom = Math.floor(at().getTime() / 1000) - 30 * 24 * HOUR_SECONDS;
+        const gte = Number(url.searchParams.get("created[gte]") ?? 0);
+        const lte = Number(url.searchParams.get("created[lte]") ?? Number.POSITIVE_INFINITY);
+        const matching = [...times].filter((created) => created >= Math.max(gte, keptFrom) && created <= lte).sort((a, b) => b - a);
+        const after = url.searchParams.get("starting_after");
+        const start = after === null ? 0 : matching.findIndex((created) => `evt_${created}` === after) + 1;
+        const limit = Number(url.searchParams.get("limit"));
+        const page = matching.slice(start, start + limit);
+        return Response.json({
+          object: "list",
+          has_more: start + limit < matching.length,
+          data: page.map((created) => ({ id: `evt_${created}`, type: "customer.created", created, data: { object: { id: `cus_${created}` } } })),
+        });
+      };
+    }
+
+    async function syncAt(at: Date, times: readonly number[], cursor: string | undefined) {
+      const { fetch, calls } = fakeFetch({ "/v1/balance_transactions": emptyList, "/v1/events": eventHistory(times, () => at) });
+      const { ctx } = context(fetch);
+      const result = await stripeAdapter.sync(
+        { credential: credential(), externalAccountId: accountId, ...(cursor === undefined ? { backfillFrom: backfillFrom(at) } : { cursor }) },
+        { ...ctx, now: () => at },
+      );
+      return { result, eventCalls: calls.filter((call) => call.url.pathname === "/v1/events") };
+    }
+
+    it("reads the 30 days Stripe keeps on a first sync and is covered from the first whole UTC day of them", async () => {
+      const { result, eventCalls } = await syncAt(now, [nowSeconds - HOUR_SECONDS, retentionStartSeconds], undefined);
+      expect(eventCalls.map((call) => call.url.searchParams.get("created[gte]"))).toEqual([String(retentionStartSeconds)]);
+      expect(result.events).toHaveLength(2);
+      // The 30 days start at 12:00 UTC on 2026-10-11, so 2026-10-12 is the first whole day.
+      expect(result.eventsCoveredFrom).toBe("2026-10-12");
+      expect(checkSyncResult(stripeAdapter, accountId, result, { backfillFrom: backfillFrom(now), now })).toEqual([]);
+    });
+
+    it("is covered from the day the 30 days start on when they start at 00:00 UTC (boundary)", async () => {
+      const midnight = new Date("2026-11-10T00:00:00Z");
+      const { result } = await syncAt(midnight, [], undefined);
+      expect(result.eventsCoveredFrom).toBe("2026-10-11");
+    });
+
+    it("keeps a capped first sync uncovered, then is covered once a later sync reads back to the start", async () => {
+      // 1,200 events, one every 30 minutes: 1,000 fit the first sync's ten pages of 100.
+      const times = Array.from({ length: 1_200 }, (_, index) => nowSeconds - (index + 1) * 1_800);
+      const first = await syncAt(now, times, undefined);
+      expect(first.result.events).toHaveLength(1_000);
+      expect(first.result.eventsCoveredFrom).toBeUndefined();
+      const oldestRead = nowSeconds - 1_000 * 1_800;
+      expect(JSON.parse(first.result.cursor ?? "")).toEqual({
+        v: 2,
+        newest: nowSeconds - 1_800,
+        backfill: { since: retentionStartSeconds, until: oldestRead },
+      });
+
+      const later = new Date(now.getTime() + HOUR_SECONDS * 1000);
+      const laterRetentionStart = retentionStartSeconds + HOUR_SECONDS;
+      const second = await syncAt(later, times, first.result.cursor);
+      // The new events first, then the 201 still to read (the oldest one read again) in pages of 100.
+      expect(second.eventCalls.map((call) => [call.url.searchParams.get("created[gte]"), call.url.searchParams.get("created[lte]")])).toEqual([
+        [String(nowSeconds - 1_800), null],
+        ...Array.from({ length: 3 }, () => [String(laterRetentionStart), String(oldestRead)]),
+      ]);
+      // Everything from 13:00 UTC on 2026-10-11, the start of the 30 days kept then, was read.
+      expect(second.result.eventsCoveredFrom).toBe("2026-10-12");
+      expect(second.result.cursor).toBe(String(nowSeconds - 1_800));
+      expect(checkSyncResult(stripeAdapter, accountId, second.result, { now: later })).toEqual([]);
+      const read = new Set([...first.result.events, ...second.result.events].map((event) => event.dedupeKey));
+      expect(read.size).toBe(times.filter((created) => created >= laterRetentionStart).length);
+    });
+
+    it("is covered from the next whole day when the first one ages out while the read catches up (boundary)", async () => {
+      // First synced at 23:30 UTC, so the 30 days start at 23:30 on 2026-10-11.
+      const firstAt = new Date("2026-11-10T23:30:00Z");
+      const firstSeconds = firstAt.getTime() / 1000;
+      const times = Array.from({ length: 1_100 }, (_, index) => firstSeconds - (index + 1) * 2_000);
+      const first = await syncAt(firstAt, times, undefined);
+      expect(first.result.eventsCoveredFrom).toBeUndefined();
+      // An hour later 00:00 to 00:30 UTC on 2026-10-12 is no longer kept, so that day is not whole.
+      const second = await syncAt(new Date(firstAt.getTime() + HOUR_SECONDS * 1000), times, first.result.cursor);
+      expect(second.result.eventsCoveredFrom).toBe("2026-10-13");
+    });
   });
 
   describe("on an account's first sync (backfillFrom)", () => {

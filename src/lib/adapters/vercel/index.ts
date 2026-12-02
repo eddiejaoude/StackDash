@@ -624,11 +624,6 @@ function parseCursor(cursor: string | undefined, ctx: OAuthContext): Deployments
   return undefined;
 }
 
-function writeCursor(latest: number | undefined, backfill: DeploymentsCursor["backfill"]): string | undefined {
-  if (latest === undefined) return undefined;
-  return backfill === undefined ? String(latest) : JSON.stringify({ v: 2, latest, backfill });
-}
-
 type DeploymentRead = Readonly<{
   latestCreated: number | undefined;
   // The `until` the next page would have been read with when the pages ran out first; undefined
@@ -688,7 +683,7 @@ async function syncDeployments(scope: VercelScope, input: SyncInput, ctx: OAuthC
   const events = new Map<string, ActivityEvent>();
   const done = (latest: number | undefined, backfill: DeploymentsCursor["backfill"], coveredFrom?: string): DeploymentsSync => ({
     events: [...events.values()],
-    cursor: writeCursor(latest, backfill),
+    cursor: latest === undefined ? undefined : backfill === undefined ? String(latest) : JSON.stringify({ v: 2, latest, backfill }),
     coveredFrom,
   });
 
