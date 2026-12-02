@@ -170,6 +170,10 @@ describe("connect feedback", () => {
     );
   });
 
+  it("tells someone who does not own the GitHub account who can connect it (#753)", () => {
+    expect(connectErrorMessage("owner_required", "GitHub")).toContain("Ask an organization owner to connect it");
+  });
+
   it("never uses em or en dashes or exclamation marks in any message", () => {
     for (const code of connectErrorCodes) {
       expect(connectErrorMessage(code, "Vercel")).not.toMatch(/[\u2013\u2014!]/);
