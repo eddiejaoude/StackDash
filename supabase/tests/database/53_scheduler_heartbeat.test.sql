@@ -1,14 +1,16 @@
 -- The scheduler's heartbeat (20261202160000_scheduler_heartbeat.sql, #762): one row holding when
 -- the last job tick started and when the last one finished, written only by record_scheduler_tick
 -- and read with the service role. Each time only moves forward, so overlapping ticks and late
--- records never turn it back; a finish records its tick's start as well; a second row cannot
--- exist. Only the service role reaches the table and the function. The row is instance-wide, so
--- the file empties it first; the rollback at the end puts back whatever a tick had written.
+-- records never turn it back, and is stored no later than the database's clock, so a caller whose
+-- clock runs ahead cannot hold it in the future; a finish records its tick's start as well; a
+-- second row cannot exist. Only the service role reaches the table and the function. The row is
+-- instance-wide, so the file empties it first; the rollback at the end puts back whatever a tick
+-- had written.
 begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(26);
+select plan(29);
 
 -- ---------------------------------------------------------------------------
 -- Shape.
@@ -106,6 +108,33 @@ select throws_ok(
   $$ select public.record_scheduler_tick(null) $$,
   '22004', 'p_started_at is required',
   'a record without a start is refused');
+reset role;
+
+-- ---------------------------------------------------------------------------
+-- A caller whose clock runs ahead: each time is stored no later than the database's clock, now(),
+-- which stays the same for the whole of this file's transaction.
+-- ---------------------------------------------------------------------------
+delete from public.scheduler_heartbeat;
+set local role service_role;
+select public.record_scheduler_tick(now() + interval '1 hour');
+select results_eq(
+  $$ select last_tick_started_at, last_tick_finished_at from public.scheduler_heartbeat $$,
+  $$ values (now(), null::timestamptz) $$,
+  'a start stamped an hour ahead is stored at the database''s time, and a start alone still has no finish');
+reset role;
+
+-- A minute passes. now() cannot move inside this transaction, so the row moves a minute back.
+update public.scheduler_heartbeat set last_tick_started_at = last_tick_started_at - interval '1 minute';
+set local role service_role;
+select public.record_scheduler_tick(now());
+select is((select last_tick_started_at from public.scheduler_heartbeat), now(),
+  'a minute later, the next start by a clock that is right moves it on');
+
+select public.record_scheduler_tick(now() + interval '1 hour', now() + interval '1 hour 5 seconds');
+select results_eq(
+  $$ select last_tick_started_at, last_tick_finished_at from public.scheduler_heartbeat $$,
+  $$ values (now(), now()) $$,
+  'a finish stamped an hour ahead is stored at the database''s time, and so is the start it carries');
 reset role;
 
 select throws_ok(

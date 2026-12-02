@@ -34,8 +34,12 @@ revoke all on table public.scheduler_heartbeat from anon, authenticated;
 -- Records a tick's start (no p_finished_at) or its finish, which carries the tick's start as well,
 -- so a tick whose start could not be recorded still shows once it finishes. Each time only ever
 -- moves forward: ticks overlap (a tick may run 120 seconds and pg_cron starts one every minute),
--- and a record that arrives late must not turn the heartbeat back. Security invoker: only the
--- service role may call it, and the service role already holds every privilege it uses.
+-- and a record that arrives late must not turn the heartbeat back. Both times come from the
+-- caller's clock, so each is stored no later than the database's own (now()): a time stamped by a
+-- clock running ahead would otherwise hold the heartbeat in the future, and the scheduler reading
+-- as running, until real time caught up with it, since no later record moves it back. Security
+-- invoker: only the service role may call it, and the service role already holds every privilege
+-- it uses.
 
 create function public.record_scheduler_tick(p_started_at timestamptz, p_finished_at timestamptz default null)
   returns void
@@ -51,8 +55,9 @@ begin
     raise exception 'p_finished_at must not be before p_started_at' using errcode = 'invalid_parameter_value';
   end if;
 
+  -- least() skips a null, so a start alone keeps no finish rather than gaining now() as one.
   insert into public.scheduler_heartbeat as h (id, last_tick_started_at, last_tick_finished_at)
-  values (true, p_started_at, p_finished_at)
+  values (true, least(p_started_at, now()), case when p_finished_at is not null then least(p_finished_at, now()) end)
   on conflict (id) do update
     set last_tick_started_at = greatest(h.last_tick_started_at, excluded.last_tick_started_at),
         last_tick_finished_at = greatest(h.last_tick_finished_at, excluded.last_tick_finished_at);
