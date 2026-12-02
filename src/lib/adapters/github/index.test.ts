@@ -367,9 +367,10 @@ describe("exchangeCode", () => {
   });
 
   it("rejects an installation id the user cannot access (boundary: spoofed callback param)", async () => {
-    const { ctx } = harness();
+    const { ctx, callsTo } = harness();
     const spoofed = { ...exchangeInput, callbackParams: { ...exchangeInput.callbackParams, installation_id: "999" } };
     await expect(githubAdapter.exchangeCode(spoofed, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    expect(callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`))).toHaveLength(1);
   });
 
   it.each<{ name: string; params: Record<string, string> }>([
@@ -413,13 +414,14 @@ describe("exchangeCode", () => {
   });
 
   it("rejects a suspended installation", async () => {
-    const { ctx } = harness({
+    const { ctx, callsTo } = harness({
       [`GET ${api("/user/installations")}`]: json({
         total_count: 1,
         installations: [{ ...installation, suspended_at: "2026-10-01T00:00:00Z" }],
       }),
     });
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(AuthRevokedError);
+    expect(callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`))).toHaveLength(1);
   });
 
   // Shaped like GitHub's "Get an organization membership for the authenticated user" example: its
@@ -442,9 +444,11 @@ describe("exchangeCode", () => {
     { name: "an outside collaborator", answer: json({ message: "Not Found" }, { status: 404 }) },
     // The login is asked and the id decides: an owner's answer about another organization does not count.
     { name: "the owner of an organization with another id", answer: json(membership("active", "admin", 8000000)) },
-  ])("refuses an organization installation to $name (boundary: not an active owner)", async ({ answer }) => {
-    const { ctx } = harness(membershipAnswer(answer));
+  ])("refuses an organization installation to $name and revokes the user token (boundary: not an active owner)", async ({ answer }) => {
+    const { ctx, callsTo } = harness(membershipAnswer(answer));
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    const revocations = callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`));
+    expect(revocations.map((call) => JSON.parse(call.body ?? "{}"))).toEqual([{ access_token: userToken.access_token }]);
   });
 
   it("refuses an organization installation when GitHub forbids the membership read, and logs it (boundary: 403)", async () => {
@@ -463,9 +467,10 @@ describe("exchangeCode", () => {
       error: RateLimitedError,
     },
     { name: "an outage", answer: json({ message: "Server Error" }, { status: 502 }), error: ProviderUnavailableError },
-  ])("does not read $name on the membership read as a refusal", async ({ answer, error }) => {
-    const { ctx } = harness(membershipAnswer(answer));
+  ])("does not read $name on the membership read as a refusal, and still revokes the user token", async ({ answer, error }) => {
+    const { ctx, callsTo } = harness(membershipAnswer(answer));
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(error);
+    expect(callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`))).toHaveLength(1);
   });
 
   it("refuses a personal installation to a GitHub user other than its account (boundary: personal mismatch)", async () => {

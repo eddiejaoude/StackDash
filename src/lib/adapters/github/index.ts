@@ -207,9 +207,11 @@ async function assertOwnsAccount(ctx: OAuthContext, userToken: Secret, installat
 }
 
 /**
- * Organizations do not need the user token after verification, so it is revoked
- * (`DELETE /applications/{client_id}/token`, 204 No Content). A failed revocation is logged and
- * not fatal: the token expires within 8 hours either way and StackDash never sends it again.
+ * The user token is revoked once the connect no longer needs it
+ * (`DELETE /applications/{client_id}/token`, 204 No Content): right after an organization's
+ * verification, and when verification refuses or fails, since nothing stores it then. A failed
+ * revocation is logged and not fatal: the token expires within 8 hours either way and StackDash
+ * never sends it again.
  */
 async function revokeUserToken(ctx: OAuthContext, userToken: Secret): Promise<void> {
   const endpoint = `${API_ORIGIN}/applications/${encodeURIComponent(ctx.client.clientId)}/token`;
@@ -229,6 +231,25 @@ async function revokeUserToken(ctx: OAuthContext, userToken: Secret): Promise<vo
     if (!response.ok) ctx.logger.warn("github.user_token_revoke_failed", { status: response.status });
   } catch (error) {
     ctx.logger.warn("github.user_token_revoke_failed", { reason: error instanceof Error ? error.name : "unknown" });
+  }
+}
+
+/**
+ * The installation behind the callback's `installation_id`, which arrived on the query string and
+ * can be spoofed: trusted only once the authorizing user can access it and owns its account, and
+ * while it is not suspended.
+ */
+async function verifyInstallation(ctx: OAuthContext, userToken: Secret, installationId: string): Promise<Installation> {
+  try {
+    const installation = await findUserInstallation(ctx, userToken, installationId);
+    if (installation === undefined) throw new InstallationOwnerRequiredError();
+    // Before the suspension check, so a refused user learns nothing about the installation.
+    await assertOwnsAccount(ctx, userToken, installation);
+    assertNotSuspended(installation);
+    return installation;
+  } catch (error) {
+    await revokeUserToken(ctx, userToken);
+    throw error;
   }
 }
 
@@ -451,14 +472,7 @@ export const githubAdapter: ProviderAdapter = {
       code_verifier: input.codeVerifier,
     });
     const userToken = new Secret(token.access_token);
-
-    // `installation_id` arrived on the query string and can be spoofed: it is trusted only if the
-    // authorizing user can access that installation and owns its account.
-    const installation = await findUserInstallation(ctx, userToken, installationId);
-    if (installation === undefined) throw new InstallationOwnerRequiredError();
-    // Before the suspension check, so a refused user learns nothing about the installation.
-    await assertOwnsAccount(ctx, userToken, installation);
-    assertNotSuspended(installation);
+    const installation = await verifyInstallation(ctx, userToken, installationId);
 
     const scopes = Object.entries(installation.permissions)
       .map(([permission, level]) => `${permission}:${level}`)
