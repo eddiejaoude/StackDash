@@ -370,7 +370,7 @@ Registering makes the adapter available to users, and it touches files across th
 | `src/lib/jobs/sync-connection.test.ts` | A sync runner case for the provider |
 | `e2e/<id>.spec.ts` | Connecting the simulated provider end to end |
 | `e2e/docs.spec.ts` | The provider page in the docs index, its card count, and its accessibility scan |
-| `docs/providers/<id>.md` | The provider page (see [Provider page template](#provider-page-template)) |
+| `docs/providers/<id>.md` | The provider page (see [Provider page template](#provider-page-template)). Its lead paragraph also leads the provider's integration page |
 | `src/lib/adapters/achievements.test.ts` | The provider's achievement ids in `CATALOG`, and the provider in its kind's shared ladder (deployment hosts, payments, signups) when it has one (see [Achievements](#achievements)) |
 | `docs/operations/oauth-apps.md` | The registration row, its section, and the number of registrations |
 | `docs/operations/deploy.md` | The environment variable rows |
@@ -395,6 +395,8 @@ Event categories, capabilities, projections, and daily totals need no list of th
 ## Provider page template
 
 Every provider has a page in `docs/providers/<id>.md`, published at `/docs/providers/<id>`. It is the record of what the adapter reads and why, and a reviewer checks the adapter against it. Copy this into the new page and fill in every section. The lead line is required: the docs build fails without a `Verification:` sentence, and a new adapter starts at `documentation only`.
+
+The lead paragraph under the lead line is read in more places than this page. It is the lead of the provider's integration page at `/integrations/<id>`, and its first sentence alone is the provider's card on `/integrations` and that integration page's meta description. So the first sentence starts "StackDash reads" (the docs tests require it) and stands on its own, and the paragraph carries no links or cross-references, because the integration page shows it as plain text.
 
 ````markdown
 # <Provider name>

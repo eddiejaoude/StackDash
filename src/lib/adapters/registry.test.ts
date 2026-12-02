@@ -10,6 +10,8 @@ import {
   declaredCapabilities,
   eventTypeName,
   getAdapter,
+  integrationSummaries,
+  integrationSummary,
   isProviderConfigured,
   isProviderSimulated,
   liveProviderSetup,
@@ -346,5 +348,37 @@ describe("buildAuthorizeUrl", () => {
       });
       expect(url.protocol, id).toBe("https:");
     }
+  });
+});
+
+describe("integration summaries", () => {
+  it("cover every live provider in catalog order and never the fake one, whatever the flags say", () => {
+    vi.stubEnv("STACKDASH_SIMULATE_PROVIDERS", "1");
+    vi.stubEnv("STACKDASH_ENABLE_FAKE_PROVIDER", "1");
+    expect(integrationSummaries().map((summary) => summary.id)).toEqual([...liveProviderIds]);
+  });
+
+  // A simulated twin asks for its own made-up scope and syncs every minute: a public page that read
+  // it would describe the simulator, not the provider.
+  it("read the live adapter while providers are simulated", () => {
+    vi.stubEnv("STACKDASH_SIMULATE_PROVIDERS", "1");
+    const vercel = integrationSummary("vercel");
+    expect(vercel?.permissions).toEqual(vercelAdapter.permissions);
+    expect(vercel?.pollIntervalSeconds).toBe(vercelAdapter.pollIntervalSeconds);
+    expect(vercel?.permissions).not.toEqual(simulatedAdapters.vercel.permissions);
+  });
+
+  it.each(["fake", "Vercel", "vercel/extra", "constructor", "__proto__", ""])("has none for %j, which is no live provider", (provider) => {
+    expect(integrationSummary(provider)).toBeNull();
+  });
+
+  it("say how events arrive: the app registration, a connection's own webhooks, or polling only", () => {
+    expect(integrationSummary("vercel")?.webhooks).toEqual({ kind: "app" });
+    expect(integrationSummary("railway")?.webhooks).toEqual({ kind: "none" });
+    const polar = integrationSummary("polar")?.webhooks;
+    expect(polar?.kind).toBe("connection");
+    expect(polar?.kind === "connection" ? polar.automatic?.extraPermissions.map((permission) => permission.scope) : null).toEqual([
+      "webhooks:write",
+    ]);
   });
 });

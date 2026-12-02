@@ -452,6 +452,7 @@ describe("which policy a path gets: next.config.ts's static one or the proxy's (
       ["/account/deleted", "/Account/deleted", "/account/messages/x", "/Account/Messages/x", "/account/messagesx", "/Sign-In/x", "/Unsubscribe/x"],
     ],
     ["the docs, the badges, and the API", ["/docs", "/Docs", "/docs/getting-started", "/badge/x", "/Badge/x", "/api/v1/projects"]],
+    ["the integration pages", ["/integrations", "/Integrations", "/integrations/vercel"]],
   ])("%s get next.config.ts's policy and the proxy does not run", async (_title, paths) => {
     for (const path of paths) {
       expect(proxyRuns(path), path).toBe(false);
@@ -459,13 +460,15 @@ describe("which policy a path gets: next.config.ts's static one or the proxy's (
     }
   });
 
-  it("gives a mis-cased docs path the static policy alone: the proxy runs there and sets none", async () => {
-    const path = "/docs/Providers/Vercel";
-
+  it.each([
+    ["a mis-cased docs path", "/docs/Providers/Vercel", "/docs/_"],
+    // A case-insensitive file system served the prerendered /integrations/vercel here with a 200.
+    ["a mis-cased integration page", "/integrations/Vercel", "/integrations/_"],
+  ])("gives %s the static policy alone: the proxy runs there and rewrites it to a 404", async (_title, path, target) => {
     const response = await proxy(request(path));
 
     expect(proxyRuns(path)).toBe(true);
-    expect(rewrittenTo(response)).toBe("/docs/_");
+    expect(rewrittenTo(response)).toBe(target);
     expect(response.headers.get("Content-Security-Policy")).toBeNull();
     expect(await configSendsPolicy(path)).toBe(true);
   });

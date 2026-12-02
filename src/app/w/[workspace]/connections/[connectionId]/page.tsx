@@ -17,6 +17,7 @@ import { AlertsOffer, type AlertsOfferProps } from "@/components/connections/ale
 import { ConnectionStatusBadge } from "@/components/connections/connection-status-badge";
 import { cooldownRemainingSeconds, syncCooldownNotice } from "@/components/connections/cooldown";
 import { FeedbackBanner } from "@/components/connections/feedback-banner";
+import { PermissionDetails } from "@/components/connections/permission-details";
 import { SimulatedBadge } from "@/components/connections/simulated-badge";
 import { WebhookSetupPanel, WebhookSourceList, type WebhookPanelView } from "@/components/connections/webhook-setup-panel";
 import { LockIcon } from "@/components/icons";
@@ -340,17 +341,7 @@ async function ConnectionContent({
               <ul className="mt-2 space-y-3">
                 {heldWriteAccess.map((permission) => (
                   <li key={permission.scope}>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <code className="font-mono text-xs">{permission.scope}</code>
-                      <span className="rounded-full border border-warning/50 px-2 py-0.5 text-xs font-medium text-warning">
-                        Full access
-                      </span>
-                    </div>
-                    <p className="mt-1 leading-6">{permission.description}</p>
-                    <p className="mt-1 leading-6 text-muted">
-                      <span className="font-medium text-foreground">Why full access: </span>
-                      {permission.fullAccessReason}
-                    </p>
+                    <PermissionDetails permission={permission} compact />
                   </li>
                 ))}
               </ul>

@@ -46,12 +46,24 @@ export type ConnectAlertOffer<Rule extends CoverageRule> = Readonly<{
 }>;
 
 /**
+ * What unusual day detection does, for the figures it watches ("spend or usage", "Vercel spend"):
+ * the connection page's offer and the public integration pages both say it in these words.
+ */
+export function unusualDayFlags(figures: string): string {
+  return `StackDash flags a day of ${figures} far above the ${ANOMALY_WINDOW_DAYS} days before it, once there are ${ANOMALY_MIN_HISTORY_DAYS} days to compare.`;
+}
+
+/**
  * What the offer says about unusual day detection while it is on, which needs no rule: every
  * provider reports usage or spend, the kinds it reads (`ANOMALY_KINDS`).
  */
-export const UNUSUAL_DAY_ON = `Unusual day detection is already on: StackDash flags a day of spend or usage far above the ${ANOMALY_WINDOW_DAYS} days before it, once there are ${ANOMALY_MIN_HISTORY_DAYS} days to compare.`;
+export const UNUSUAL_DAY_ON = `Unusual day detection is already on: ${unusualDayFlags("spend or usage")}`;
 
-const COVERING_KINDS: Readonly<Record<Exclude<OfferedRule, "none">, readonly AlertRuleKind[]>> = {
+/**
+ * The alert rules that watch a provider for each offered rule, which are also the rules a member
+ * can set on the figure: the public integration pages list them from here.
+ */
+export const COVERING_KINDS: Readonly<Record<Exclude<OfferedRule, "none">, readonly AlertRuleKind[]>> = {
   allowance: ["allowance_percent"],
   spend: ["spend_amount", "budget_percent"],
 };

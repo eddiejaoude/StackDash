@@ -5,7 +5,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { Wordmark } from "@/components/wordmark";
 import { isComingSoon } from "@/lib/env";
 import { legalLinks } from "@/lib/legal";
-import { docsLink, sectionLinks, signInLink, site } from "@/lib/site";
+import { docsLink, integrationsLink, sectionLinks, signInLink, site } from "@/lib/site";
 
 interface SiteFooterProps {
   /** "/" off the landing page, so the section anchors lead back to it. */
@@ -13,8 +13,8 @@ interface SiteFooterProps {
 }
 
 /**
- * Footer: the full section map, the docs and sign-in pages, the privacy policy and terms of use
- * where this instance names an operator, the repository, and one founder credit.
+ * Footer: the full section map, the docs, integration, and sign-in pages, the privacy policy and
+ * terms of use where this instance names an operator, the repository, and one founder credit.
  */
 export function SiteFooter({ anchorBase = "" }: SiteFooterProps) {
   // Off the landing page while the home page is the coming soon page (#683), the section anchors
@@ -49,7 +49,7 @@ export function SiteFooter({ anchorBase = "" }: SiteFooterProps) {
             </ul>
           )}
           <ul className="flex flex-col gap-y-2.5">
-            {[docsLink, signInLink, ...legalLinks()].map((link) => (
+            {[docsLink, integrationsLink, signInLink, ...legalLinks()].map((link) => (
               <li key={link.href}>
                 <Link
                   href={link.href}
