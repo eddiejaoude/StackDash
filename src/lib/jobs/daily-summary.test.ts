@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { backfillFrom } from "@/lib/adapters/backfill";
 import { balanceMetrics, digitaloceanAdapter, invoiceMetric, skuSpendMetrics } from "@/lib/adapters/digitalocean";
 import { fakeAdapter } from "@/lib/adapters/fake";
-import type { AdapterMetric } from "@/lib/adapters/metrics";
+import { validateAdapterMetrics, type AdapterMetric } from "@/lib/adapters/metrics";
 import { billingMetrics as postHogBillingMetrics } from "@/lib/adapters/posthog";
 import { BillingResponseSchema } from "@/lib/adapters/posthog/schemas";
 import { billingMetrics as railwayBillingMetrics } from "@/lib/adapters/railway";
@@ -242,6 +243,55 @@ describe("daily summary (#64)", () => {
       const live = await lines(false);
       expect(live).toContain("Example provider: Spending on track for $30.75 by 2026-11-30 (estimate by StackDash)");
       expect(await lines(true)).toBe(live);
+    });
+
+    it.each([
+      { name: "the instant the day ends (boundary)", readAt: "2026-11-06T00:00:00.000Z" },
+      { name: "a minute after midnight", readAt: "2026-11-06T00:01:00.000Z" },
+    ])("never reads a first sync's past day as the day's month to date, read $name (#727)", async ({ readAt }) => {
+      // An account first read on 2026-11-06, before the summary of 2026-11-05 ran: what its sync
+      // returns, live month to date readings and what each running total gained on each day of
+      // the month before, through the sync's own validation and `toSnapshotRow`.
+      const retrievedAt = new Date(readAt);
+      const monthToDate = { type: "period", start: new Date("2026-11-01T00:00:00.000Z"), end: new Date("2026-11-07T00:00:00.000Z") } as const;
+      const common = { externalAccountId: "fake-acct-1", retrievedAt, provenance: { source: "provider_api" } } as const;
+      const spend = { ...common, kind: "verified_spend", metricKey: "fake.spend.month", label: "Spend this month", currency: "USD" } as const;
+      const requests = { ...common, kind: "usage", metricKey: "fake.requests.month", label: "Requests this month", unit: "requests" } as const;
+      const pastDays = ["2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"].flatMap((date): AdapterMetric[] => {
+        const timeframe = { type: "period", start: new Date(`${date}T00:00:00.000Z`), end: new Date(`${addUtcDays(date, 1)}T00:00:00.000Z`) } as const;
+        return [
+          { ...spend, amountMinor: 123, timeframe, forDate: date },
+          { ...requests, value: 1200, timeframe, forDate: date },
+        ];
+      });
+      const batch = validateAdapterMetrics(
+        "fake",
+        [
+          { ...spend, amountMinor: 738, timeframe: monthToDate },
+          { ...requests, value: 7200, timeframe: monthToDate, resetsAt: new Date("2026-12-01T00:00:00.000Z") },
+          ...pastDays,
+        ],
+        { backfillFrom: backfillFrom(retrievedAt) },
+      );
+      if (!batch.ok) throw new Error(`not a valid first sync: ${JSON.stringify(batch.issues)}`);
+
+      const { store, deps } = setup("2026-11-06T00:05:00.000Z");
+      const fake = store.addConnection({ workspace_id: WORKSPACE_ID, provider: "fake", status: "needs_attention" });
+      store.snapshots.push(
+        ...batch.items.map((metric) => ({
+          id: crypto.randomUUID(),
+          ...toSnapshotRow(metric, { id: fake.id, workspace_id: WORKSPACE_ID }, { id: ACCOUNT }),
+        })),
+      );
+      expect(store.snapshots.filter((row) => row.snapshot_date === "2026-11-05").map((row) => row.metric_key)).toEqual([
+        "fake.spend.month",
+        "fake.requests.month",
+      ]);
+
+      await runTick(deps);
+      // One day's $1.23 and 1,200 requests are not the month to date, and no reading was live on
+      // 2026-11-05, so the summary says so.
+      expect(summaries(store)[0]?.body?.split("\n")).toEqual(["Example provider: Spending unavailable", "Example provider: Usage unavailable"]);
     });
 
     it("says why there is no projection with fewer than 3 days of data", async () => {
