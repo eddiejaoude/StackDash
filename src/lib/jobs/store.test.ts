@@ -729,7 +729,7 @@ describe("createSupabaseJobStore clearSyncCursors (#735)", () => {
 
 describe("createSupabaseJobStore account order and round of reads (#760)", () => {
   const CONNECTION_ID = uuid(76001, 1);
-  type Times = Partial<Record<"created_at" | "last_synced_at" | "last_sync_started_at", string | null>>;
+  type Times = Partial<Record<"created_at" | "last_synced_at" | "last_sync_started_at" | "not_covered_since", string | null>>;
   const account = (index: number, times: Times = {}, scope: Readonly<{ included?: boolean; connectionId?: string }> = {}): Row => ({
     id: uuid(76002, index),
     workspace_id: WORKSPACE_ID,
@@ -801,5 +801,19 @@ describe("createSupabaseJobStore account order and round of reads (#760)", () =>
     const { store } = storeOver(rows, "external_accounts");
 
     expect(await store.accountRound(KEY)).toEqual(round);
+  });
+
+  it("leaves an account its grant does not cover out of the list and the round (#761, boundary: not covered)", async () => {
+    const { store } = storeOver(
+      [
+        account(1, { last_sync_started_at: "2026-12-02T10:00:00.000Z", last_synced_at: "2026-12-02T10:00:05.000Z" }),
+        // Never read since a reconnect dropped it: it would be first in line and hold the round back.
+        account(2, { not_covered_since: "2026-12-02T09:00:00.000Z" }),
+      ],
+      "external_accounts",
+    );
+
+    expect((await store.listIncludedAccounts(KEY)).map((row) => row.external_id)).toEqual(["acct-1"]);
+    expect(await store.accountRound(KEY)).toEqual({ readSince: "2026-12-02T10:00:05.000Z", unstarted: false });
   });
 });

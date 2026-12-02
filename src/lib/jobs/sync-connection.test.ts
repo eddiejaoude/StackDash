@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import {
+  AccountNotCoveredError,
+  AuthRevokedError,
+  PermissionMissingError,
+  ProviderUnavailableError,
+  RateLimitedError,
+} from "@/lib/adapters/errors";
 import { fakeAdapter, type FakeMode } from "@/lib/adapters/fake";
 import { gitlabAdapter } from "@/lib/adapters/gitlab";
 import type { AdapterMetric } from "@/lib/adapters/metrics";
@@ -1439,19 +1446,31 @@ describe("sync job: the tick's time limit (#760)", () => {
     expect(harness.connection().last_synced_at).toBe(harness.now().toISOString());
   });
 
-  it("reads the other accounts on the next run when the first account's read fails every time (#760: an account that never completes holds up no other)", async () => {
+  it("reads the other accounts in the same run when one account's read fails every time (#760, #761: an account that never completes holds up no other)", async () => {
     const harness = timeLimitSetup(3, () => 1_000, { failing: "acct-001" });
 
-    // The failure fails the job, which is retried with backoff: 30 s at the pinned jitter.
-    expect((await harness.run()).ids).toEqual(["acct-001"]);
-    harness.advance(60_000);
-    expect((await harness.tick()).ids).toEqual(["acct-002", "acct-003", "acct-001"]);
-
+    // The failure is the account's own (#761): recorded on it, and the sync goes on and succeeds.
+    const first = await harness.run();
+    expect(first.ids).toEqual(["acct-001", "acct-002", "acct-003"]);
+    expect(first.job?.status).toBe("succeeded");
     expect(harness.accountOf("acct-002").last_synced_at).not.toBeNull();
     expect(harness.accountOf("acct-003").last_synced_at).not.toBeNull();
-    // Started on both runs and read on neither.
-    expect(harness.accountOf("acct-001").last_synced_at).toBeNull();
+    // Started and never read, with the failure on record under its reference.
+    expect(harness.accountOf("acct-001")).toMatchObject({ last_synced_at: null, last_error_code: "internal_error", last_error_reference: "REF-TEST0000" });
     expect(harness.accountOf("acct-001").last_sync_started_at).not.toBeNull();
+  });
+
+  it("counts a failed account's time toward the longest account, so the sync still ends inside the deadline (#761, boundary: a failure as slow as a timeout)", async () => {
+    // acct-001 fails after 50 s, as a read that times out does. acct-002 starts with 55 s left and
+    // takes 10 s. acct-003 would start with 45 s left, less than the 50 s the failure took, so it
+    // waits for the next run.
+    const harness = timeLimitSetup(3, (id) => (id === "acct-001" ? 50_000 : 10_000), { failing: "acct-001" });
+
+    const first = await harness.run();
+
+    expect(first.ids).toEqual(["acct-001", "acct-002"]);
+    expect(first.job?.status).toBe("succeeded");
+    expect(harness.accountOf("acct-003").last_sync_started_at).toBeNull();
   });
 
   it("moves the connection's last synced time to now only on a run that reads every account; a partial run sets the time since which every account has been read (#760)", async () => {
@@ -1601,5 +1620,187 @@ describe("sync job: a connection cut off by the tick (settleSyncOverrun, #760)",
     expect(outcome).toEqual({ status: "succeeded" });
     expect(connectionOf(harness).last_error_code).toBeNull();
     expect(harness.failureEvents()).toHaveLength(0);
+  });
+});
+
+describe("sync job: an account that cannot be read (#761)", () => {
+  function accountOf(harness: Harness, externalId: string) {
+    const row = harness.store.accounts.find((account) => account.external_id === externalId);
+    if (row === undefined) throw new Error(`no account ${externalId}`);
+    return row;
+  }
+
+  // The fake provider, recording each account it is asked to read in order. `failure` returns the
+  // error an account's read fails with, or undefined to read it as the fake provider does.
+  function recordingAdapter(failure: (externalAccountId: string) => Error | undefined = () => undefined) {
+    const reads: string[] = [];
+    const adapter: ProviderAdapter = {
+      ...fakeAdapter,
+      sync: (input, ctx) => {
+        reads.push(input.externalAccountId);
+        const error = failure(input.externalAccountId);
+        return error === undefined ? fakeAdapter.sync(input, ctx) : Promise.reject(error);
+      },
+    };
+    return { adapter, reads };
+  }
+
+  it("records the account that cannot be read with a reference and syncs the others (acceptance: the other accounts still sync)", async () => {
+    const harness = setup();
+    // The fake provider answers 404 for an account it does not have, as a provider does for a
+    // deleted project: invalid_response.
+    harness.store.addAccount({ workspace_id: WORKSPACE_ID, connection_id: harness.connectionId, external_id: "fake-acct-deleted" });
+
+    await harness.tick();
+
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(harness.references).toHaveLength(1);
+    expect(accountOf(harness, "fake-acct-deleted")).toMatchObject({
+      last_error_code: "invalid_response",
+      last_error_reference: harness.references[0],
+      last_synced_at: null,
+      not_covered_since: null,
+    });
+    for (const externalId of ["fake-acct-1", "fake-acct-2"]) {
+      expect(accountOf(harness, externalId)).toMatchObject({ last_synced_at: "2026-10-14T10:00:00.000Z", last_error_code: null });
+    }
+    // 2 accounts x 5 metrics, one row per account, metric, and UTC day.
+    expect(harness.store.snapshots).toHaveLength(10);
+    const connection = connectionOf(harness);
+    expect(connection).toMatchObject({ status: "active", consecutive_failures: 0, last_error_code: null, last_error_reference: null });
+    expect(harness.failureEvents()).toHaveLength(0);
+    // Not synced as of any time while one included account has never been read (#760), and due a
+    // poll interval out rather than at once: every account was started.
+    expect(connection.last_synced_at).toBeNull();
+    expect(connection.next_sync_at).toBe("2026-10-14T11:00:00.000Z");
+  });
+
+  it("clears an account's failure once a read of it completes (boundary: recovered account)", async () => {
+    let down = true;
+    const { adapter } = recordingAdapter((externalAccountId) =>
+      down && externalAccountId === "fake-acct-2" ? new ProviderUnavailableError("down for one account") : undefined,
+    );
+    const harness = setup({ adapter });
+    await harness.tick();
+    expect(accountOf(harness, "fake-acct-2")).toMatchObject({ last_error_code: "provider_unavailable", last_error_reference: harness.references[0] });
+
+    down = false;
+    harness.advance(3_600_000);
+    await harness.tick();
+
+    expect(accountOf(harness, "fake-acct-2")).toMatchObject({
+      last_error_code: null,
+      last_error_reference: null,
+      last_synced_at: harness.now().toISOString(),
+    });
+    expect(connectionOf(harness).last_synced_at).toBe(harness.now().toISOString());
+  });
+
+  it("fails the connection with the first account's error when every account's read fails, each failure on record (boundary: every account failed)", async () => {
+    const harness = setup({ mode: "unavailable", random: 0 });
+
+    await harness.tick();
+
+    const job = lastSyncJob(harness);
+    expect(job).toMatchObject({ status: "queued", attempts: 1, error_code: "provider_unavailable" });
+    expect(harness.references).toHaveLength(3);
+    const [first, second, connectionReference] = harness.references;
+    expect(accountOf(harness, "fake-acct-1")).toMatchObject({ last_error_code: "provider_unavailable", last_error_reference: first });
+    expect(accountOf(harness, "fake-acct-2")).toMatchObject({ last_error_code: "provider_unavailable", last_error_reference: second });
+    expect(connectionOf(harness)).toMatchObject({
+      status: "active",
+      consecutive_failures: 1,
+      last_error_code: "provider_unavailable",
+      last_error_reference: connectionReference,
+    });
+    expect(job.error_reference).toBe(connectionReference);
+  });
+
+  it.each([
+    { name: "a revoked credential", error: () => new AuthRevokedError("revoked"), status: "needs_attention", errorCode: "auth_revoked" },
+    {
+      name: "a missing permission",
+      error: () => new PermissionMissingError("refused", ["usage:read"]),
+      status: "needs_attention",
+      errorCode: "permission_missing",
+    },
+    { name: "a rate limit", error: () => new RateLimitedError("slow down", 1000), status: "active", errorCode: "rate_limited" },
+  ])("stops at $name, which is the whole connection's, reading and marking no other account (boundary: connection-wide error)", async ({ error, status, errorCode }) => {
+    const { adapter, reads } = recordingAdapter(() => error());
+    const harness = setup({ adapter });
+
+    await harness.tick();
+
+    expect(reads).toEqual(["fake-acct-1"]);
+    expect(connectionOf(harness)).toMatchObject({ status, last_error_code: errorCode });
+    expect(harness.store.accounts.map((account) => account.last_error_code)).toEqual([null, null]);
+  });
+
+  it("marks an account the adapter says the credential does not cover and never asks for it again (acceptance: not retried as internal_error)", async () => {
+    const { adapter, reads } = recordingAdapter((externalAccountId) =>
+      externalAccountId === "fake-acct-2" ? new AccountNotCoveredError("another team's account") : undefined,
+    );
+    const harness = setup({ adapter });
+
+    await harness.tick();
+
+    expect(lastSyncJob(harness).status).toBe("succeeded");
+    expect(accountOf(harness, "fake-acct-2")).toMatchObject({
+      not_covered_since: "2026-10-14T10:00:00.000Z",
+      last_error_code: "account_not_covered",
+      last_error_reference: harness.references[0],
+    });
+    // Every account the grant covers was read: synced as of now, and due a poll interval out.
+    expect(connectionOf(harness)).toMatchObject({
+      status: "active",
+      consecutive_failures: 0,
+      last_synced_at: "2026-10-14T10:00:00.000Z",
+      next_sync_at: "2026-10-14T11:00:00.000Z",
+    });
+
+    harness.advance(3_600_000);
+    await harness.tick();
+
+    expect(reads).toEqual(["fake-acct-1", "fake-acct-2", "fake-acct-1"]);
+    expect(connectionOf(harness).last_synced_at).toBe(harness.now().toISOString());
+  });
+
+  it("skips an account a reconnect left not covered, and reads it again once a grant covers it (acceptance: after a reconnect, an account the grant no longer lists is skipped)", async () => {
+    const { adapter, reads } = recordingAdapter();
+    const harness = setup({ adapter });
+    // As mark_accounts_not_covered leaves an account the reconnect's grant did not list.
+    accountOf(harness, "fake-acct-2").not_covered_since = "2026-10-14T09:30:00.000Z";
+
+    await harness.tick();
+
+    expect(reads).toEqual(["fake-acct-1"]);
+    // Skipped, it neither fails the sync nor holds back the connection's last sync.
+    expect(connectionOf(harness)).toMatchObject({ status: "active", last_synced_at: "2026-10-14T10:00:00.000Z" });
+    expect(accountOf(harness, "fake-acct-2")).toMatchObject({ last_sync_started_at: null, last_error_code: null });
+
+    // A later reconnect whose grant lists it again clears the mark (completeConnection).
+    accountOf(harness, "fake-acct-2").not_covered_since = null;
+    harness.advance(3_600_000);
+    await harness.tick();
+
+    expect(reads).toEqual(["fake-acct-1", "fake-acct-2", "fake-acct-1"]);
+  });
+
+  it("writes the connection when every account it started was found not covered, ending its failure episode (boundary: nothing read)", async () => {
+    const { adapter } = recordingAdapter(() => new AccountNotCoveredError("another account's grant"));
+    const harness = setup({ adapter, accounts: 1 });
+    Object.assign(connectionOf(harness), { status: "failed", consecutive_failures: 5, last_error_code: "internal_error", last_error_reference: "REF-EARLIER" });
+
+    const outcome = await runSyncJob(claimedSync(harness, 1), harness.deps);
+
+    expect(outcome).toEqual({ status: "succeeded" });
+    // Nothing is left to read until a reconnect covers the account again.
+    expect(connectionOf(harness)).toMatchObject({
+      status: "active",
+      consecutive_failures: 0,
+      last_error_code: null,
+      last_synced_at: "2026-10-14T10:00:00.000Z",
+    });
+    expect(accountOf(harness, "fake-acct-1").not_covered_since).toBe("2026-10-14T10:00:00.000Z");
   });
 });

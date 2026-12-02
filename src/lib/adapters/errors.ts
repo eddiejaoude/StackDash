@@ -8,6 +8,7 @@ export const adapterErrorCodes = [
   "provider_unavailable",
   "invalid_response",
   "timeout",
+  "account_not_covered",
 ] as const;
 
 export type AdapterErrorCode = (typeof adapterErrorCodes)[number];
@@ -73,6 +74,17 @@ export class InvalidResponseError extends AdapterError {
 
 export class AdapterTimeoutError extends AdapterError {
   override readonly code = "timeout";
+}
+
+/**
+ * The sync was handed an external account the credential does not cover (#761): the grant is for
+ * another account, as after a reconnect that granted another team, installation, or account. Thrown
+ * before any request about the account, so nothing is read for it. The sync job marks the account
+ * not covered and skips it until a reconnect lists it again, and goes on with the connection's
+ * other accounts: retrying cannot help, since the credential stays the same until the grant does.
+ */
+export class AccountNotCoveredError extends AdapterError {
+  override readonly code = "account_not_covered";
 }
 
 /**

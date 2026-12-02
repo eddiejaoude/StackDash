@@ -157,6 +157,9 @@ export class MemoryJobStore implements JobStore {
       first_synced_at: null,
       last_synced_at: null,
       last_sync_started_at: null,
+      last_error_code: null,
+      last_error_reference: null,
+      not_covered_since: null,
       events_covered_from: null,
       events_history_legacy: false,
       created_at: this.#nowIso(),
@@ -391,14 +394,20 @@ export class MemoryJobStore implements JobStore {
     };
   }
 
-  async listIncludedAccounts({ workspaceId, connectionId }: ConnectionKey) {
+  // The accounts a sync reads: included, and covered by the connection's grant (#761).
+  #readableAccounts({ workspaceId, connectionId }: ConnectionKey): MemoryAccount[] {
+    return this.accounts.filter(
+      (row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included && row.not_covered_since === null,
+    );
+  }
+
+  async listIncludedAccounts(key: ConnectionKey) {
     // The sort is stable, so accounts tied on their last start keep the order they were added in,
     // as created_at orders them in the database.
-    return this.accounts
-      .filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included)
+    return this.#readableAccounts(key)
       .sort(byLastStarted)
       .slice(0, SYNC_ACCOUNT_LIMIT)
-      .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at }) => ({
+      .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at, last_error_code }) => ({
         id,
         external_id,
         display_name,
@@ -406,16 +415,17 @@ export class MemoryJobStore implements JobStore {
         first_synced_at,
         events_covered_from,
         last_sync_started_at,
+        last_error_code,
       }));
   }
 
-  async accountRound({ workspaceId, connectionId }: ConnectionKey): Promise<AccountRound> {
-    const included = this.accounts.filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included);
-    const reads = included.flatMap((row) => (row.last_synced_at === null ? [] : [row.last_synced_at]));
+  async accountRound(key: ConnectionKey): Promise<AccountRound> {
+    const readable = this.#readableAccounts(key);
+    const reads = readable.flatMap((row) => (row.last_synced_at === null ? [] : [row.last_synced_at]));
     return {
       // ISO strings, so the first in order is the earliest; one account never read makes it null.
-      readSince: reads.length < included.length ? null : (reads.toSorted()[0] ?? null),
-      unstarted: included.some((row) => row.last_sync_started_at === null),
+      readSince: reads.length < readable.length ? null : (reads.toSorted()[0] ?? null),
+      unstarted: readable.some((row) => row.last_sync_started_at === null),
     };
   }
 
