@@ -35,6 +35,7 @@ import {
   chargeCategories,
   deploymentWebhookTypes,
   DeploymentsPageSchema,
+  InstallationTokenSchema,
   TeamSchema,
   TokenResponseSchema,
   UNINSTALL_WEBHOOK_TYPE,
@@ -46,8 +47,11 @@ import {
 
 /**
  * Vercel adapter (adapter pattern over the Vercel REST API), per docs/providers/vercel.md.
- * Connects through a Vercel Integration: install URL with `state` only (no PKCE), a long-lived
- * token with no refresh and no revocation endpoint. Disconnect is handled by the app.
+ * Connects through a Vercel Integration: install URL with `state` only (no PKCE), and no
+ * revocation endpoint, so disconnect is handled by the app. Access tokens expire within an hour and
+ * are renewed with the client credentials grant and the installation id (`installationToken`); a
+ * long-lived token, from an integration created before Vercel issued short-lived ones, is kept and
+ * never renewed (#757).
  *
  * Calls only list endpoints. Never call `GET /v9/projects/{idOrName}` or any environment
  * variable endpoint: the project detail response carries environment variable records.
@@ -206,6 +210,91 @@ function apiUrl(path: string, scope: VercelScope, params: Record<string, string>
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   if (scope.teamId !== undefined) url.searchParams.set("teamId", scope.teamId);
   return url;
+}
+
+/**
+ * One request to the token endpoint: the code exchange, or a client credentials request. Vercel
+ * refuses one with `{ "error": { "code", "message" } }` (Migrating to Short-Lived Access Tokens,
+ * "Handle token request errors", checked 2026-12-02). Only `invalid_grant` (the installation does
+ * not exist, is not this integration's, or is disabled or removed, which Vercel says to treat as an
+ * uninstall) becomes auth revoked and asks the user to reconnect. `invalid_client` (a wrong client
+ * id or secret, or a disabled or deleted integration) is this instance's configuration, not the
+ * user's grant: it stays an invalid response, logged and retried, even as a `401`, which `fetchJson`
+ * alone would call auth revoked. Any other `400` is an invalid response too; `fetchJson` maps a `429`
+ * to a rate limit and a `5xx` to an outage.
+ */
+async function requestToken<T>(ctx: OAuthContext, form: Readonly<Record<string, string>>, schema: z.ZodType<T>): Promise<T> {
+  let errorCode: string | undefined;
+  const capturingFetch: FetchLike = async (input, init) => {
+    const response = await ctx.fetch(input, init);
+    if (response.status === 400 || response.status === 401) errorCode = await readApiErrorCode(response.clone());
+    return response;
+  };
+  try {
+    return await fetchJson(
+      { ...ctx, fetch: capturingFetch },
+      TOKEN_URL,
+      { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(form) },
+      schema,
+    );
+  } catch (error) {
+    if (error instanceof InvalidResponseError && error.status === 400 && errorCode === "invalid_grant") {
+      throw new AuthRevokedError("Vercel no longer recognizes the installation (invalid_grant); reconnect Vercel", {
+        cause: error,
+        status: 400,
+        endpoint: TOKEN_URL,
+      });
+    }
+    if (error instanceof AuthRevokedError && error.status === 401 && errorCode === "invalid_client") {
+      throw new InvalidResponseError("Vercel rejected this instance's integration credentials (invalid_client)", {
+        cause: error,
+        status: 401,
+        endpoint: TOKEN_URL,
+      });
+    }
+    throw error;
+  }
+}
+
+/**
+ * A short-lived token for the installation `configurationId` (the code exchange's
+ * `installation_id`), requested with the client credentials grant (Migrating to Short-Lived Access
+ * Tokens, "Request a short-lived token", checked 2026-12-02). The client id and secret go in the
+ * form body, as the code exchange sends them: Vercel takes them there or in HTTP Basic, never both.
+ * No `scope`, which Vercel refuses: the token keeps the scopes the installation approved, so the
+ * grant's scopes and metadata carry over. Vercel issues no refresh token; renewing is this same
+ * request again.
+ */
+async function installationToken(
+  ctx: OAuthContext,
+  configurationId: string,
+  grant: Pick<OAuthCredential, "scopes" | "metadata">,
+): Promise<OAuthCredential> {
+  const token = await requestToken(
+    ctx,
+    {
+      grant_type: "client_credentials",
+      client_id: ctx.client.clientId,
+      client_secret: ctx.client.clientSecret.reveal(),
+      installation_id: configurationId,
+    },
+    InstallationTokenSchema,
+  );
+  if (token.token_type.toLowerCase() !== "bearer") {
+    throw new InvalidResponseError("Vercel returned a token type other than Bearer", { endpoint: TOKEN_URL });
+  }
+  // A token for another installation would read another account's data into this connection.
+  if (token.installation_id !== configurationId) {
+    throw new InvalidResponseError("Vercel returned a token for a different installation", { endpoint: TOKEN_URL });
+  }
+  return {
+    accessToken: new Secret(token.access_token),
+    // From `expires_in`: Vercel says not to assume every token lasts exactly an hour.
+    expiresAt: new Date(ctx.now().getTime() + token.expires_in * 1000),
+    scopes: grant.scopes,
+    tokenType: "Bearer",
+    ...(grant.metadata === undefined ? {} : { metadata: grant.metadata }),
+  };
 }
 
 /**
@@ -1067,18 +1156,13 @@ export const vercelAdapter: ProviderAdapter = {
   },
 
   async exchangeCode(input, ctx) {
-    const token = await fetchJson(
+    const token = await requestToken(
       ctx,
-      TOKEN_URL,
       {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_id: ctx.client.clientId,
-          client_secret: ctx.client.clientSecret.reveal(),
-          code: input.code,
-          redirect_uri: input.redirectUri,
-        }),
+        client_id: ctx.client.clientId,
+        client_secret: ctx.client.clientSecret.reveal(),
+        code: input.code,
+        redirect_uri: input.redirectUri,
       },
       TokenResponseSchema,
     );
@@ -1107,13 +1191,27 @@ export const vercelAdapter: ProviderAdapter = {
 
     // The token response lists no scopes, so the grant is recorded as the scopes the adapter
     // requests. An integration still registered with `project` grants that too; StackDash never
-    // uses it. No `expiresAt` and no refresh token: the token is long-lived.
-    return {
-      accessToken: new Secret(token.access_token),
-      scopes: [...scopes],
-      tokenType: "Bearer",
-      metadata,
-    };
+    // uses it.
+    const grant = { scopes: [...scopes], metadata };
+    if (token.expires_in === undefined) {
+      // A long-lived token, from an integration created before Vercel issued short-lived ones:
+      // stored as it is, with no `expiresAt`, so it is never renewed.
+      return { accessToken: new Secret(token.access_token), tokenType: "Bearer", ...grant };
+    }
+    // Vercel says not to use the token the code exchange returns, "including your first call after
+    // installation", but to request one with the client credentials grant (Building Integrations
+    // with Vercel REST API, "Use short-lived access tokens", checked 2026-12-02).
+    return installationToken(ctx, token.installation_id, grant);
+  },
+
+  /**
+   * A new short-lived token for the credential's installation. StackDash calls this through
+   * `refreshIfExpiring` (src/lib/connections/credential-refresh.ts) once the token is within 5
+   * minutes of `expiresAt`, under the connection's refresh lock, so one connection never renews
+   * twice at once. A long-lived token has no `expiresAt` and never comes here.
+   */
+  async refreshTokens(credential, ctx) {
+    return installationToken(ctx, readScope(credential).configurationId, credential);
   },
 
   async listAccounts(credential, ctx): Promise<ExternalAccount[]> {

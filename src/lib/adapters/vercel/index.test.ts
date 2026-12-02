@@ -12,6 +12,10 @@ import {
 } from "@/lib/dashboard/headline";
 import { ingestSyncResult, toEventRow, toSnapshotRow } from "@/lib/jobs/ingest";
 import { MemoryJobStore } from "@/lib/jobs/memory-store";
+import { runTick } from "@/lib/jobs/runner";
+import type { SyncDeps } from "@/lib/jobs/sync-connection";
+import type { Logger } from "@/lib/log/logger";
+import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 import { hmacHex } from "@/lib/webhooks/signature";
 import {
   AdapterTimeoutError,
@@ -44,8 +48,16 @@ import {
 // Every fixture below is from documentation, not recorded: the sample payloads on
 // docs/providers/vercel.md (Vercel REST API reference examples), trimmed, with synthetic ids and
 // amounts. Replace them with sanitized recordings from a Pro test team once one exists (#47).
-// - token-team.json / token-hobby.json: POST /v2/oauth/access_token, team and Hobby installs.
+// - token-team.json / token-hobby.json: POST /v2/oauth/access_token code exchanges, team and Hobby
+//   installs, as the documentation shows them: from an integration that issues long-lived tokens,
+//   with no `expires_in`.
+// - token-team-short-lived.json: the team's code exchange on an integration that issues short-lived
+//   tokens, which adds `expires_in` (Migrating to Short-Lived Access Tokens).
+// - token-client-credentials.json: the same endpoint's answer to the client credentials grant, the
+//   documentation's example with the team's ids; its `scope` is the example's and is never read.
+import tokenClientCredentials from "./fixtures/token-client-credentials.json";
 import tokenHobby from "./fixtures/token-hobby.json";
+import tokenTeamShortLived from "./fixtures/token-team-short-lived.json";
 import tokenTeam from "./fixtures/token-team.json";
 // - team.json: GET /v2/teams/{teamId}.
 import team from "./fixtures/team.json";
@@ -83,7 +95,7 @@ const EVENTS_FROM = backfillFrom(NOW);
 const EVENTS_SINCE = String(utcDayStartMs(EVENTS_FROM));
 
 type Call = { url: URL; init: RequestInit | undefined };
-type Route = (url: URL) => Response;
+type Route = (url: URL, init?: RequestInit) => Response;
 
 function emptyDeployments(): Response {
   return Response.json({ deployments: [], pagination: { count: 0, next: null, prev: null } });
@@ -134,10 +146,11 @@ function fakeVercel(overrides: Readonly<Record<string, Route>> = {}) {
     const url = new URL(input);
     calls.push({ url, init });
     const override = overrides[url.pathname];
-    if (override !== undefined) return override(url);
+    if (override !== undefined) return override(url, init);
     switch (url.pathname) {
       case "/v2/oauth/access_token":
-        return Response.json(tokenTeam);
+        // A code exchange from an integration that issues long-lived tokens, or a client credentials request.
+        return Response.json(formOf(init)["grant_type"] === "client_credentials" ? tokenClientCredentials : tokenTeam);
       case `/v2/teams/${TEAM_ID}`:
         return Response.json(team);
       case "/v7/deployments":
@@ -151,6 +164,25 @@ function fakeVercel(overrides: Readonly<Record<string, Route>> = {}) {
   const callsTo = (pathname: string) => calls.filter((call) => call.url.pathname === pathname);
   return { fetch, calls, callsTo };
 }
+
+/** The fields of a request's form-encoded body. */
+function formOf(init: RequestInit | undefined): Record<string, string> {
+  const body = init?.body;
+  if (!(body instanceof URLSearchParams)) throw new Error("expected a form body");
+  return Object.fromEntries(body.entries());
+}
+
+/** The token endpoint of an integration that issues short-lived tokens: its code exchange carries `expires_in`. */
+const shortLivedTokens: Route = (_url, init) =>
+  Response.json(formOf(init)["grant_type"] === "client_credentials" ? tokenClientCredentials : tokenTeamShortLived);
+
+/** What a client credentials request for the team's installation sends. */
+const renewalForm = {
+  grant_type: "client_credentials",
+  client_id: "oac_exampleClientId",
+  client_secret: "example-client-secret",
+  installation_id: CONFIGURATION_ID,
+};
 
 function makeCtx(fetch: FetchLike, extra: Record<string, Secret> = { integrationSlug: new Secret("stackdash-local") }) {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -231,9 +263,8 @@ const billingFailures = [
 ] as const satisfies readonly { name: string; failure: Failure; error: new (...args: never[]) => Error; status: number | undefined; code: string }[];
 
 describe("vercelAdapter declaration", () => {
-  it("polls hourly, declares no refresh or revoke, and discloses that deployment read includes build logs", () => {
+  it("polls hourly, declares no revoke, and discloses that deployment read includes build logs", () => {
     expect(vercelAdapter.pollIntervalSeconds).toBe(3600);
-    expect(vercelAdapter.refreshTokens).toBeUndefined();
     expect(vercelAdapter.revoke).toBeUndefined();
     expect(vercelAdapter.oauth.pkce).toBe(false);
     expect(vercelAdapter.oauth.extraEnv).toEqual({ integrationSlug: "VERCEL_INTEGRATION_SLUG" });
@@ -269,43 +300,61 @@ describe("vercelAdapter.buildAuthorizeUrl", () => {
   });
 });
 
-describe("vercelAdapter.exchangeCode", () => {
-  const callbackParams = {
-    code: "jMIukZ1DBCKXHje3X14BCkU0",
-    configurationId: CONFIGURATION_ID,
-    teamId: TEAM_ID,
-    state: "xyzABC123",
-    next: "https://vercel.com/acme",
-    source: "external",
-  };
-  const exchangeInput = {
-    code: "jMIukZ1DBCKXHje3X14BCkU0",
-    redirectUri: "https://stackdash.example/api/connections/vercel/callback",
-    callbackParams,
-  };
+const callbackParams = {
+  code: "jMIukZ1DBCKXHje3X14BCkU0",
+  configurationId: CONFIGURATION_ID,
+  teamId: TEAM_ID,
+  state: "xyzABC123",
+  next: "https://vercel.com/acme",
+  source: "external",
+};
+const exchangeInput = {
+  code: "jMIukZ1DBCKXHje3X14BCkU0",
+  redirectUri: "https://stackdash.example/api/connections/vercel/callback",
+  callbackParams,
+};
 
-  it("posts the form-encoded code and stores team and configuration ids as metadata", async () => {
+describe("vercelAdapter.exchangeCode", () => {
+  it("posts the code, then stores a client credentials token for the installation with its expiry, never the exchange's token", async () => {
+    const api = fakeVercel({ "/v2/oauth/access_token": shortLivedTokens });
+    const { ctx } = makeCtx(api.fetch);
+
+    const credential = await vercelAdapter.exchangeCode(exchangeInput, ctx);
+
+    const requests = api.callsTo("/v2/oauth/access_token");
+    expect(requests.map((call) => call.init?.method)).toEqual(["POST", "POST"]);
+    expect(requests.map((call) => formOf(call.init))).toEqual([
+      {
+        client_id: "oac_exampleClientId",
+        client_secret: "example-client-secret",
+        code: "jMIukZ1DBCKXHje3X14BCkU0",
+        redirect_uri: "https://stackdash.example/api/connections/vercel/callback",
+      },
+      renewalForm,
+    ]);
+    expect(credential.accessToken.reveal()).toBe(tokenClientCredentials.access_token);
+    expect(credential.expiresAt).toEqual(new Date(NOW.getTime() + tokenClientCredentials.expires_in * 1000));
+    expect(credential.refreshToken).toBeUndefined();
+    expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, userId: USER_ID, teamId: TEAM_ID });
+    expect(credential.tokenType).toBe("Bearer");
+    // The scopes the installation approved, never the token response's own `scope`.
+    expect(credential.scopes).toEqual(vercelAdapter.oauth.scopes);
+    expect(JSON.stringify(credential)).not.toContain(tokenClientCredentials.access_token);
+  });
+
+  it("keeps a long-lived token as the exchange returned it, with no expiry, when the response has no expires_in", async () => {
     const api = fakeVercel();
     const { ctx } = makeCtx(api.fetch);
 
     const credential = await vercelAdapter.exchangeCode(exchangeInput, ctx);
 
-    const [call] = api.callsTo("/v2/oauth/access_token");
-    expect(call?.init?.method).toBe("POST");
-    const body = call?.init?.body;
-    if (!(body instanceof URLSearchParams)) throw new Error("expected a form body");
-    expect(Object.fromEntries(body.entries())).toEqual({
-      client_id: "oac_exampleClientId",
-      client_secret: "example-client-secret",
-      code: "jMIukZ1DBCKXHje3X14BCkU0",
-      redirect_uri: "https://stackdash.example/api/connections/vercel/callback",
-    });
+    expect(api.callsTo("/v2/oauth/access_token")).toHaveLength(1);
     expect(credential.accessToken.reveal()).toBe(ACCESS_TOKEN);
+    expect(credential.expiresAt).toBeUndefined();
+    expect(credential.refreshToken).toBeUndefined();
     expect(credential.metadata).toEqual({ configurationId: CONFIGURATION_ID, userId: USER_ID, teamId: TEAM_ID });
     expect(credential.tokenType).toBe("Bearer");
     expect(credential.scopes).toEqual(vercelAdapter.oauth.scopes);
-    expect(credential.refreshToken).toBeUndefined();
-    expect(credential.expiresAt).toBeUndefined();
     expect(JSON.stringify(credential)).not.toContain(ACCESS_TOKEN);
   });
 
@@ -331,11 +380,13 @@ describe("vercelAdapter.exchangeCode", () => {
   it.each([
     { name: "callback configurationId differs from installation_id", params: { configurationId: "icfg_other" } },
     { name: "callback teamId differs from team_id", params: { teamId: "team_other" } },
-  ])("rejects a tampered callback: $name", async ({ params }) => {
-    const { ctx } = makeCtx(fakeVercel().fetch);
+  ])("rejects a tampered callback before any token is requested for it: $name", async ({ params }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": shortLivedTokens });
+    const { ctx } = makeCtx(api.fetch);
     await expect(
       vercelAdapter.exchangeCode({ ...exchangeInput, callbackParams: { ...callbackParams, ...params } }, ctx),
     ).rejects.toBeInstanceOf(InvalidResponseError);
+    expect(api.callsTo("/v2/oauth/access_token")).toHaveLength(1);
   });
 
   it("maps a token response schema mismatch (no access_token) to invalid_response", async () => {
@@ -344,6 +395,244 @@ describe("vercelAdapter.exchangeCode", () => {
     });
     const { ctx } = makeCtx(api.fetch);
     await expect(vercelAdapter.exchangeCode(exchangeInput, ctx)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("fails the connect when Vercel will not issue the installation a token (400 unauthorized_client)", async () => {
+    const api = fakeVercel({
+      "/v2/oauth/access_token": (url, init) =>
+        formOf(init)["grant_type"] === "client_credentials"
+          ? Response.json({ error: { code: "unauthorized_client", message: "Refused." } }, { status: 400 })
+          : shortLivedTokens(url, init),
+    });
+    await expect(vercelAdapter.exchangeCode(exchangeInput, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(InvalidResponseError);
+  });
+});
+
+describe("vercelAdapter.refreshTokens", () => {
+  // Within five minutes of expiry, where `refreshIfExpiring` renews it.
+  const expiring: OAuthCredential = { ...teamCredential, expiresAt: new Date(NOW.getTime() + 60_000) };
+
+  it("requests a token for the stored installation with the client credentials grant and keeps the grant", async () => {
+    // Half an hour, not the example's hour: the expiry comes from `expires_in`, never an assumed hour.
+    const api = fakeVercel({ "/v2/oauth/access_token": () => Response.json({ ...tokenClientCredentials, expires_in: 1800 }) });
+
+    const renewed = await vercelAdapter.refreshTokens?.(expiring, makeCtx(api.fetch).ctx);
+
+    const requests = api.callsTo("/v2/oauth/access_token");
+    // The client id and secret in the form only, never HTTP Basic as well, and no `scope`.
+    expect(requests.map((call) => formOf(call.init))).toEqual([renewalForm]);
+    expect(new Headers(requests[0]?.init?.headers).has("authorization")).toBe(false);
+    expect(renewed?.accessToken.reveal()).toBe(tokenClientCredentials.access_token);
+    expect(renewed?.expiresAt).toEqual(new Date(NOW.getTime() + 1800 * 1000));
+    expect(renewed?.refreshToken).toBeUndefined();
+    expect(renewed?.tokenType).toBe("Bearer");
+    expect(renewed?.scopes).toEqual(expiring.scopes);
+    expect(renewed?.metadata).toEqual(expiring.metadata);
+  });
+
+  it.each([
+    { name: "400 invalid_grant: the installation is removed, disabled, or not this integration's", status: 400, code: "invalid_grant", error: AuthRevokedError },
+    { name: "400 invalid_client: a wrong client secret, or the integration disabled or deleted", status: 400, code: "invalid_client", error: InvalidResponseError },
+    { name: "401 invalid_client, as Vercel answers a failed HTTP Basic login", status: 401, code: "invalid_client", error: InvalidResponseError },
+    { name: "400 unauthorized_client: the integration cannot use the grant", status: 400, code: "unauthorized_client", error: InvalidResponseError },
+    { name: "400 invalid_request", status: 400, code: "invalid_request", error: InvalidResponseError },
+    { name: "429 rate_limit_exceeded", status: 429, code: "rate_limit_exceeded", error: RateLimitedError },
+    { name: "503 with no body", status: 503, code: undefined, error: ProviderUnavailableError },
+  ])("maps a refused renewal to its error: $name", async ({ status, code, error }) => {
+    const refusal = code === undefined ? new Response(null, { status }) : Response.json({ error: { code, message: "Refused." } }, { status });
+    const api = fakeVercel({ "/v2/oauth/access_token": () => refusal });
+    await expect(vercelAdapter.refreshTokens?.(expiring, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(error);
+  });
+
+  it.each([
+    { name: "a token for another installation", body: { ...tokenClientCredentials, installation_id: "icfg_other" } },
+    { name: "no expires_in", body: { ...tokenClientCredentials, expires_in: undefined } },
+    { name: "a token type other than Bearer", body: { ...tokenClientCredentials, token_type: "mac" } },
+  ])("refuses a renewal answered with $name (boundary)", async ({ body }) => {
+    const api = fakeVercel({ "/v2/oauth/access_token": () => Response.json(body) });
+    await expect(vercelAdapter.refreshTokens?.(expiring, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(InvalidResponseError);
+  });
+
+  it("asks for a reconnect without calling Vercel when the credential has no installation id", async () => {
+    const api = fakeVercel();
+    const withoutInstallation: OAuthCredential = { ...expiring, metadata: { userId: USER_ID, teamId: TEAM_ID } };
+    await expect(vercelAdapter.refreshTokens?.(withoutInstallation, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(AuthRevokedError);
+    expect(api.calls).toHaveLength(0);
+  });
+});
+
+describe("vercelAdapter tokens through the sync job (#757)", () => {
+  const WORKSPACE_ID = "11111111-1111-4111-8111-111111111111";
+  const MINUTE_MS = 60_000;
+  const silent: Logger = { info: () => {}, warn: () => {}, error: () => {} };
+
+  /**
+   * A Vercel team connected at NOW through `exchangeCode`, the code exchange answered with
+   * `exchange`, and stored as the callback stores it; `tickAt` runs the job tick at a later time, a
+   * due sync of the connection included. Like Vercel, the fake refuses a token once its
+   * `expires_in` has run out (401), which is how polling stopped an hour after connecting. Each
+   * client credentials request gets a new token, or the refusal `refuseRenewals` sets, and
+   * `lockHeld` records for each whether the connection's refresh lock was held while Vercel was
+   * asked.
+   */
+  async function connectTeam(exchange: Readonly<{ access_token: string; expires_in?: number }>) {
+    let clock = NOW;
+    const now = () => clock;
+    const store = new MemoryJobStore(now);
+    const expiresAt = new Map<string, number>();
+    const lockHeld: boolean[] = [];
+    let issued = 0;
+    let refusal: Readonly<{ status: number; code: string }> | undefined;
+    const api = fakeVercel({
+      "/v2/oauth/access_token": (_url, init) => {
+        if (formOf(init)["grant_type"] !== "client_credentials") {
+          if (exchange.expires_in !== undefined) expiresAt.set(exchange.access_token, clock.getTime() + exchange.expires_in * 1000);
+          return Response.json(exchange);
+        }
+        lockHeld.push(store.refreshLocks.size > 0);
+        if (refusal !== undefined) return Response.json({ error: { code: refusal.code, message: "Refused." } }, { status: refusal.status });
+        issued += 1;
+        const accessToken = `test-installation-access-token-${issued}`;
+        expiresAt.set(accessToken, clock.getTime() + tokenClientCredentials.expires_in * 1000);
+        return Response.json({ ...tokenClientCredentials, access_token: accessToken });
+      },
+    });
+    const fetch: FetchLike = async (input, init) => {
+      const response = await api.fetch(input, init);
+      const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "");
+      const expiry = token === undefined ? undefined : expiresAt.get(token);
+      return expiry !== undefined && expiry <= clock.getTime() ? new Response(null, { status: 401 }) : response;
+    };
+    const { ctx } = makeCtx(fetch);
+    const credential = await vercelAdapter.exchangeCode(exchangeInput, ctx);
+    const connection = store.addConnection({
+      workspace_id: WORKSPACE_ID,
+      provider: "vercel",
+      display_name: "Vercel",
+      granted_scopes: [...credential.scopes],
+    });
+    store.addAccount({ workspace_id: WORKSPACE_ID, connection_id: connection.id, external_id: TEAM_ID });
+    store.credentials.set(connection.id, credential);
+    const deps: SyncDeps = {
+      store,
+      getAdapter: () => vercelAdapter,
+      loadOAuthClient: () => ctx.client,
+      createOAuthContext: (client) => ({ ...ctx, client, now }),
+      now,
+      random: () => 0.5,
+      logError: () => "REF-TEST",
+      log: silent,
+      evaluateAlerts: async () => {},
+      evaluateAchievements: async () => 0,
+      addMissingSourceWebhooks: async () => 0,
+      notifications: () => memoryNotificationDeps(),
+    };
+    return {
+      api,
+      store,
+      connection,
+      credential,
+      lockHeld,
+      refuseRenewals(status: number, code: string) {
+        refusal = { status, code };
+      },
+      /** Runs the job tick at `at` and returns the connection's latest sync job. */
+      async tickAt(at: Date) {
+        clock = at;
+        await runTick(deps);
+        const job = store.jobs.filter((row) => row.kind === "sync").at(-1);
+        if (job === undefined) throw new Error("No sync job ran");
+        return job;
+      },
+    };
+  }
+
+  /** The Authorization header of each Vercel API read in `calls`, token requests left out. */
+  function readTokens(calls: readonly Call[]): Set<string | null> {
+    return new Set(
+      calls
+        .filter((call) => call.url.pathname !== "/v2/oauth/access_token")
+        .map((call) => new Headers(call.init?.headers).get("authorization")),
+    );
+  }
+
+  it("syncs 61 minutes after connecting, after one renewal for the stored installation under the refresh lock", async () => {
+    const team = await connectTeam(tokenTeamShortLived);
+
+    // A first sync a minute after connecting, and the next 61 minutes after connecting, once the
+    // token connecting stored has expired.
+    expect(await team.tickAt(new Date(NOW.getTime() + MINUTE_MS))).toMatchObject({ status: "succeeded" });
+    const firstSyncCalls = team.api.calls.length;
+    const syncedAt = new Date(NOW.getTime() + 61 * MINUTE_MS);
+    expect(await team.tickAt(syncedAt)).toMatchObject({ status: "succeeded" });
+
+    // Connecting stored a token good for an hour, which the first sync used as it was.
+    expect(team.credential.expiresAt).toEqual(new Date(NOW.getTime() + HOUR_MS));
+    expect(readTokens(team.api.calls.slice(0, firstSyncCalls))).toEqual(new Set(["Bearer test-installation-access-token-1"]));
+    // The second renewed it once, for the installation connecting stored, while holding the
+    // connection's refresh lock (connecting asked before the connection existed), and saved the
+    // new token, good for an hour from then, before syncing with it.
+    const secondSync = team.api.calls.slice(firstSyncCalls);
+    const renewals = secondSync.filter((call) => call.url.pathname === "/v2/oauth/access_token");
+    expect(renewals.map((call) => formOf(call.init))).toEqual([renewalForm]);
+    expect(team.lockHeld).toEqual([false, true]);
+    const [renewed, ...more] = team.store.savedCredentials;
+    expect(more).toEqual([]);
+    expect(renewed?.accessToken.reveal()).toBe("test-installation-access-token-2");
+    expect(renewed?.expiresAt).toEqual(new Date(syncedAt.getTime() + HOUR_MS));
+    expect(renewed?.metadata).toEqual(team.credential.metadata);
+    expect(readTokens(secondSync)).toEqual(new Set(["Bearer test-installation-access-token-2"]));
+    expect(team.store.refreshLocks.size).toBe(0);
+    expect(team.connection).toMatchObject({ status: "active", consecutive_failures: 0, last_error_code: null });
+  });
+
+  it("keeps syncing with a long-lived token (no expires_in) and never renews it", async () => {
+    const team = await connectTeam(tokenTeam);
+    expect(team.credential.expiresAt).toBeUndefined();
+
+    for (const minutes of [1, 61]) {
+      expect(await team.tickAt(new Date(NOW.getTime() + minutes * MINUTE_MS))).toMatchObject({ status: "succeeded" });
+    }
+
+    // The code exchange was the only token request, and every read used its token.
+    expect(team.api.callsTo("/v2/oauth/access_token")).toHaveLength(1);
+    expect(team.store.savedCredentials).toEqual([]);
+    expect(readTokens(team.api.calls)).toEqual(new Set([`Bearer ${ACCESS_TOKEN}`]));
+  });
+
+  it.each([
+    {
+      name: "400 invalid_grant, the installation removed",
+      status: 400,
+      code: "invalid_grant",
+      job: { status: "failed", error_code: "auth_revoked" },
+      connection: { status: "needs_attention", last_error_code: "auth_revoked" },
+    },
+    {
+      name: "400 invalid_client, the integration disabled",
+      status: 400,
+      code: "invalid_client",
+      job: { status: "queued", error_code: "invalid_response" },
+      connection: { status: "active", last_error_code: "invalid_response" },
+    },
+    {
+      name: "401 invalid_client, a wrong client secret",
+      status: 401,
+      code: "invalid_client",
+      job: { status: "queued", error_code: "invalid_response" },
+      connection: { status: "active", last_error_code: "invalid_response" },
+    },
+  ])("asks for a reconnect only when Vercel refuses the renewal with invalid_grant: $name", async ({ status, code, job, connection }) => {
+    const team = await connectTeam(tokenTeamShortLived);
+    team.refuseRenewals(status, code);
+
+    expect(await team.tickAt(new Date(NOW.getTime() + 61 * MINUTE_MS))).toMatchObject(job);
+
+    expect(team.connection).toMatchObject(connection);
+    expect(team.store.savedCredentials).toEqual([]);
+    expect(team.store.refreshLocks.size).toBe(0);
+    // The expired token is never sent to Vercel.
+    expect(readTokens(team.api.calls)).toEqual(new Set());
   });
 });
 
