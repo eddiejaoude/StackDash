@@ -1185,6 +1185,28 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
     expect(logger.warn).toHaveBeenCalledWith(event, fields);
   });
 
+  it("states no past day when every past day is in this month and the month answers 404", async () => {
+    const api = fakeVercel({
+      "/v1/billing/charges": billing(MONTH_FROM, () => new Response(null, { status: 404 }), () => new Response(billingJsonl)),
+    });
+    const { ctx, logger } = makeCtx(api.fetch);
+    const backfillFrom = "2026-10-10";
+
+    const result = await vercelAdapter.sync({ ...teamSync, backfillFrom }, ctx);
+
+    expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { backfillFrom })).toEqual([]);
+    expect(api.callsTo("/v1/billing/charges")).toHaveLength(1);
+    expect(liveReadings(result.metrics)).toEqual({
+      "vercel.spend.usage": 0,
+      "vercel.spend.purchase": 0,
+      "vercel.spend.tax": 0,
+      "vercel.spend.total": 0,
+    });
+    expect(result.metrics.every((metric) => metric.forDate === undefined)).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith("vercel.billing.month_not_found", expect.objectContaining({ status: 404 }));
+    expect(logger.warn).not.toHaveBeenCalledWith("vercel.billing.backfill_not_found", expect.anything());
+  });
+
   it("fails the first sync, so it is retried with its backfill, when the request for earlier days fails (500)", async () => {
     const api = fakeVercel({
       "/v1/billing/charges": billing(MONTH_FROM, () => new Response(billingJsonl), () => new Response(null, { status: 500 })),

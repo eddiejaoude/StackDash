@@ -583,7 +583,8 @@ async function syncBilling(
   // A past day is stored once and never corrected, so a `404` reads as days of 0 only when the
   // other request answered 200: that answer shows the endpoint is enabled for the team, which
   // leaves "no costs" as the only meaning of the `404`. With the month a `404`, the past days
-  // need the request for the days before it to answer 200; otherwise no past day is stated.
+  // need the request for the days before it to answer 200; otherwise, or when no earlier request was
+  // needed because every past day is in this month, no past day is stated.
   if (!monthAnswered && !Array.isArray(earlier)) {
     if (earlier !== null && earlier !== undefined) {
       ctx.logger.warn("vercel.billing.backfill_not_found", {
@@ -604,8 +605,9 @@ async function syncBilling(
   let pastFrom = input.backfillFrom;
   if (earlier === null) pastFrom = pastMonthFrom;
   else if (Array.isArray(earlier)) fileByDate(days, usdCharges(earlier, ctx), input.backfillFrom, monthDate);
-  // Otherwise the earlier range answered 404 after the month request answered 200 for the same
-  // team, so the endpoint is enabled: every earlier day is 0.
+  // Otherwise either no earlier request was needed (nothing to file), or the earlier range answered
+  // 404 after the month request answered 200 for the same team, so the endpoint is enabled: every
+  // earlier day is 0.
   metrics.push(...dailyTotals(days, pastFrom, today, base, ctx));
   return metrics;
 }
