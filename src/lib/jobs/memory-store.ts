@@ -398,13 +398,14 @@ export class MemoryJobStore implements JobStore {
       .filter((row) => row.workspace_id === workspaceId && row.connection_id === connectionId && row.included)
       .sort(byLastStarted)
       .slice(0, SYNC_ACCOUNT_LIMIT)
-      .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from }) => ({
+      .map(({ id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at }) => ({
         id,
         external_id,
         display_name,
         sync_cursor,
         first_synced_at,
         events_covered_from,
+        last_sync_started_at,
       }));
   }
 

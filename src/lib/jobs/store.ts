@@ -47,6 +47,10 @@ export type SyncAccount = Pick<
   "id" | "external_id" | "display_name" | "sync_cursor" | "first_synced_at" | "events_covered_from"
 >;
 
+// An account as listIncludedAccounts lists it: with when its latest read started (#760), so a sync
+// can tell whether every included account has been started once.
+export type IncludedAccount = SyncAccount & Pick<Tables<"external_accounts">, "last_sync_started_at">;
+
 // What a sync writes back to an account: its cursor, when its first sync completed (#677), the
 // first day its events are all read from (#724), and when its latest read started and completed
 // (#760).
@@ -248,7 +252,7 @@ export interface JobStore {
    * The connection's included accounts, at most SYNC_ACCOUNT_LIMIT, the one whose latest read
    * started longest ago first and those never started before them (#760), then oldest first.
    */
-  listIncludedAccounts(key: ConnectionKey): Promise<SyncAccount[]>;
+  listIncludedAccounts(key: ConnectionKey): Promise<IncludedAccount[]>;
   /** Where the connection's round of account reads stands, over every included account (#760). */
   accountRound(key: ConnectionKey): Promise<AccountRound>;
   updateConnection(key: ConnectionKey, patch: ConnectionPatch): Promise<void>;
@@ -664,7 +668,7 @@ export function createSupabaseJobStore(): JobStore {
       // (20261202150100_account_sync_started.sql says why).
       const { data, error } = await db
         .from("external_accounts")
-        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from")
+        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at")
         .eq("workspace_id", workspaceId)
         .eq("connection_id", connectionId)
         .eq("included", true)

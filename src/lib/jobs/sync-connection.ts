@@ -15,6 +15,7 @@ import { isSimulatedAdapter, SIMULATE_PROVIDERS_ENV } from "@/lib/adapters/simul
 import { isSimulatedCredential } from "@/lib/adapters/simulated/marker";
 import { credentialInstallationId, type OAuthClient, type OAuthContext, type ProviderAdapter, type ProviderId } from "@/lib/adapters/types";
 import { refreshIfExpiring } from "@/lib/connections/credential-refresh";
+import { AFTER_SYNC_BUDGET_MS } from "@/lib/connections/webhook-setup";
 import type { LogFields, Logger } from "@/lib/log/logger";
 import type { NotificationDeps } from "@/lib/notifications/dispatch";
 import { providerName } from "@/lib/providers";
@@ -79,12 +80,6 @@ class SyncSetupError extends Error {
 // What a job whose lease expired ends with, the code its row has always carried, and what the
 // connection records when that job is a sync (#760).
 const SYNC_OVERRUN_CODE = "lease_expired";
-
-// The after-sync pass's own budget (AFTER_SYNC_BUDGET_MS in src/lib/connections/webhook-setup.ts):
-// the pass starts only while this much is left to the sync's deadline (#760), so it ends by the
-// deadline, and the margin after it (SYNC_DEADLINE_MARGIN_MS in src/lib/jobs/runner.ts) still
-// covers a source's second call in a row and recording the job.
-export const AFTER_SYNC_PASS_MS = 30_000;
 
 /**
  * A sync its tick did not finish (#760): its job's lease expired while it ran, because the tick
@@ -166,13 +161,17 @@ export async function runSyncJob(job: ClaimedJob, deps: SyncDeps, deadline?: Dat
   }
   // An uninstall took the connection out of service while it synced (#487): it waits for a
   // reconnect, so no webhook is created for it. Nor does the pass start unless its own budget ends
-  // by the deadline (#760): it is provider work of its own, and the next sync tries again.
-  if (!applied || (deadline !== undefined && deadline.getTime() - deps.now().getTime() < AFTER_SYNC_PASS_MS)) {
+  // by the deadline (#760): it is provider work of its own, and the margin after the deadline
+  // (SYNC_DEADLINE_MARGIN_MS in src/lib/jobs/runner.ts) covers only a source's second call in a row
+  // and recording the job. A sync that cannot read every account keeps that budget once the first
+  // round of reads is done (syncConnection); one that reads every account starts the pass only if
+  // its accounts left the budget, and otherwise leaves it to a later sync.
+  if (!applied || (deadline !== undefined && deadline.getTime() - deps.now().getTime() < AFTER_SYNC_BUDGET_MS)) {
     return { status: "succeeded" };
   }
   // A source added since the last sync gets its webhook (#428), and a webhook an older build made is
-  // updated (#617). Likewise never fails the sync: the next sync tries again, and polling brings the
-  // source's events meanwhile.
+  // updated (#617). Likewise never fails the sync: a later sync's pass tries again, and polling
+  // brings the source's events meanwhile.
   try {
     await deps.addMissingSourceWebhooks(key.workspaceId, key.connectionId, connection.provider);
   } catch (error) {
@@ -245,16 +244,29 @@ async function syncConnection(input: {
   const accounts = await deps.store.listIncludedAccounts(key);
   const missingScopes = new Set(adapter.detectMissingPermissions({ scopes: credential.scopes }));
 
+  // After the first round of reads, every included account started once, a sync that cannot read
+  // every account keeps the after-sync pass's budget (#760): it starts no account that, taking as
+  // long as the gate below allows, would end with less than AFTER_SYNC_BUDGET_MS left, so the pass
+  // runs on a connection too large for one sync too. During the first round the next tick goes on
+  // at once, so the pass waits for the round to end; a sync that reads every account needs no
+  // reserve, as it ends its accounts with the time it has.
+  const keepsPassBudget = input.deadline !== undefined && accounts.every((account) => account.last_sync_started_at !== null);
   // The longest one account of this sync has taken so far, from its start to its stored result.
   let longestAccountMs = 0;
   let read = 0;
-  for (const account of accounts) {
-    // An account starts only while it can end by the deadline taking as long as the longest one so
-    // far, and no less than one request's timeout (#760): one connection's accounts take similar
-    // time, so the account in flight when the deadline comes seldom runs far past it. What is
-    // stored stays, and the accounts left are next in line for the next sync.
-    if (input.deadline !== undefined && input.deadline.getTime() - deps.now().getTime() <= Math.max(longestAccountMs, ctx.timeoutMs)) {
-      break;
+  for (const [index, account] of accounts.entries()) {
+    if (input.deadline !== undefined) {
+      // An account starts only while it can end by the deadline taking as long as the longest one
+      // so far, and no less than one request's timeout (#760): one connection's accounts take
+      // similar time, so the account in flight when the deadline comes seldom runs far past it.
+      // What is stored stays, and the accounts left are next in line for the next sync.
+      const leftMs = input.deadline.getTime() - deps.now().getTime();
+      const accountMs = Math.max(longestAccountMs, ctx.timeoutMs);
+      if (leftMs <= accountMs) break;
+      // Partial anyway: the accounts after this one, each as long as the longest so far, would not
+      // all start in time, or more accounts are included than one sync lists.
+      const partial = accounts.length >= SYNC_ACCOUNT_LIMIT || leftMs <= (accounts.length - index - 1) * longestAccountMs + accountMs;
+      if (keepsPassBudget && partial && leftMs <= accountMs + AFTER_SYNC_BUDGET_MS) break;
     }
     const accountStartedAt = deps.now();
     // Before the provider is asked anything, so an account whose read fails or is cut off goes to

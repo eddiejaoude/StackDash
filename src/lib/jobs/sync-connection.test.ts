@@ -7,6 +7,7 @@ import { simulatedAdapters } from "@/lib/adapters/simulated";
 import { simulatedCredentialMetadata, SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
 import { Secret, type OAuthClient, type OAuthCredential, type ProviderAdapter, type SyncInput, type SyncResult } from "@/lib/adapters/types";
 import { TOKEN_REFRESH_SKEW_MS } from "@/lib/connections/credential-refresh";
+import { AFTER_SYNC_BUDGET_MS } from "@/lib/connections/webhook-setup";
 import type { LogFields, Logger } from "@/lib/log/logger";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 
@@ -14,9 +15,9 @@ import { BACKOFF_CAP_MS, backoffCeilingMs } from "./backoff";
 import { FIRST_SYNC_SUMMARY_TYPE_ID } from "./first-sync-summary";
 import { ALLOWANCE_RESET_TYPE_ID, utcDate } from "./ingest";
 import { MemoryJobStore, type MemoryConnection, type MemoryEvent } from "./memory-store";
-import { runTick, TICK_MAX_DURATION_SECONDS, type TickResult } from "./runner";
+import { runTick, SYNC_DEADLINE_MARGIN_MS, TICK_MAX_DURATION_SECONDS, type TickResult } from "./runner";
 import { SYNC_ACCOUNT_LIMIT, type ClaimedJob, type ConnectionKey } from "./store";
-import { AFTER_SYNC_PASS_MS, markConnectionRevoked, runSyncJob, settleSyncOverrun, SYNC_FAILED_TYPE_ID, type SyncDeps } from "./sync-connection";
+import { markConnectionRevoked, runSyncJob, settleSyncOverrun, SYNC_FAILED_TYPE_ID, type SyncDeps } from "./sync-connection";
 
 const WORKSPACE_ID = "11111111-1111-4111-8111-111111111111";
 const silent: Logger = { info: () => {}, warn: () => {}, error: () => {} };
@@ -1280,8 +1281,10 @@ describe("sync job: the tick's time limit (#760)", () => {
       store.addAccount({ workspace_id: WORKSPACE_ID, connection_id: connection.id, external_id: `acct-${String(index).padStart(3, "0")}` });
     }
     store.credentials.set(connection.id, credential("ok"));
-    // Every read the adapter was asked for, in order, with when it started and ended.
+    // Every read the adapter was asked for, in order, with when it started and ended, and when each
+    // after-sync pass started.
     const reads: Array<{ externalId: string; startedAt: number; endedAt: number }> = [];
+    const passStarts: number[] = [];
     const adapter: ProviderAdapter = {
       ...fakeAdapter,
       sync: async ({ externalAccountId }) => {
@@ -1303,18 +1306,23 @@ describe("sync job: the tick's time limit (#760)", () => {
       log: silent,
       evaluateAlerts: async () => ({ triggered: 0 }),
       evaluateAchievements: async () => 0,
-      addMissingSourceWebhooks: async () => 0,
+      addMissingSourceWebhooks: async () => {
+        passStarts.push(clock.getTime());
+        return 0;
+      },
       notifications: () => memoryNotificationDeps(),
     };
-    // One tick: it runs whatever its schedule and claims find. Returns the reads it made, when the
-    // route would have stopped it, and the connection's latest sync job.
+    // One tick: it runs whatever its schedule and claims find. Returns the reads it made, the times
+    // its after-sync passes started, when the route would have stopped it, and the connection's
+    // latest sync job.
     const tick = async () => {
       const stopAt = clock.getTime() + TICK_MAX_DURATION_SECONDS * 1000;
       const before = reads.length;
+      const passesBefore = passStarts.length;
       await runTick(deps);
       const made = reads.slice(before);
       const job = store.jobs.filter((row) => row.kind === "sync").at(-1);
-      return { reads: made, ids: made.map((read) => read.externalId), stopAt, job };
+      return { reads: made, ids: made.map((read) => read.externalId), passes: passStarts.slice(passesBefore), stopAt, job };
     };
     // One sync of the connection, queued now whether or not it is due, and run by one tick.
     const run = async () => {
@@ -1383,14 +1391,52 @@ describe("sync job: the tick's time limit (#760)", () => {
 
   it("reads no account a second time before it has read every account once (invariant: fairness)", async () => {
     // Accounts of 20 s, five a run: five runs read all 25, and the sixth starts the next round with
-    // the five read longest ago.
+    // the ones read longest ago, three of them, as it keeps the after-sync pass's budget.
     const harness = timeLimitSetup(25, () => 20_000);
 
     const reads: string[] = [];
     for (let run = 0; run < 6; run += 1) reads.push(...(await harness.run()).ids);
 
     expect(new Set(reads.slice(0, 25)).size).toBe(25);
-    expect(reads.slice(25)).toEqual(reads.slice(0, 5));
+    expect(reads.slice(25)).toEqual(reads.slice(0, 3));
+  });
+
+  it("keeps the after-sync pass's budget on a connection too large for one run once every account has been read once, so the pass runs (#760: a connection that never fits in one run)", async () => {
+    // Accounts of 20 s. The first round reads five a run and ends each with 5 s left, too little
+    // for the pass, while the next tick goes on with the accounts never started. After it, a run
+    // reads three: a fourth would start with 45 s left and could end with 25 s, less than the
+    // pass's budget. The pass starts with 45 s left.
+    const harness = timeLimitSetup(25, () => 20_000);
+
+    const firstRound: Array<{ reads: number; passes: number }> = [];
+    for (let run = 0; run < 5; run += 1) {
+      const { ids, passes } = await harness.run();
+      firstRound.push({ reads: ids.length, passes: passes.length });
+    }
+    expect(firstRound).toEqual(Array.from({ length: 5 }, () => ({ reads: 5, passes: 0 })));
+
+    for (let run = 0; run < 2; run += 1) {
+      const { reads, passes, stopAt, job } = await harness.run();
+      const deadline = stopAt - SYNC_DEADLINE_MARGIN_MS;
+      expect(job?.status).toBe("succeeded");
+      expect(reads).toHaveLength(3);
+      for (const read of reads) expect(read.endedAt).toBeLessThanOrEqual(deadline - AFTER_SYNC_BUDGET_MS);
+      expect(passes).toHaveLength(1);
+      expect(deadline - (passes[0] ?? deadline)).toBeGreaterThanOrEqual(AFTER_SYNC_BUDGET_MS);
+    }
+  });
+
+  it("reads every account of a connection that fits in one run, keeping no budget for the after-sync pass (boundary: a sync that reads every account)", async () => {
+    // Four accounts of 20 s fit in one run and leave 25 s, less than the pass's budget: the run
+    // reads all four and leaves the pass to a later sync, even after the first round.
+    const harness = timeLimitSetup(4, () => 20_000);
+    await harness.run();
+
+    const second = await harness.run();
+
+    expect(second.ids).toHaveLength(4);
+    expect(second.passes).toHaveLength(0);
+    expect(harness.connection().last_synced_at).toBe(harness.now().toISOString());
   });
 
   it("reads the other accounts on the next run when the first account's read fails every time (#760: an account that never completes holds up no other)", async () => {
@@ -1487,8 +1533,8 @@ describe("sync job: the tick's time limit (#760)", () => {
   });
 
   it.each([
-    { name: "exactly its budget left", leftMs: AFTER_SYNC_PASS_MS, passes: 1 },
-    { name: "a millisecond less", leftMs: AFTER_SYNC_PASS_MS - 1, passes: 0 },
+    { name: "exactly its budget left", leftMs: AFTER_SYNC_BUDGET_MS, passes: 1 },
+    { name: "a millisecond less", leftMs: AFTER_SYNC_BUDGET_MS - 1, passes: 0 },
   ])("starts the after-sync pass only while its budget ends by the deadline (boundary: $name)", async ({ leftMs, passes }) => {
     const harness = setup();
 

@@ -95,11 +95,10 @@ const SOURCE_CALL_CONCURRENCY = 5;
 //   after removal, at 15 s each, and the database writes.
 // - AFTER_SYNC_BUDGET_MS: the pass after a sync, inside a tick whose route has maxDuration = 120 s
 //   and whose jobs hold a 120 s lease (src/lib/jobs/runner.ts), after the sync itself. The sources it
-//   does not reach get their webhook after the next sync. The sync starts the pass only while this
-//   budget ends by the sync's deadline (AFTER_SYNC_PASS_MS in src/lib/jobs/sync-connection.ts,
-//   #760), so change both together.
+//   does not reach get their webhook after a later sync. The sync imports this budget and starts
+//   the pass only while it ends by the sync's deadline (#760).
 const REQUEST_BUDGET_MS = 225_000;
-const AFTER_SYNC_BUDGET_MS = 30_000;
+export const AFTER_SYNC_BUDGET_MS = 30_000;
 
 /** When per-source work stops starting provider calls, on the adapter context's clock. */
 type Budget = Readonly<{ ctx: OAuthContext; endsAt: number }>;
