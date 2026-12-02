@@ -138,6 +138,10 @@ The sign-in page sends Supabase a `redirectTo` of `<origin>/auth/callback`; Supa
 
 **Authentication, Sign In / Providers, Email**: turn it off. Email and password users exist only in the local seed and the end-to-end fixtures; production sign-in is GitHub only. Leave **Allow new users to sign up** on: the invite hook below decides who may sign up.
 
+### Anonymous sign-ins and manual linking
+
+**Authentication, Sign In / Providers**: leave **Allow anonymous sign-ins** and **Allow manual linking** off. StackDash uses neither: an anonymous user has no invited email, and manual linking lets a signed-in user attach another identity to their account. This mirrors `enable_anonymous_sign_ins = false` and `enable_manual_linking = false` in `supabase/config.toml`.
+
 ### Before user created hook
 
 **Authentication, Auth Hooks, Add hook, Before User Created**:
@@ -348,6 +352,20 @@ Without a public URL, on a local machine or a self-hosted install on a private n
 Run every check against the production address, not a `*.vercel.app` address, and write down the deployment URL you checked.
 
 - [ ] **The production address answers itself.** `curl -sI https://<production-host>/` prints `HTTP/2 200` and no `location` header ([The production address](#the-production-address)).
+- [ ] **Auth settings match step 3.** In the production Supabase project, under **Authentication**:
+  - **URL Configuration**: **Site URL** is `https://<production-host>`, and the redirect list holds `https://<production-host>/**` and no preview wildcard.
+  - **Sign In / Providers**: **Email** is off, **GitHub** is on, **Allow new users to sign up** is on, and **Allow anonymous sign-ins** and **Allow manual linking** are off.
+  - **Auth Hooks**: **Before User Created** is enabled, as a Postgres function, `public.hook_before_user_created` (`pg-functions://postgres/public/hook_before_user_created`).
+  - **Emails, SMTP Settings**: custom SMTP off, unless you turned on a Supabase Auth feature that emails people ([Custom SMTP sender](#custom-smtp-sender)).
+- [ ] **An invited address cannot sign up with a password.** Ask Supabase Auth for a password sign-up with an address that is in the invite list, so only the email provider setting can refuse it:
+
+  ```bash
+  curl -s -w '\n%{http_code}\n' -X POST https://<project-ref>.supabase.co/auth/v1/signup \
+    -H 'apikey: <publishable key>' -H 'Content-Type: application/json' \
+    -d '{"email":"<an invited address>","password":"<a long random value>"}'
+  ```
+
+  It must print `email_provider_disabled` and `400`. Anything else means the email provider is on and anyone who knows an invited address can take that account without owning the address: turn it off ([Disable the email provider](#disable-the-email-provider)), then delete the user the check created under **Authentication, Users**.
 - [ ] **Invited tester signs in.** Invite a tester (step 4), open `https://<production-host>/sign-in` in a private window, choose GitHub, and land on the timeline of their personal workspace. Then try a GitHub account that is not invited: sign-in must be refused with the "not been invited" message.
 - [ ] **No secret in the client bundle.** Download every script the sign-in page loads and search it:
 

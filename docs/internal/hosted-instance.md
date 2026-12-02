@@ -32,9 +32,13 @@ Every setting in [Deploy, the production address](../operations/deploy.md#the-pr
 
 The hosted instance has one registration per app ([OAuth apps](../operations/oauth-apps.md)), owned by the StackDash account or organization, with callbacks on the production origin. Eddie registers each one and enters its secrets in Vercel. Hosted users connect through these apps and never create their own.
 
+## Check the staging Auth settings (Eddie)
+
+The staging Supabase project that previews use is a second way in, with its own invite list, so it gets the same two checks as production after any change to its Auth settings: [Deploy, verify the production deployment](../operations/deploy.md#8-verify-the-production-deployment), **Auth settings match step 3** and **An invited address cannot sign up with a password**. Run them with the staging project ref, the staging publishable key, and an address in the staging invite list. One difference: the staging redirect list also holds the preview wildcard, `https://*-<vercel-team-slug>.vercel.app/**`.
+
 ## What stays Eddie's
 
-- Creating the Vercel project, the production (and staging) Supabase projects, and the SMTP sender.
+- Creating the Vercel project and the production (and staging) Supabase projects. No SMTP sender is needed: with GitHub as the only sign-in provider and the email provider off, Supabase Auth sends no email ([Deploy, custom SMTP sender](../operations/deploy.md#custom-smtp-sender)). Configure one only if a Supabase Auth feature that emails people is turned on.
 - Registering the sign-in OAuth app and one app per provider ([OAuth apps](../operations/oauth-apps.md)), and entering their secrets.
 - Generating and storing the production secrets.
 - Setting the operator variables in the hosted instance's production environment ([Deploy, environment variables](../operations/deploy.md#environment-variables)): `STACKDASH_OPERATOR_NAME` is `Eddie Jaoude`, `STACKDASH_OPERATOR_EMAIL` is `eddie@jaoudestudios.com`, and `STACKDASH_GOVERNING_LAW` is `England and Wales`.
