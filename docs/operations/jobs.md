@@ -148,7 +148,7 @@ Without the header, with a wrong secret, or when `CRON_SECRET` is unset or short
 
 ## Register the pg_cron job
 
-The `pg_cron` and `pg_net` extensions are installed by migration. The cron job is environment configuration: it carries the deployment URL and `CRON_SECRET`, so it is registered once per environment in the Supabase SQL editor, never in a migration. Both values are kept in [Supabase Vault](https://supabase.com/docs/guides/database/vault), following the Supabase guide [Scheduling Edge Functions](https://supabase.com/docs/guides/functions/schedule-functions) (pg_cron plus pg_net with secrets in Vault).
+The `pg_cron` and `pg_net` extensions are installed by migration. The cron job is environment configuration: it carries the production address ([Deploy, the production address](deploy.md#the-production-address)) and `CRON_SECRET`, so it is registered once per environment in the Supabase SQL editor, never in a migration. Both values are kept in [Supabase Vault](https://supabase.com/docs/guides/database/vault), following the Supabase guide [Scheduling Edge Functions](https://supabase.com/docs/guides/functions/schedule-functions) (pg_cron plus pg_net with secrets in Vault).
 
 1. Store the app URL and the secret in Vault. Use the same `CRON_SECRET` value as the deployment.
 

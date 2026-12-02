@@ -47,7 +47,7 @@ A redirect is not good enough for any of them:
 
 - **The scheduler.** pg_net follows a redirect, but libcurl does not send the `Authorization` header on to another host, so a tick registered on an address that redirects reaches the app with no bearer and answers `401`. After a `301`, `302`, or `303` it also arrives as a `GET`, and the tick route answers `405`.
 - **PostHog** fetches its client ID metadata document without following redirects, and its client id is that document's address, so it must be the address that answers.
-- **One-click unsubscribe.** Mail clients post to the unsubscribe address in every alert email, and RFC 8058 forbids following a redirect there.
+- **One-click unsubscribe.** Mail clients post to the unsubscribe address in every alert email, and RFC 8058 says that address must not answer with a redirect.
 - **Provider registrations** compare callback URLs byte for byte, and some are costly to move: a Vercel Integration has a single Redirect URL, a Resend OAuth client cannot be updated, and a new PostHog client id is a new client. See [OAuth apps](oauth-apps.md#the-production-address-comes-first).
 
 ## 1. Create the production Supabase project
