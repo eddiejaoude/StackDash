@@ -29,7 +29,7 @@ import { connectAlertOffer, UNUSUAL_DAY_ON } from "@/lib/alerts/connect-offer";
 import { DEFAULT_CURRENCIES, FALLBACK_CURRENCY, type ProviderId } from "@/lib/alerts/rule-schema";
 import type { SessionUser } from "@/lib/auth/session";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
-import { accountProblem } from "@/lib/connections/account-problems";
+import { accountProblem, othersKeepSyncing } from "@/lib/connections/account-problems";
 import { requestPublicOrigin } from "@/lib/connections/oauth-state";
 import { reconnectTarget } from "@/lib/connections/reconnect";
 import {
@@ -151,9 +151,10 @@ async function ConnectionContent({
   );
   const cooldownNotice = syncCooldownNotice(remaining);
   const projectNames = new Map(projects.map((project) => [project.id, project.name]));
-  // Included accounts the sync skips or could not read on its last try, named with what to do (#761).
+  // Included accounts the sync skips or could not read on its last try, named with what to do while
+  // a sync runs for the connection (#761).
   const accountProblems = accounts.flatMap((account) => {
-    const problem = accountProblem(account, providerName);
+    const problem = accountProblem(account, connection.status, providerName);
     return problem === null ? [] : [{ account, problem }];
   });
   // Each named account's state in its row under Accounts, beside whether it counts in totals.
@@ -298,7 +299,7 @@ async function ConnectionContent({
           <h2 id="account-problems-title" className="font-semibold text-warning">
             {accountProblems.length === 1 ? "1 account is not syncing" : `${accountProblems.length} accounts are not syncing`}
           </h2>
-          {accounts.some((account) => account.included && !problemNoteOf.has(account.id)) ? (
+          {othersKeepSyncing(connection.status, accounts, problemNoteOf) ? (
             <p className="mt-1 leading-6 text-muted">The other accounts of this connection keep syncing.</p>
           ) : null}
           <ul className="mt-3 space-y-3">
