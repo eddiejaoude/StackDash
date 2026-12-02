@@ -103,9 +103,10 @@ Settings that must match the code:
 - **Redirect URL**: `<SITE_URL>/api/connections/vercel/callback`. It is a single field, so one integration serves one origin.
 - **API Scopes**: `billing` Read, `deployment` Read, `team` Read. Everything else None. An integration registered earlier with `project` Read: set `project` to None; Vercel applies a removal to every installation at once, with no confirmation.
 - **Webhook URL**: `<SITE_URL>/api/webhooks/vercel`, with only `deployment.succeeded`, `deployment.error`, and `integration-configuration.removed` ticked. Leave it empty on a local development integration, which no delivery can reach. See [Vercel, Webhooks](../providers/vercel.md#webhooks).
+- **Access Tokens**: **Issue Only Short-Lived Access Tokens** on, when the console offers it at creation; a new integration may issue nothing else and not show the setting at all ([Vercel, Unverified](../providers/vercel.md#unverified)). StackDash renews each token with the client credentials grant before it expires. An integration created before short-lived tokens keeps working on its long-lived ones; **Expire Long-Lived Access Tokens** moves it, cannot be undone, and makes each Vercel connection ask for a reconnect once, an hour after saving. See [Vercel, Token lifetime and renewal](../providers/vercel.md#token-lifetime-and-renewal).
 - **Configuration URL**: empty.
 
-Variables: `VERCEL_CLIENT_ID` (`oac_...`), `VERCEL_CLIENT_SECRET` (from **Credentials**; **Rotate Secret** is there too; it also verifies webhook deliveries, so rotating it changes the webhook key at once), `VERCEL_INTEGRATION_SLUG` (the URL Slug, used to build `https://vercel.com/integrations/<slug>/new`).
+Variables: `VERCEL_CLIENT_ID` (`oac_...`), `VERCEL_CLIENT_SECRET` (from **Credentials**; **Rotate Secret** is there too; it requests every access token and verifies webhook deliveries, so rotating it changes both at once: until the new value is deployed, renewals fail and syncs are retried, without asking anyone to reconnect), `VERCEL_INTEGRATION_SLUG` (the URL Slug, used to build `https://vercel.com/integrations/<slug>/new`).
 
 Adding or upgrading a scope later emails every installer for confirmation, so register with exactly these three.
 

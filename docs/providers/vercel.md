@@ -1,10 +1,10 @@
 # Vercel
 
-Provider id: `vercel`. Verification: documentation only. Docs checked 2026-10-31; webhook docs checked 2026-11-16; billing charges reference checked 2026-12-01.
+Provider id: `vercel`. Verification: documentation only. Docs checked 2026-10-31; webhook docs checked 2026-11-16; billing charges reference checked 2026-12-01; token lifetime and renewal checked 2026-12-02.
 
 StackDash reads your Vercel billing charges and deployments for one team or Hobby account. It installs as a Vercel Integration with three scopes, all at Read level, and billing is available on Pro and Enterprise teams only.
 
-StackDash connects to Vercel through a **Vercel Integration** (a "connectable account" integration, external installation flow). The integration gets a long-lived access token for one Vercel scope (a team or a Hobby account), limited to the API scopes chosen in the Integrations Console. StackDash uses it to poll billing charges (FOCUS format) and deployments, and it receives Vercel's deployment and uninstall webhooks so a finished deployment reaches the timeline within a minute (see [Webhooks](#webhooks)).
+StackDash connects to Vercel through a **Vercel Integration** (a "connectable account" integration, external installation flow). The integration's access tokens reach one Vercel scope (a team or a Hobby account), limited to the API scopes chosen in the Integrations Console, and expire within an hour: StackDash requests a new one with the client credentials grant before the last one runs out (see [Token lifetime and renewal](#token-lifetime-and-renewal)). StackDash uses them to poll billing charges (FOCUS format) and deployments, and it receives Vercel's deployment and uninstall webhooks so a finished deployment reaches the timeline within a minute (see [Webhooks](#webhooks)).
 
 ## Connection
 
@@ -13,8 +13,8 @@ StackDash connects to Vercel through a **Vercel Integration** (a "connectable ac
 1. StackDash sends the browser to the install URL with a `state` value it stored server side.
 2. The user signs in to Vercel, picks the scope (Hobby account or a team), picks **all projects** or **selected projects**, and reviews the requested permissions.
 3. Vercel redirects to the integration's Redirect URL with `code`, `configurationId`, `teamId` (teams only), `next`, `state`, and `source`.
-4. StackDash's callback checks `state`, then exchanges `code` server side for an access token.
-5. StackDash stores the token, `installation_id` (same value as `configurationId`), `team_id`, and `user_id` against the workspace connection.
+4. StackDash's callback checks `state`, then exchanges `code` server side. When the response carries `expires_in` (an integration that issues short-lived tokens), StackDash does not use the access token it returns: it requests one with the client credentials grant for the response's `installation_id`, as Vercel says to do even for the first call after installation.
+5. StackDash stores that token and its expiry, `installation_id` (same value as `configurationId`), `team_id`, and `user_id` against the workspace connection. A response with no `expires_in` (a long-lived token) is stored as it is, with no expiry.
 
 | Item | Value |
 |---|---|
@@ -22,10 +22,10 @@ StackDash connects to Vercel through a **Vercel Integration** (a "connectable ac
 | Legacy OAuth entry point | `https://vercel.com/oauth/authorize?client_id=…&state=…`. Vercel tells integrations to replace it with the URL above, because only the external flow lets the user choose the scope. Do not use it |
 | Token URL | `POST https://api.vercel.com/v2/oauth/access_token` |
 | Token request body | `application/x-www-form-urlencoded`: `client_id`, `client_secret`, `code`, `redirect_uri` (the Redirect URL configured in the Integrations Console). All four required |
-| Token response | `token_type` (`"Bearer"`), `access_token`, `installation_id` (`icfg_…`), `user_id`, `team_id` (null when installed on a Hobby account) |
+| Token response | `token_type` (`"Bearer"`), `access_token`, `installation_id` (`icfg_…`), `user_id`, `team_id` (null when installed on a Hobby account), and `expires_in` (seconds) when the integration issues short-lived tokens |
 | Authorization code | Valid 30 minutes, exchangeable once |
-| Access token lifetime | Long-lived. The token exchange returns no `expires_in` and no `refresh_token` |
-| Refresh | None. A Vercel staff answer on the community forum (2026-01-05) says the token "is long lived and doesn't need to be exchanged like a typical OAuth flow", modeled on GitHub Apps, and that reinstallation is needed only when permissions change |
+| Access token lifetime | Within one hour on an integration that issues short-lived tokens: `expires_in` gives the seconds. Long-lived, with no `expires_in`, on an integration created before Vercel issued short-lived tokens and not moved to them yet. Whether a new integration can still be created without short-lived tokens is unverified: Vercel's two pages disagree (see [Unverified](#unverified)). Never a `refresh_token` |
+| Renewal | The client credentials grant for the installation, before the token expires (see [Token lifetime and renewal](#token-lifetime-and-renewal)). A long-lived token is never renewed |
 | PKCE | Not supported for integrations. The token endpoint documents no `code_verifier` parameter. CSRF protection relies on `state` |
 | API base URL | `https://api.vercel.com`, `Authorization: Bearer <access_token>` |
 | Client id format | `oac_…` (documented examples) |
@@ -53,13 +53,42 @@ Rules for the callback:
 
 When `team_id` is not null, StackDash appends `teamId=<team_id>` to every API call. A missing `teamId` is the most common cause of `403` for team installs.
 
+### Token lifetime and renewal
+
+Vercel calls long-lived integration tokens deprecated. A token from an integration that issues short-lived tokens expires within an hour, and the integration's server requests a new one with the client credentials grant whenever it needs one ([Migrating to Short-Lived Access Tokens](https://vercel.com/docs/integrations/create-integration/short-lived-access-tokens)). Vercel issues no refresh token.
+
+| Item | Value |
+|---|---|
+| Renewal request | `POST https://api.vercel.com/v2/oauth/access_token`, `application/x-www-form-urlencoded`: `grant_type=client_credentials`, `installation_id` (the stored `configurationId`), `client_id`, `client_secret` |
+| Client authentication | HTTP Basic, or `client_id` and `client_secret` in the form body, never both. StackDash uses the form body, as the code exchange does |
+| `scope` | Not sent: Vercel refuses it (`invalid_scope`), and the token keeps the scopes the installation approved |
+| Renewal response | `access_token`, `token_type` (`"Bearer"`), `expires_in` (`3600` in the documentation example; Vercel says not to assume every token lasts exactly an hour), `installation_id`, `user_id`, `team_id`, `scope` |
+
+- StackDash stores the expiry as the time of the response plus `expires_in`. Before each sync, a token within 5 minutes of its expiry is renewed under the connection's refresh lock (`refreshIfExpiring`, `src/lib/connections/credential-refresh.ts`), and the new token is saved before any API call uses it. Syncs run hourly and tokens last an hour, so most syncs make one renewal request.
+- A renewal is refused unless `token_type` is `Bearer`, `expires_in` is present, and `installation_id` is the installation asked for. `user_id`, `team_id`, and `scope` are not read: the connection keeps the ids the code exchange recorded and the scopes the installation approved.
+- The first token comes from the same request. When the code exchange carries `expires_in`, StackDash requests a token with the client credentials grant at once and never stores the exchange's own. Vercel: "Save the `installation_id` from the code exchange response, but don't use the access token it returns. Request a short-lived token with `client_credentials` whenever a call needs one, including your first call after installation."
+- A code exchange without `expires_in` comes from an integration created before short-lived tokens. StackDash stores that long-lived token as it is and never renews it. Turning on **Expire Long-Lived Access Tokens** for such an integration cannot be undone: an hour after saving, every long-lived token stops working, each Vercel connection asks for a reconnect once, and the reconnect stores a short-lived token that renews from then on.
+
+Token request errors, from a renewal or from the code exchange, arrive as `{ "error": { "code", "message" } }`. StackDash decides by allow list: only `400 invalid_grant` asks anyone to connect again. Every other refusal is logged as an invalid response whose message names the status and the code, for example `Vercel refused the token request (400 invalid_client)`, so the error reference says which setting to check.
+
+| Status | `code` | Vercel's cause | StackDash |
+|---|---|---|---|
+| `400` | `invalid_grant` | On a renewal: the installation does not exist, is not this integration's, or is disabled or removed. On the code exchange: the authorization code was used, expired, or sent with another `redirect_uri` (RFC 6749 section 5.2; Vercel documents `invalid_grant` for renewals only) | Needs attention: the user is asked to connect Vercel again (`auth_revoked`) |
+| `400` or `401` | `invalid_client` | The client id or secret is wrong, or the integration is disabled or deleted. HTTP Basic failures return `401`; StackDash sends the secret in the form body, so a wrong secret is a `400` [inference] | This instance's configuration, not the user's grant: the sync fails as an invalid response and is retried, and the user is not asked to reconnect. Check `VERCEL_CLIENT_SECRET`. Vercel says not to retry until the credentials are fixed; StackDash retries anyway (with backoff, then hourly), because there is no instance-wide switch to stop on, the volume is one request per connection per hour, and retrying is what lets every connection recover by itself once the corrected secret is deployed |
+| `400` | `invalid_request`, `unauthorized_client`, `unsupported_grant_type`, `invalid_scope` | A malformed request, or an integration that cannot use the client credentials grant yet (`unauthorized_client`: check its **Access Tokens** setting) | An invalid response, retried |
+| `401` or `403` | Any other code, or none | Not documented: Vercel's only `401` is a client authentication failure, and it documents no `403` for this endpoint | An invalid response, retried. Never a reconnect prompt: the request is authenticated with this instance's client secret, so treating it as the user's grant would take every Vercel connection to needs attention |
+| `429` | `rate_limit_exceeded` | Too many token requests | Rate limited, retried after the delay |
+| `5xx` | none | A temporary failure | Retried with backoff |
+
+A failed renewal fails that sync before any API call, so an expired token is never sent. Vercel suggests going on with the cached token until it expires when a renewal hits a `5xx`. StackDash does not: when a renewal in the token's last 5 minutes fails, so does the sync, which is retried with backoff.
+
 ### Disconnect, uninstall, and revocation
 
-- **No token revocation endpoint is documented for integration tokens.** Uninstalling the integration is the only documented way to invalidate the token.
+- **No token revocation endpoint is documented for integration tokens.** Uninstalling the integration is the only documented way to invalidate the token. A short-lived token stops working on its own within an hour, but the client secret can request a new one for as long as the installation exists, so uninstalling is what ends StackDash's access.
 - `DELETE /v1/integrations/configuration/{id}` removes an installation and all its resources, but it needs the `integration-configuration` scope at **Read/Write**. StackDash does not request that scope, so it cannot uninstall itself.
 - StackDash "disconnect" therefore deletes the stored token and shows the user how to uninstall in Vercel (Dashboard, **Integrations**, **Manage** next to the integration, **Settings**, **Uninstall Integration**).
-- A user can uninstall from Vercel at any time. Vercel then sends `integration-configuration.removed` (see [Webhooks](#webhooks)), and StackDash asks for a reconnect at once. Without a delivery (no public Webhook URL, or a delivery lost after Vercel's 24 hours of retries), StackDash learns about it on the next poll when calls start failing. The exact status code after uninstall is not documented (see Unverified).
-- **Disabled installations.** The token belongs to the developer who installed the integration. If that person leaves the team, the installation is disabled: API calls fail with `403` and `code: "integration_configuration_disabled"`. Team owners get 30 days to transfer ownership, then the installation is deleted. StackDash does not read the code: each sync lists deployments first, so the `403` marks the connection as needing attention, with no retry, until the user reconnects.
+- A user can uninstall from Vercel at any time. Vercel then sends `integration-configuration.removed` (see [Webhooks](#webhooks)), and StackDash asks for a reconnect at once. Without a delivery (no public Webhook URL, or a delivery lost after Vercel's 24 hours of retries), StackDash learns about it on the next poll: renewing a short-lived token answers `invalid_grant`, which asks for a reconnect, and a long-lived token's calls start failing, with a status code that is not documented (see Unverified).
+- **Disabled installations.** The token belongs to the developer who installed the integration. If that person leaves the team, the installation is disabled: API calls fail with `403` and `code: "integration_configuration_disabled"`. Team owners get 30 days to transfer ownership, then the installation is deleted. StackDash does not read the code: each sync lists deployments first, so the `403` marks the connection as needing attention, with no retry, until the user reconnects. Renewing a short-lived token for a disabled installation answers `invalid_grant`, which asks for a reconnect the same way.
 
 ## Scopes requested
 
@@ -252,9 +281,10 @@ From the Limits page (per minute unless noted; scope `user` means per Vercel use
 - The billing charges reference says requests "are rate limited per team" and report the limit in `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`, without numbers. A `429` says to retry after `X-RateLimit-Reset`, which StackDash does not read, and a `503` (`billing_data_rate_limited` or `billing_data_unavailable`) carries `Retry-After`.
 - Limits are per endpoint: hitting one does not block others.
 - On a limit, the API returns `429` with `{ "error": { "code": "rate_limited", "message", "limit": { "remaining", "reset", "resetMs", "total" } } }`. `reset` is Unix seconds, `resetMs` Unix milliseconds. StackDash does not read this body: it retries the sync after the `Retry-After` header's delay when the response has one, otherwise after its own exponential backoff.
+- Token requests have their own limit: `429` with `rate_limit_exceeded`, no numbers documented. Vercel asks integrations to cache tokens rather than request one per call, which StackDash does (see [Token lifetime and renewal](#token-lifetime-and-renewal)).
 - Outside billing charges, `X-RateLimit-*` response headers are documented only for the analytics API, not for the general REST API.
 
-StackDash syncs each connection hourly with at most 12 calls (up to 10 deployment pages, shared by new deployments and a first sync's catch up, one billing read, and one more billing read on some syncs), far below these limits. A team's first sync makes that second billing read for the days before the month, and a later sync makes it for the previous month while Los Angeles is on one of a month's first 3 days: about 72 more billing reads a month.
+StackDash syncs each connection hourly with at most 13 calls (the token renewal most syncs make, up to 10 deployment pages, shared by new deployments and a first sync's catch up, one billing read, and one more billing read on some syncs), far below these limits. A team's first sync makes that second billing read for the days before the month, and a later sync makes it for the previous month while Los Angeles is on one of a month's first 3 days: about 72 more billing reads a month.
 
 ## Plan restrictions
 
@@ -323,13 +353,13 @@ The connection page shows each scope's description before redirecting to Vercel.
 - **Project read would expose environment variable records.** `GET /v9/projects/{idOrName}` is in the `project` Read scope and its response includes an `env` array with `key`, `value`, and a `decrypted` flag. StackDash does not request that scope, and an adapter test fails if a sync calls any project path.
 - **Team read includes member listing** (`GET /v2/teams/{teamId}/members`), so names and emails of teammates are reachable. StackDash does not call it.
 - **Billing read** covers all charges for the team, every project included, regardless of which projects the user selected at install [inference: the endpoint is team-scoped and takes no project filter].
-- The token is long-lived with no expiry and no refresh. A leaked token works until the user uninstalls. StackDash encrypts it at rest and never sends it to the browser (Vercel also warns to call the API server side only).
+- A token expires within an hour, so a leaked one works until it expires (a long-lived token, from an integration created before short-lived tokens, works until the user uninstalls). The client secret can request a new token for every installation until it is uninstalled, so the secret is the credential to protect: server environment only, rotated with **Rotate Secret**. StackDash encrypts the token at rest and never sends it to the browser (Vercel also warns to call the API server side only).
 - The token acts as the installing developer. If that person's role changes, data access changes with it, and if they leave the team, the installation is disabled.
 - StackDash reads `team` only for the team name and slug at connect. Removing a scope later applies without user confirmation; adding one later needs every user to confirm.
 
 ## API limitations
 
-- No refresh, no expiry, no revoke endpoint for integration tokens. Uninstall is the only revocation.
+- No refresh token and no revoke endpoint for integration tokens: a token is renewed with the client credentials grant, and uninstalling is the only revocation.
 - No PKCE.
 - Billing is daily only, USD only (per schema), up to 1 year per request, and JSONL rather than JSON.
 - No billing data for Hobby, and none for roles outside Owner, Member, Developer, Security, Billing, and Enterprise Viewer.
@@ -348,14 +378,15 @@ Every StackDash deployment registers its own Vercel integration, because the cli
 3. **Redirect URL**: `<SITE_URL>/api/connections/vercel/callback`, where `<SITE_URL>` is the public origin of the StackDash deployment (for local development use `http://localhost:3000/api/connections/vercel/callback` in a separate integration).
 4. **API Scopes**: set `billing` to Read, `deployment` to Read, `team` to Read, everything else to None. An integration registered earlier with `project` at Read: set it to None; Vercel applies the removal to every installation at once, with no confirmation.
 5. **Webhook URL**: `<SITE_URL>/api/webhooks/vercel`, with the events `deployment.succeeded`, `deployment.error`, and `integration-configuration.removed` ticked and no others. Like the Redirect URL it is a single field, so one integration serves one origin; leave it empty for a local development integration, which no delivery can reach. Leave **Configuration URL** empty.
-6. Accept the Vercel Integrations Marketplace Agreement and submit.
-7. Copy the client (integration) id and the client secret from the **Credentials** section at the bottom of the integration settings. **Rotate Secret** is available there.
-8. Set the environment variables:
+6. **Access Tokens**: turn on **Issue Only Short-Lived Access Tokens** when the console offers it at creation. Vercel's other page says a new integration always issues short-lived tokens and the setting cannot be turned off, so it may not appear. StackDash renews each token before it expires (see [Token lifetime and renewal](#token-lifetime-and-renewal)). An integration created before short-lived tokens keeps working on long-lived ones; **Expire Long-Lived Access Tokens** moves it, cannot be undone, and makes each Vercel connection ask for a reconnect once, an hour after saving.
+7. Accept the Vercel Integrations Marketplace Agreement and submit.
+8. Copy the client (integration) id and the client secret from the **Credentials** section at the bottom of the integration settings. **Rotate Secret** is available there.
+9. Set the environment variables:
 
 | Variable | Value | Notes |
 |---|---|---|
 | `VERCEL_CLIENT_ID` | Integration client id (`oac_…`) | Server only |
-| `VERCEL_CLIENT_SECRET` | Integration client secret | Server only. Also verifies webhook deliveries (`x-vercel-signature`) |
+| `VERCEL_CLIENT_SECRET` | Integration client secret | Server only. Requests every access token (the code exchange and each renewal) and verifies webhook deliveries (`x-vercel-signature`). After **Rotate Secret**, renewals answer `invalid_client` until the new secret is deployed [inference]: syncs fail and are retried, and no user is asked to reconnect |
 | `VERCEL_INTEGRATION_SLUG` | The URL Slug from step 2 | Needed to build `https://vercel.com/integrations/<slug>/new` |
 
 The Redirect URL used in the token exchange must equal the one in the console. StackDash builds it from `NEXT_PUBLIC_SITE_URL`, or from the request origin when that is unset, so set the console value from the same origin.
@@ -373,6 +404,33 @@ Token exchange, `POST /v2/oauth/access_token`:
   "installation_id": "icfg_ijgU3GzRxyz7nGpwwsSmbNkI",
   "user_id": "2tUzTmv4ljvFVHifEf9TGdpH",
   "team_id": null
+}
+```
+
+The same exchange on an integration that issues short-lived tokens adds `"expires_in"`, the token's lifetime in seconds (Migrating to Short-Lived Access Tokens; the exchange example above has no such field).
+
+Renewal, `POST /v2/oauth/access_token` with `grant_type=client_credentials` and `installation_id` (Vercel's example, with its placeholders):
+
+```json
+{
+  "access_token": "<access-token>",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "installation_id": "icfg_your_installation_id_here",
+  "user_id": "your_user_id_here",
+  "team_id": "your_team_id_here",
+  "scope": "read:project"
+}
+```
+
+A refused token request:
+
+```json
+{
+  "error": {
+    "code": "invalid_grant",
+    "message": "Invalid installation authorization."
+  }
 }
 ```
 
@@ -500,7 +558,9 @@ The test fixtures in `src/lib/adapters/vercel/fixtures/` are built from these do
 Could not be confirmed from documentation on 2026-10-31. Check each with a test install:
 
 - Whether the external installation flow also runs in a popup, and whether redirecting to `next` or straight to StackDash gives the better result.
-- The status code and error body returned for a token whose installation was uninstalled (as opposed to disabled).
+- The status code and error body an API call returns for a long-lived token whose installation was uninstalled (as opposed to disabled). Renewing a short-lived token then answers `400 invalid_grant` (Migrating to Short-Lived Access Tokens, checked 2026-12-02).
+- Whether a new integration's console shows **Issue Only Short-Lived Access Tokens** or issues short-lived tokens with no setting at all: Building Integrations with Vercel REST API says to turn it on at creation, and Migrating to Short-Lived Access Tokens says new integrations always issue them and it cannot be turned off (both checked 2026-12-02). Check when registering the integration.
+- Whether the code exchange response still carries `user_id`. Both documentation pages show it, but Vercel's reference integration treats it as an optional legacy field (`vercel/example-marketplace-integration` at `a06457a4`). StackDash refuses a code exchange without it, which would stop every connect. Check on the first test install.
 - Whether any endpoint can revoke an integration token. `DELETE /v3/user/tokens/{tokenId}` exists for user tokens; its use with integration tokens is not documented.
 - Whether installing with the `billing` scope on a Hobby account succeeds (with billing calls failing), or is blocked.
 - Whether `team_id` is always null for Hobby installs now that Vercel calls them "Hobby teams" in places.
@@ -530,7 +590,9 @@ Sign in with Vercel apps use a standard OAuth flow (`https://vercel.com/oauth/au
 
 All checked 2026-10-31.
 
-- [Building Integrations with Vercel REST API](https://vercel.com/docs/integrations/create-integration/vercel-api-integrations): token exchange, response, scopes table, disabled configurations, scope changes. Checked 2026-10-31.
+- [Building Integrations with Vercel REST API](https://vercel.com/docs/integrations/create-integration/vercel-api-integrations): token exchange, response, scopes table, disabled configurations, scope changes. Checked 2026-10-31. "Use short-lived access tokens" (the **Issue Only Short-Lived Access Tokens** setting, and not using the code exchange's token) checked 2026-12-02.
+- [Migrating to Short-Lived Access Tokens](https://vercel.com/docs/integrations/create-integration/short-lived-access-tokens): token lifetime, the client credentials request and response, caching with a lock per installation, token request errors, **Expire Long-Lived Access Tokens**. Checked 2026-12-02.
+- [vercel/example-marketplace-integration](https://github.com/vercel/example-marketplace-integration) at `a06457a4` (2026-11-07): Vercel's reference integration, `lib/vercel/installation-token.ts` (renewal with the client id and secret in the form body, the installation id checked) and `lib/vercel/external-api.ts` (`user_id` optional). Not documentation. Checked 2026-12-02.
 - [Requirements for listing an Integration](https://vercel.com/docs/integrations/create-integration/submit-integration): Redirect URL, API scopes, webhook events, external installation flow and callback parameters, single installation per scope. Checked 2026-10-31.
 - [Create an Integration](https://vercel.com/docs/integrations/create-integration): console steps, credentials and secret rotation, Community badge, listing requirements. Checked 2026-10-31.
 - [Upgrade an Integration](https://vercel.com/docs/integrations/create-integration/upgrade-integration): `/integrations/:slug/new` replaces `/oauth/authorize`. Checked 2026-10-31.
@@ -553,8 +615,8 @@ All checked 2026-10-31.
 - [Webhooks](https://vercel.com/docs/webhooks): integration Webhook URL and event checkboxes, envelope with `createdAt` in Unix milliseconds. Checked 2026-11-16.
 - [Request headers, `x-vercel-signature`](https://vercel.com/docs/headers/request-headers#x-vercel-signature): HMAC SHA-1, constant-time comparison. Checked 2026-11-16.
 - [Sign in with Vercel: Authorization Server API](https://vercel.com/docs/sign-in-with-vercel/authorization-server-api) and [Scopes and Permissions](https://vercel.com/docs/sign-in-with-vercel/scopes-and-permissions). Checked 2026-10-31.
-- [Vercel Community: Integration installation access token (2026-01-05)](https://community.vercel.com/t/integration-installation-access-token/30847): token lifetime answer from Vercel staff. Checked 2026-10-31.
+- [Vercel Community: Integration installation access token (2026-01-05)](https://community.vercel.com/t/integration-installation-access-token/30847): a Vercel staff answer that the token is long-lived, superseded by the short-lived token pages above. Checked 2026-10-31.
 
 ## Go or no-go
 
-**Go.** StackDash connects through a Vercel Integration with three read-only scopes and a long-lived token with no refresh. It records finished deployments (succeeded and failed) from hourly polling and from webhooks, and month-to-date billed spend by charge category from the FOCUS billing charges, with each month's final total once its last Vercel day has ended, plus the net spend of each of the 62 days before a team's first sync. The limits a user can trip on: billing needs a Pro or Enterprise team and an installer with an Owner, Member, Developer, Security, Billing, or Enterprise Viewer role, so a Hobby account or a Viewer install gets deployments only; spend is USD only; Vercel's days run midnight to midnight in Los Angeles, 7 or 8 hours from the UTC days the dashboard shows; the `deployment` read scope reaches build logs and files that StackDash never calls; and the installation is disabled if the installing developer leaves the team. Nothing has been checked against a live Vercel account (see [Unverified](#unverified)).
+**Go.** StackDash connects through a Vercel Integration with three read-only scopes and access tokens that expire within an hour, renewed with the client credentials grant before they run out. It records finished deployments (succeeded and failed) from hourly polling and from webhooks, and month-to-date billed spend by charge category from the FOCUS billing charges, with each month's final total once its last Vercel day has ended, plus the net spend of each of the 62 days before a team's first sync. The limits a user can trip on: billing needs a Pro or Enterprise team and an installer with an Owner, Member, Developer, Security, Billing, or Enterprise Viewer role, so a Hobby account or a Viewer install gets deployments only; spend is USD only; Vercel's days run midnight to midnight in Los Angeles, 7 or 8 hours from the UTC days the dashboard shows; the `deployment` read scope reaches build logs and files that StackDash never calls; and the installation is disabled if the installing developer leaves the team. Nothing has been checked against a live Vercel account (see [Unverified](#unverified)).

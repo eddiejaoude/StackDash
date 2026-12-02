@@ -36,7 +36,12 @@ const DecimalAmountSchema = z.union([z.number(), z.string()]).transform((value, 
 /** ISO 8601 date-times. Vercel documents UTC; an explicit offset is the same instant either way. */
 const isoDateTime = z.iso.datetime({ offset: true }).transform((text) => new Date(text));
 
-/** `POST /v2/oauth/access_token`. No `expires_in` and no `refresh_token`: the token is long-lived. */
+/**
+ * `POST /v2/oauth/access_token`, the code exchange. `expires_in` (seconds) comes from an integration
+ * that issues short-lived tokens, which expire within an hour; a long-lived token, from an
+ * integration created before those, has none. Never a `refresh_token`: Vercel renews a token with
+ * the client credentials grant instead (Migrating to Short-Lived Access Tokens, checked 2026-12-02).
+ */
 export const TokenResponseSchema = z.object({
   token_type: z.string().min(1),
   access_token: z.string().min(1),
@@ -44,7 +49,22 @@ export const TokenResponseSchema = z.object({
   user_id: z.string().min(1),
   // Null when installed on a Hobby account.
   team_id: z.string().min(1).nullable(),
+  expires_in: z.int().positive().optional(),
 });
+
+/**
+ * The same endpoint with `grant_type=client_credentials`, which Vercel answers with a short-lived
+ * token: the fields read from it. `expires_in` is required, since a token with no expiry could never
+ * be renewed in time. `user_id` and `team_id` are left out because they describe the installation,
+ * which the code exchange already recorded, and `scope` because the token keeps the scopes the
+ * installation approved.
+ */
+export const InstallationTokenSchema = TokenResponseSchema.pick({
+  token_type: true,
+  access_token: true,
+  installation_id: true,
+  expires_in: true,
+}).required({ expires_in: true });
 
 /** `GET /v2/teams/{teamId}`. */
 export const TeamSchema = z.object({
