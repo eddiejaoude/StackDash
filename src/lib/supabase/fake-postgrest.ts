@@ -14,13 +14,13 @@ import type { Database } from "@/lib/supabase/database.types";
  * the logic filters `or` and `and` over them (a keyset page's
  * `or=(occurred_at.gt."x",and(occurred_at.eq."x",id.gt.y))`), `order` (asc or desc per column,
  * nulls last ascending and first descending as Postgres puts them, or where `nullsfirst` or
- * `nullslast` says), `offset`, `limit`, `select` by column name or as a many-to-one embed
- * (`table(columns)`, the row
+ * `nullslast` says), `offset`, `limit`, `select` by column name (renamed too, `alias:column`) or
+ * as a many-to-one embed (`table(columns)`, the row
  * of `table` whose `id` is this row's `<table less its final s>_id`, or null when there is none),
  * and an exact count (`count: "exact"`, with `head` or
  * without); any other query fails as PostgREST would rather than answer wrongly. That includes a
  * `select` term of any other shape: an embed with a hint (`connections!inner(status)`,
- * `workspaces!fk(id)`), an alias (`last_workspace:workspaces(id)`), or a cast is answered with 400,
+ * `workspaces!fk(id)`), an aliased embed (`last_workspace:workspaces(id)`), or a cast is answered with 400,
  * as the fake would otherwise ignore the join or the name it asks for. One query PostgREST
  * answers fails here too: a `cs` with more than one value inside an `or` or `and` list
  * (`or=(tags.cs.{a,b})`) is answered with 400, because the fake splits that list at every top level
@@ -206,17 +206,20 @@ function logicTest(operator: "and" | "or", list: string): RowTest | null {
 }
 
 /**
- * A `select` list as a projection of one row: `*`, column names, and many-to-one embeds
- * (`external_accounts(display_name)` reads the `external_accounts` row whose `id` is the row's
- * `external_account_id`). Null when a term is none of those, such as a hinted or aliased embed, or
+ * A `select` list as a projection of one row: `*`, column names, renamed columns (`id:connection_id`
+ * answers `connection_id` as `id`), and many-to-one embeds (`external_accounts(display_name)` reads
+ * the `external_accounts` row whose `id` is the row's `external_account_id`). Null when a term is
+ * none of those, such as a hinted or aliased embed, or
  * when an embed names a table the fake does not hold.
  */
 function projection(select: string, tables: Readonly<Record<string, readonly Row[]>>): ((row: Row) => Readonly<Record<string, unknown>>) | null {
   if (select === "*") return (row) => row;
   const parts: ((row: Row) => [string, unknown])[] = [];
   for (const column of logicTerms(select)) {
-    if (/^\w+$/.test(column)) {
-      parts.push((row) => [column, row[column] ?? null]);
+    const named = /^(?:(\w+):)?(\w+)$/.exec(column);
+    if (named !== null) {
+      const [, alias, source = ""] = named;
+      parts.push((row) => [alias ?? source, row[source] ?? null]);
       continue;
     }
     const embed = /^(\w+)\((.*)\)$/.exec(column);

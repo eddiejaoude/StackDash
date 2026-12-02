@@ -81,20 +81,35 @@ where id in ('e72400e1-0000-4000-8000-000000000000', 'e72400e5-0000-4000-8000-00
 -- transaction, and the statements the Supabase CLI recorded for the migration whose SQL names it,
 -- not counting comment lines (the CLI keeps the migration's header with its first statement), run
 -- in their order. This breaks if a later migration makes something depend on the column; replay
--- that migration's statements too then.
+-- that migration's statements too then. The replay expects exactly three statements, in this order:
+-- the alter table that adds the column, the comment on column, and the update that sets it. Fewer,
+-- more, or different ones (a squash that folds this migration into another, a `supabase migration
+-- repair`, or a migration applied by hand rather than by the CLI) raise "events coverage replay"
+-- before any test runs. After a squash, replace the replay with the three statements written out
+-- here, copied from the migration, rather than reading them from schema_migrations.
 alter table public.external_accounts drop column events_history_legacy;
 do $$
 declare
+  v_statements text[];
+  v_kinds text[];
   v_statement text;
 begin
-  for v_statement in
-    select u.statement
-    from supabase_migrations.schema_migrations m
-    cross join lateral unnest(m.statements) with ordinality as u (statement, position)
-    where m.version = '20261202120000'
-      and regexp_replace(u.statement, '^\s*--.*$', '', 'gn') like '%events_history_legacy%'
-    order by u.position
-  loop
+  select coalesce(array_agg(u.statement order by u.position), '{}'),
+    coalesce(array_agg(substring(lower(btrim(regexp_replace(u.statement, '^\s*--.*$', '', 'gn'))) from
+      '^(alter table|comment on column|update)') order by u.position), '{}')
+  into v_statements, v_kinds
+  from supabase_migrations.schema_migrations m
+  cross join lateral unnest(m.statements) with ordinality as u (statement, position)
+  where m.version = '20261202120000'
+    and regexp_replace(u.statement, '^\s*--.*$', '', 'gn') like '%events_history_legacy%';
+
+  if v_kinds is distinct from array['alter table', 'comment on column', 'update'] then
+    raise exception 'events coverage replay: expected the alter table, comment on column and update statements recorded for migration 20261202120000 in supabase_migrations.schema_migrations, found % statement(s) starting %',
+      cardinality(v_statements), v_kinds::text
+      using hint = 'The migration was squashed, repaired, or applied by hand. See the comment above this block.';
+  end if;
+
+  foreach v_statement in array v_statements loop
     execute v_statement;
   end loop;
 end;

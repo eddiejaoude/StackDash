@@ -607,17 +607,33 @@ function addCounts(tally: DayTally, rows: readonly z.infer<typeof ActionCountRow
 }
 
 /**
+ * Where a reading of one whole finished UTC day is stored: on the day after the day, as the sync on
+ * that day stores it live. One sync can finish up to `MAX_WINDOWS_PER_SYNC` days after a gap, and
+ * read live they would all share the sync's day and only the last would be kept, so a day finished
+ * later says so with `forDate`, back as far as validation lets a finished day be stated
+ * (`backfillFrom`). Undefined for an older day, which has no reading. Daily logins and daily active
+ * users both follow it.
+ */
+function finishedDayPlacement(day: Window, now: Date): Readonly<{ forDate?: string }> | undefined {
+  const storedOn = utcDate(day.end);
+  if (storedOn < backfillFrom(now)) return undefined;
+  return storedOn === utcDate(now.getTime()) ? {} : { forDate: storedOn };
+}
+
+/**
  * The day's logins as a reading of that whole UTC day (#155), on every plan: the count is the sum of
  * the windows the 15 minute poll already read, so Free's hour of retention is enough. Only a
  * complete day has one, because a partial day's count is short and would read as fewer logins
- * rather than as missing. It is stored on the day after the day, as the sync on that day stores it;
- * a day finished later, after a gap, says so with `forDate`, back as far as validation lets a
- * finished day be stated (`backfillFrom`), and an older day has no reading.
+ * rather than as missing.
  */
-function loginsMetric(tally: DayTally, day: Window, ref: string, now: Date): AdapterMetric | undefined {
+function loginsMetric(
+  tally: DayTally,
+  day: Window,
+  placement: Readonly<{ forDate?: string }>,
+  ref: string,
+  now: Date,
+): AdapterMetric | undefined {
   if (!tally.complete) return undefined;
-  const storedOn = utcDate(day.end);
-  if (storedOn < backfillFrom(now)) return undefined;
   return {
     kind: "usage",
     metricKey: LOGINS_METRIC_KEY,
@@ -628,7 +644,7 @@ function loginsMetric(tally: DayTally, day: Window, ref: string, now: Date): Ada
     externalAccountId: ref,
     retrievedAt: now,
     provenance: { source: "provider_api", endpoint: LOGS_ENDPOINT },
-    ...(storedOn === utcDate(now.getTime()) ? {} : { forDate: storedOn }),
+    ...placement,
   };
 }
 
@@ -642,6 +658,7 @@ async function finishDay(
 ): Promise<{ event: ActivityEvent; metrics: AdapterMetric[] }> {
   const dayStart = Date.parse(`${tally.date}T00:00:00Z`);
   const day: Window = { start: dayStart, end: dayStart + DAY_MS };
+  const placement = finishedDayPlacement(day, now);
   const withinRetention = day.start >= now.getTime() - plan.auditRetentionMs;
 
   let activeUsers: number | undefined;
@@ -660,19 +677,23 @@ async function finishDay(
   } else {
     const rows = await queryLogs(http, credential, ref, day, ACTIVE_USERS_SQL, ActiveUsersRowSchema);
     activeUsers = rows[0]?.active_users ?? 0;
-    metrics.push({
-      kind: "usage",
-      metricKey: DAILY_ACTIVE_USERS_METRIC_KEY,
-      label: "Daily active users",
-      value: activeUsers,
-      unit: "users",
-      timeframe: { type: "period", start: new Date(day.start), end: new Date(day.end) },
-      externalAccountId: ref,
-      retrievedAt: now,
-      provenance: { source: "provider_api", endpoint: LOGS_ENDPOINT },
-    });
+    // A day too old to be stated still has its count in the daily summary below.
+    if (placement !== undefined) {
+      metrics.push({
+        kind: "usage",
+        metricKey: DAILY_ACTIVE_USERS_METRIC_KEY,
+        label: "Daily active users",
+        value: activeUsers,
+        unit: "users",
+        timeframe: { type: "period", start: new Date(day.start), end: new Date(day.end) },
+        externalAccountId: ref,
+        retrievedAt: now,
+        provenance: { source: "provider_api", endpoint: LOGS_ENDPOINT },
+        ...placement,
+      });
+    }
   }
-  const logins = loginsMetric(tally, day, ref, now);
+  const logins = placement === undefined ? undefined : loginsMetric(tally, day, placement, ref, now);
   if (logins !== undefined) metrics.push(logins);
 
   const title =

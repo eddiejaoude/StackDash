@@ -23,7 +23,6 @@ import {
   RESEND_TEAM_EXTERNAL_ID,
   RESEND_USER_AGENT,
   RESEND_WEBHOOK_HEADERS,
-  RESEND_WEBHOOK_TOLERANCE_SECONDS,
   resendAdapter,
   resendWebhookSignature,
 } from "./index";
@@ -715,7 +714,6 @@ describe("resendAdapter webhooks", () => {
     signature: string | null;
     secret: Secret;
     signedId: string;
-    signedBody: string;
   }>;
 
   // A delivery as Resend sends it through Svix. Each option bends one part for a boundary test.
@@ -731,7 +729,7 @@ describe("resendAdapter webhooks", () => {
             options.secret ?? SIGNING_SECRET,
             options.signedId ?? id ?? "",
             timestamp ?? "",
-            new TextEncoder().encode(options.signedBody ?? rawBody),
+            new TextEncoder().encode(rawBody),
           )
         : options.signature;
     if (signature !== null) headers.set(RESEND_WEBHOOK_HEADERS.signature, signature);
@@ -867,34 +865,20 @@ describe("resendAdapter webhooks", () => {
     expect(logger.warn).toHaveBeenCalledExactlyOnceWith("resend.webhook.unreadable", { type: "domain.updated" });
   });
 
-  const TOLERANCE = RESEND_WEBHOOK_TOLERANCE_SECONDS;
-  const seconds = (offset: number) => String(NOW.getTime() / 1000 + offset);
-
+  // The scheme itself (freshness, delivery id rules, entry versions, rotation) is tested once in
+  // src/lib/webhooks/standard-webhooks.test.ts. These prove Resend's verify reads Svix's headers
+  // and the stored secret's key.
   it.each<[string, string, Delivery, string]>([
-    ["no signature header", BODY, { signature: null }, "missing_signature"],
-    ["an empty signature header", BODY, { signature: "" }, "missing_signature"],
-    ["no timestamp header", BODY, { timestamp: null, signature: "v1,AAAA" }, "missing_signature"],
-    ["a timestamp that is not whole seconds", BODY, { timestamp: "1785240000.5" }, "malformed"],
-    ["a timestamp in milliseconds past twelve digits", BODY, { timestamp: String(NOW.getTime() * 10) }, "malformed"],
-    ["a timestamp one second past the tolerance", BODY, { timestamp: seconds(-TOLERANCE - 1) }, "stale"],
-    ["a timestamp one second past the tolerance in the future", BODY, { timestamp: seconds(TOLERANCE + 1) }, "stale"],
+    ["no svix-signature", BODY, { signature: null }, "missing_signature"],
+    ["no svix-timestamp", BODY, { timestamp: null, signature: "v1,AAAA" }, "missing_signature"],
     ["no svix-id", BODY, { id: null, signedId: DELIVERY_ID }, "malformed"],
-    ["a blank svix-id", BODY, { id: "   ", signedId: DELIVERY_ID }, "malformed"],
-    ["an svix-id of 201 characters", BODY, { id: "m".repeat(201) }, "malformed"],
     ["a signature made with another secret", BODY, { secret: new Secret(["whsec", Buffer.from("another-synthetic-signing-key-32").toString("base64")].join("_")) }, "bad_signature"],
-    ["a tampered body", BODY.replace("example.com", "evil.example"), { signedBody: BODY }, "bad_signature"],
-    // A captured delivery re-sent under a new id: the id is part of what Svix signs.
-    ["a valid delivery replayed under another svix-id", BODY, { id: "msg_replayed", signedId: DELIVERY_ID }, "bad_signature"],
-    ["a signature without its v1 prefix", BODY, { signature: resendWebhookSignature(SIGNING_SECRET, DELIVERY_ID, NOW_SECONDS, new TextEncoder().encode(BODY)).slice(3) }, "bad_signature"],
-    ["a signature under another version", BODY, { signature: resendWebhookSignature(SIGNING_SECRET, DELIVERY_ID, NOW_SECONDS, new TextEncoder().encode(BODY)).replace("v1,", "v2,") }, "bad_signature"],
   ])("rejects a delivery with %s (boundary)", (_case, body, options, reason) => {
     expect(descriptor().verify(delivery(body, options), SIGNING_SECRET, NOW)).toEqual({ ok: false, reason });
   });
 
   it.each([
-    ["whsec_ alone", "whsec_"],
     ["a key shorter than 16 bytes", `whsec_${Buffer.from("fifteen-bytes!!").toString("base64")}`],
-    ["whitespace only", "   "],
   ])("verifies nothing with a stored secret that is %s (boundary)", (_case, stored) => {
     // Signed with a valid secret: the point is that the stored one can never match anything.
     expect(descriptor().verify(delivery(BODY), new Secret(stored), NOW)).toEqual({ ok: false, reason: "bad_signature" });
@@ -902,19 +886,6 @@ describe("resendAdapter webhooks", () => {
 
   it("refuses to sign with a secret that is too short (boundary)", () => {
     expect(() => resendWebhookSignature(new Secret("whsec_"), DELIVERY_ID, NOW_SECONDS, new Uint8Array())).toThrow(RangeError);
-  });
-
-  it.each([
-    ["exactly at the tolerance in the past", seconds(-TOLERANCE)],
-    ["exactly at the tolerance in the future", seconds(TOLERANCE)],
-  ])("accepts a timestamp %s (boundary)", (_case, timestamp) => {
-    expect(descriptor().verify(delivery(BODY, { timestamp }), SIGNING_SECRET, NOW)).toEqual({ ok: true, deliveryId: DELIVERY_ID });
-  });
-
-  it("accepts a delivery signed under two secrets while Resend rotates, when either matches", () => {
-    const valid = resendWebhookSignature(SIGNING_SECRET, DELIVERY_ID, NOW_SECONDS, new TextEncoder().encode(BODY));
-    const old = "v1,bm9ldHUjKzFob2VudXRob2VodWUzMjRvdWVvdW9ldQo=";
-    expect(descriptor().verify(delivery(BODY, { signature: `${old} ${valid}` }), SIGNING_SECRET, NOW)).toEqual({ ok: true, deliveryId: DELIVERY_ID });
   });
 
   it("accepts a secret pasted without its whsec_ prefix, as Svix's libraries do", () => {

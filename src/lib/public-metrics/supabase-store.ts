@@ -123,17 +123,27 @@ export function createSupabaseMetricStore(
       // that one and cannot be cut either. A disconnected (revoked) connection keeps its rows, but
       // the user asked StackDash to stop using them, so its accounts drop out and the metric reads
       // "not connected". The scheduler and the daily summary skip revoked connections the same way
-      // (src/lib/jobs/store.ts).
+      // (src/lib/jobs/store.ts). Read in lists of ids (foldByIdChunks), so ACCOUNTS_LIMIT distinct
+      // connections never put one filter past the gateway's request target limit.
+      type ConnectionRow = Pick<Database["public"]["Tables"]["connections"]["Row"], "id" | "provider" | "created_at" | "last_synced_at" | "granted_scopes">;
       const connectionIds = [...new Set(accounts.data.map((account) => account.connection_id))];
-      const connections = await db
-        .from("connections")
-        .select("id, provider, created_at, last_synced_at, granted_scopes")
-        .eq("workspace_id", workspaceId)
-        .in("id", connectionIds)
-        .neq("status", "revoked")
-        .limit(connectionIds.length);
-      if (connections.error) throw new Error("Failed to load the workspace's connections", { cause: connections.error });
-      const byId = new Map(connections.data.map((connection) => [connection.id, connection]));
+      const connections = await foldByIdChunks<ConnectionRow[], ConnectionRow[]>(
+        connectionIds,
+        async (ids) => {
+          const read = await db
+            .from("connections")
+            .select("id, provider, created_at, last_synced_at, granted_scopes")
+            .eq("workspace_id", workspaceId)
+            .in("id", ids)
+            .neq("status", "revoked")
+            .limit(ids.length);
+          if (read.error) throw new Error("Failed to load the workspace's connections", { cause: read.error });
+          return read.data;
+        },
+        (rows, reads) => rows.concat(...reads),
+        [],
+      );
+      const byId = new Map(connections.map((connection) => [connection.id, connection]));
       return accounts.data.flatMap((account) => {
         const connection = byId.get(account.connection_id);
         if (connection === undefined) return [];

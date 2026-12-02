@@ -192,12 +192,14 @@ describe("insertWebhookEndpoint and loadWebhookEndpoint (#28)", () => {
     expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
   });
 
-  it("loads nothing once the key that sealed the secret is no longer configured (boundary: key rotated away)", async () => {
-    readEndpoint(await sealed("whsec-test"));
+  it("loads nothing once the key that sealed the secret is no longer configured, and logs that key's id (boundary: key rotated away)", async () => {
+    const row = await sealed("whsec-test");
+    readEndpoint(row);
     vi.stubEnv("STACKDASH_ENCRYPTION_KEY", randomBytes(32).toString("base64"));
-    vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
 
     expect(await loadWebhookEndpoint(ENDPOINT_ID)).toBeNull();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("webhook_endpoint.secret_unreadable", { endpointId: ENDPOINT_ID, keyId: row.key_id });
   });
 });
 
