@@ -246,8 +246,9 @@ const DAY_MS = 86_400_000;
  * periods do, while rolling windows such as "last 30 days" start at an arbitrary instant and
  * would count the same spend twice. A finished month (`isFinishedMonth`) was read after its month
  * ended, as the month's final total, so it counts only as of an instant inside that month (the
- * daily summary of the month's last day, where it stands in for that day's last live reading),
- * never once the month is over.
+ * daily summary of the month's last day, where it stands in for that day's last live reading;
+ * `buildDailySummary` leaves out those of an account first synced after that day), never once
+ * the month is over.
  */
 export function isCurrentPeriod(row: SnapshotInput, now: Date): boolean {
   if (row.point_at !== null) return true;
