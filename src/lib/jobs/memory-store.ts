@@ -134,6 +134,7 @@ export class MemoryJobStore implements JobStore {
       included: true,
       sync_cursor: null,
       first_synced_at: null,
+      last_synced_at: null,
       events_covered_from: null,
       events_history_legacy: false,
       created_at: this.#nowIso(),
