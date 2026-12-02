@@ -9,6 +9,7 @@ import { stripeAdapter } from "@/lib/adapters/stripe";
 import { Secret, type LiveProviderId, type OAuthCredential, type ProviderAdapter, type ProviderId } from "@/lib/adapters/types";
 import { memoryNotificationDeps } from "@/lib/notifications/memory-store";
 
+import type { TickRecorder } from "./heartbeat";
 import { MemoryJobStore } from "./memory-store";
 import { TICK_CLAIM_LIMIT, type TickResult } from "./runner";
 import { PARKED_SYNC_AFTER_MS, type EventRow } from "./store";
@@ -355,20 +356,42 @@ function syncDeps(store: MemoryJobStore, getAdapter: SyncDeps["getAdapter"], now
   };
 }
 
+/** A tick recorder that keeps every record in order: a start (`finishedAt` null), then a finish. */
+function recordingRecorder(): { recorder: TickRecorder; records: Array<{ startedAt: Date; finishedAt: Date | null }> } {
+  const records: Array<{ startedAt: Date; finishedAt: Date | null }> = [];
+  return {
+    records,
+    recorder: {
+      started: async (startedAt) => {
+        records.push({ startedAt, finishedAt: null });
+      },
+      finished: async (startedAt, finishedAt) => {
+        records.push({ startedAt, finishedAt });
+      },
+    },
+  };
+}
+
 describe("runWatchTick", () => {
-  it("syncs more simulated connections in one tick than the route's claim limit", async () => {
+  it("syncs more simulated connections in one tick than the route's claim limit, and records the tick in the heartbeat", async () => {
     const store = new MemoryJobStore(() => NOW);
     const count = TICK_CLAIM_LIMIT + 5;
     for (let index = 0; index < count; index += 1) addSimulatedConnection(store, "stripe");
     const deps = syncDeps(store, () => simulatedAdapters.stripe);
+    const { recorder, records } = recordingRecorder();
 
-    const { result } = await runWatchTick(deps);
+    const { result } = await runWatchTick(deps, recorder);
 
     expect(WATCH_CLAIM_LIMIT).toBeGreaterThan(count);
     expect(result.failed).toBe(0);
     const syncs = store.jobs.filter((job) => job.kind === "sync");
     expect(syncs).toHaveLength(count);
     expect(syncs.every((job) => job.status === "succeeded")).toBe(true);
+    // The instance overview shows the scheduler running while a local watch ticks (#762).
+    expect(records).toEqual([
+      { startedAt: NOW, finishedAt: null },
+      { startedAt: NOW, finishedAt: NOW },
+    ]);
   });
 });
 
@@ -413,11 +436,12 @@ describe("a watch window at a higher volume", () => {
       }
     }
     const deps = withSimulatedEventVolume(base, volume);
+    const { recorder } = recordingRecorder();
     let written = 0;
     let claimed = 0;
     for (let iteration = 0; iteration < 6; iteration += 1) {
       await store.markSimulatedSyncsDue(now);
-      const { result, eventsWritten } = await runWatchTick(deps);
+      const { result, eventsWritten } = await runWatchTick(deps, recorder);
       expect(result.failed).toBe(0);
       written += eventsWritten;
       claimed += result.claimed;
