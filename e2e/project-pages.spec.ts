@@ -6,6 +6,7 @@ import { request as playwrightRequest, type Browser, type Page } from "@playwrig
 import { expect, ownerTest, viewerTest } from "./fixtures/auth";
 import { expectNoAxeViolations } from "./fixtures/axe";
 import { adminClient, createTestWorkspace, deleteTestWorkspace, type TestWorkspace } from "./fixtures/db";
+import { expectHydrated } from "./fixtures/hydration";
 import { claimHandle, publishStars, seedIncludedAccounts, seedProjectWithHistory, STARS_TODAY, turnOnPage } from "./fixtures/public-pages";
 import { watchLiveRefresh } from "./fixtures/realtime";
 
@@ -398,7 +399,8 @@ ownerTest.describe("workspace handles as the owner", () => {
       await page.keyboard.press("Tab");
       await expect(save).toBeFocused();
       await page.keyboard.press("Enter");
-      await expect(page).toHaveURL(`/w/${handle}/settings?handle=saved`);
+      // Settings arrives with ?handle=saved and then drops it from the address.
+      await expect(page).toHaveURL(`/w/${handle}/settings`);
       const saved = `Saved. This workspace now opens at /w/${handle}/ and its public project pages at /@${handle}/.`;
       await expect(page.getByRole("status").filter({ hasText: saved })).toBeVisible();
       await expect(field).toBeFocused();
@@ -413,6 +415,15 @@ ownerTest.describe("workspace handles as the owner", () => {
       await page.keyboard.press("Tab");
       await expect(section.getByRole("button", { name: "Remove handle" })).toBeFocused();
       await expectNoAxeViolations(page);
+
+      // So a reload opens Settings plainly: no message, and focus stays at the start of the page.
+      await page.reload();
+      await expectHydrated(page);
+      await expect(page).toHaveURL(`/w/${handle}/settings`);
+      await expect(field).toHaveValue(handle);
+      await expect(page.getByRole("status").filter({ hasText: saved })).toHaveCount(0);
+      await expect(field).not.toBeFocused();
+      await expect(field).not.toHaveAccessibleDescription(/Saved\./);
 
       // The publishing page links to the handle address.
       await page.goto(`/w/${handle}/projects/${projectId}/public-metrics`);
@@ -438,7 +449,7 @@ ownerTest.describe("workspace handles as the owner", () => {
       await expect(section).toContainText(`This workspace opens at /w/${handle}/ and its public project pages at /@${handle}/.`);
       await save.click();
       await change.getByRole("button", { name: "Change handle" }).click();
-      await expect(page).toHaveURL(`/w/${renamed}/settings?handle=saved`);
+      await expect(page).toHaveURL(`/w/${renamed}/settings`);
       await expect(
         page.getByRole("status").filter({ hasText: `Saved. This workspace now opens at /w/${renamed}/ and its public project pages at /@${renamed}/.` }),
       ).toBeVisible();
@@ -457,7 +468,7 @@ ownerTest.describe("workspace handles as the owner", () => {
       await expect(removeButton).toBeFocused();
       await removeButton.click();
       await remove.getByRole("button", { name: "Remove handle" }).click();
-      await expect(page).toHaveURL(`/w/${workspace.slug}/settings?handle=removed`);
+      await expect(page).toHaveURL(`/w/${workspace.slug}/settings`);
       await expect(
         page
           .getByRole("status")

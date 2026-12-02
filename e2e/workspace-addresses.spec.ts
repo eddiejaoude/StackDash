@@ -100,7 +100,7 @@ ownerTest.describe("workspace addresses as a member", () => {
       await page.keyboard.press("Tab");
       await expect(section.getByRole("button", { name: "Save handle" })).toBeFocused();
       await page.keyboard.press("Enter");
-      await expect(page).toHaveURL(`/w/${handle}/settings?handle=saved`);
+      await expect(page).toHaveURL(`/w/${handle}/settings`);
       await expect(field).toBeFocused();
       await expectNoAxeViolations(page);
 
@@ -270,7 +270,7 @@ ownerTest.describe("workspace addresses as a member", () => {
       await section.getByRole("textbox", { name: "Handle" }).fill(second);
       await section.getByRole("button", { name: "Save handle" }).click();
       await other.getByRole("dialog", { name: `Change the handle to ${second}?` }).getByRole("button", { name: "Change handle" }).click();
-      await expect(other).toHaveURL(`/w/${second}/settings?handle=saved`);
+      await expect(other).toHaveURL(`/w/${second}/settings`);
       await other.close();
 
       const renamed = `${workspace.name} renamed`;

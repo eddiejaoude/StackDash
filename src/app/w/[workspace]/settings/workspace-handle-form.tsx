@@ -13,7 +13,7 @@ import {
   type ModalDialogHandle,
 } from "@/components/ui/modal-dialog";
 import { HANDLE_MAX, HANDLE_MIN, handleSchema } from "@/lib/workspaces/handles";
-import type { HandleChange } from "@/lib/workspaces/paths";
+import { HANDLE_CHANGE_PARAM, type HandleChange } from "@/lib/workspaces/paths";
 
 import { removeWorkspaceHandle, setWorkspaceHandle, type WorkspaceHandleResult } from "./actions";
 
@@ -58,7 +58,8 @@ function arrivalMessage(arrival: HandleChange | null, currentHandle: string | nu
  * A saved or removed handle moves the workspace to a new address, so the action ends on Settings
  * there and this form mounts afresh with `arrival` saying what changed. It starts in the field, as
  * the user left it, and the field's description carries the result, because a status region that
- * mounts with its text is not announced by every screen reader.
+ * mounts with its text is not announced by every screen reader. The form then drops the change from
+ * the address, so a reload or a copied link opens Settings plainly, without the message or the focus.
  */
 export function WorkspaceHandleForm({
   workspaceSlug,
@@ -89,7 +90,12 @@ export function WorkspaceHandleForm({
 
   useEffect(() => {
     if (arrived !== null) inputRef.current?.focus();
-  }, [arrived]);
+    if (arrival === null) return;
+    // Next keeps its router in step with replaceState, and nothing is fetched again.
+    const url = new URL(window.location.href);
+    url.searchParams.delete(HANDLE_CHANGE_PARAM);
+    window.history.replaceState(null, "", url);
+  }, [arrival, arrived]);
 
   const [, saveAction, saving] = useActionState<WorkspaceHandleResult | null, FormData>(async (previous, formData) => {
     setShowingArrival(false);
