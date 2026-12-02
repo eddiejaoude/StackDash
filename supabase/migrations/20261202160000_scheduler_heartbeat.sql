@@ -14,9 +14,12 @@
 -- Service role only, like credential_refresh_locks: RLS on, no policies, no grants to anon or
 -- authenticated.
 --
--- Expand only: a new table and function. The previous deployment records nothing, so between the
--- migration and the promote no new start is recorded and, after 5 minutes, the overview and the
--- health route report the scheduler stopped; the first tick of the promoted deployment clears it.
+-- Expand only: a new table and function. The deployment running when it is applied neither records
+-- ticks nor reads them: it has no /api/health (the address answers 404), and its overview judges
+-- the scheduler by the queue. So the table stays empty until the deployment that ships this
+-- migration is promoted and its first tick records itself: from the promote, the overview shows the
+-- scheduler not running and /api/health answers 503 for up to a minute (pg_cron calls the tick
+-- every minute), then 200. A monitor pointed at the route before the promote gets 404 until then.
 
 create table public.scheduler_heartbeat (
   id boolean primary key default true constraint scheduler_heartbeat_one_row check (id),
