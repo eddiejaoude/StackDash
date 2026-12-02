@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { z } from "zod";
 
 import {
   credentialAad,
@@ -22,146 +23,126 @@ import type { Database } from "@/lib/supabase/database.types";
  */
 
 type Admin = SupabaseClient<Database>;
+type Tables = Database["public"]["Tables"];
 
 export const BATCH_SIZE = 100;
 
 export type Counts = { scanned: number; rotated: number; skipped: number; unreadable: number };
 
-export type SealedRow = { id: string; workspace_id: string; key_id: string; iv: string; ciphertext: string; auth_tag: string };
+/**
+ * One sealed row as the rotation reads it. `id` is the value of its table's unique key
+ * (SealedSpec.key), selected under that name, which is also the id its associated data binds: not
+ * necessarily the row's own `id` column.
+ */
+const SealedRowSchema = z.object({
+  id: z.string(),
+  workspace_id: z.string(),
+  key_id: z.string(),
+  iv: z.string(),
+  ciphertext: z.string(),
+  auth_tag: z.string(),
+});
+export type SealedRow = z.infer<typeof SealedRowSchema>;
+const SealedRowsSchema = z.array(SealedRowSchema);
 
 /** One table of sealed rows: how to page through it, bind a row's ciphertext, and replace it. */
 export type SealedTable = {
   label: string;
   aad: (row: SealedRow) => string;
-  /** Rows not on the current key, after `cursor` by primary key, at most BATCH_SIZE. */
+  /** Rows not on the current key, after `cursor` by the table's unique key, at most BATCH_SIZE. */
   page: (cursor: string | null) => Promise<SealedRow[]>;
   /** Compare-and-set on the old key id and IV. False when the row changed since it was read. */
   replace: (row: SealedRow, sealed: Pick<SealedRow, "key_id" | "iv" | "ciphertext" | "auth_tag">) => Promise<boolean>;
   remaining: () => Promise<number | null>;
 };
 
+/** Every table whose rows carry the sealed columns, read from the generated types. */
+type SealedTableName = { [T in keyof Tables]: "auth_tag" extends keyof Tables[T]["Row"] ? T : never }[keyof Tables];
+
+type SealedSpec<T extends SealedTableName> = Readonly<{
+  table: T;
+  /**
+   * A unique, ordered key of the table: the keyset cursor `page` filters with `gt`, the row the
+   * compare-and-set targets, and the id the associated data binds.
+   */
+  key: keyof Tables[T]["Row"] & string;
+  aad: (workspaceId: string, id: string) => string;
+}>;
+
 /**
  * Every table holding secrets sealed under the encryption key: connection credentials, alert
- * channel URLs, then per-connection webhook endpoint secrets. A sealed table missing here keeps its
- * rows on the old key while "remaining" reads 0, and they become unreadable once that key is gone.
+ * channel URLs, then per-connection webhook endpoint secrets. A sealed table missing here would keep
+ * its rows on the old key while "remaining" reads 0, and they would become unreadable once that key
+ * is gone (#764), so the record is typed over every table with the sealed columns: a new one fails
+ * the typecheck until it is listed. `oauth_states` seals its code verifier under other column
+ * names and is not rotated: its rows expire within minutes (docs/operations/deploy.md).
  */
+const SEALED: { readonly [T in SealedTableName]: SealedSpec<T> } = {
+  connection_credentials: { table: "connection_credentials", key: "connection_id", aad: credentialAad },
+  notification_destination_secrets: { table: "notification_destination_secrets", key: "destination_id", aad: destinationSecretAad },
+  // Keyed by connection_id rather than the endpoint's own id: it is unique (one endpoint per
+  // connection, webhook_endpoints_connection_id_key, which also indexes the keyset order) and it
+  // is what the associated data binds, so the row shape and AAD match the other tables.
+  webhook_endpoints: { table: "webhook_endpoints", key: "connection_id", aad: webhookEndpointSecretAad },
+};
+
+/** The tables in SEALED, in its order, read and written with `supabase` against the current `keyId`. */
 export function sealedTables(supabase: Admin, keyId: string): SealedTable[] {
-  return [
-    {
-      label: "connection_credentials",
-      aad: (row) => credentialAad(row.workspace_id, row.id),
-      async page(cursor) {
-        let query = supabase
-          .from("connection_credentials")
-          .select("connection_id, workspace_id, key_id, iv, ciphertext, auth_tag")
-          .neq("key_id", keyId)
-          .order("connection_id", { ascending: true })
-          .limit(BATCH_SIZE);
-        if (cursor !== null) query = query.gt("connection_id", cursor);
-        const { data, error } = await query;
-        if (error) throw new Error(`Reading connection_credentials failed (code ${error.code}).`);
-        return data.map(({ connection_id, ...rest }) => ({ id: connection_id, ...rest }));
-      },
-      async replace(row, sealed) {
-        const { data, error } = await supabase
-          .from("connection_credentials")
-          .update({ ...sealed, updated_at: new Date().toISOString() })
-          .eq("connection_id", row.id)
-          .eq("key_id", row.key_id)
-          .eq("iv", row.iv)
-          .select("connection_id");
-        if (error) throw new Error(`Updating connection_credentials failed (code ${error.code}).`);
-        return data.length > 0;
-      },
-      async remaining() {
-        const { count, error } = await supabase
-          .from("connection_credentials")
-          .select("connection_id", { count: "exact", head: true })
-          .neq("key_id", keyId);
-        if (error) throw new Error(`Counting connection_credentials failed (code ${error.code}).`);
-        return count;
-      },
+  return Object.values(SEALED).map((spec) => sealedTable(supabase, keyId, spec));
+}
+
+/**
+ * The page, compare-and-set, and count of one table, written once for all of them. The key column
+ * reaches PostgREST as a plain string, its untyped column overload (SEALED is what checks it is a
+ * column of the table), and is selected renamed to `id`. The typed client cannot infer rows from a
+ * select built that way, so they are parsed instead, and a shape error names the table, never a
+ * value.
+ */
+function sealedTable(
+  supabase: Admin,
+  keyId: string,
+  { table, key, aad }: Readonly<{ table: SealedTableName; key: string; aad: (workspaceId: string, id: string) => string }>,
+): SealedTable {
+  return {
+    label: table,
+    aad: (row) => aad(row.workspace_id, row.id),
+    async page(cursor) {
+      let query = supabase
+        .from(table)
+        .select(`id:${key}, workspace_id, key_id, iv, ciphertext, auth_tag`)
+        .neq("key_id", keyId)
+        .order(key, { ascending: true })
+        .limit(BATCH_SIZE);
+      if (cursor !== null) query = query.gt(key, cursor);
+      const { data, error } = await query;
+      if (error) throw new Error(`Reading ${table} failed (code ${error.code}).`);
+      const rows = SealedRowsSchema.safeParse(data);
+      if (!rows.success) throw new Error(`Reading ${table} returned rows of an unexpected shape.`);
+      return rows.data;
     },
-    {
-      label: "notification_destination_secrets",
-      aad: (row) => destinationSecretAad(row.workspace_id, row.id),
-      async page(cursor) {
-        let query = supabase
-          .from("notification_destination_secrets")
-          .select("destination_id, workspace_id, key_id, iv, ciphertext, auth_tag")
-          .neq("key_id", keyId)
-          .order("destination_id", { ascending: true })
-          .limit(BATCH_SIZE);
-        if (cursor !== null) query = query.gt("destination_id", cursor);
-        const { data, error } = await query;
-        if (error) throw new Error(`Reading notification_destination_secrets failed (code ${error.code}).`);
-        return data.map(({ destination_id, ...rest }) => ({ id: destination_id, ...rest }));
-      },
-      async replace(row, sealed) {
-        const { data, error } = await supabase
-          .from("notification_destination_secrets")
-          .update({ ...sealed, updated_at: new Date().toISOString() })
-          .eq("destination_id", row.id)
-          .eq("key_id", row.key_id)
-          .eq("iv", row.iv)
-          .select("destination_id");
-        if (error) throw new Error(`Updating notification_destination_secrets failed (code ${error.code}).`);
-        return data.length > 0;
-      },
-      async remaining() {
-        const { count, error } = await supabase
-          .from("notification_destination_secrets")
-          .select("destination_id", { count: "exact", head: true })
-          .neq("key_id", keyId);
-        if (error) throw new Error(`Counting notification_destination_secrets failed (code ${error.code}).`);
-        return count;
-      },
+    async replace(row, sealed) {
+      const { data, error } = await supabase
+        .from(table)
+        .update({ ...sealed, updated_at: new Date().toISOString() })
+        .eq(key, row.id)
+        .eq("key_id", row.key_id)
+        .eq("iv", row.iv)
+        .select(key);
+      if (error) throw new Error(`Updating ${table} failed (code ${error.code}).`);
+      return data.length > 0;
     },
-    // Keyed by connection_id rather than the endpoint's own id: it is unique (one endpoint per
-    // connection, webhook_endpoints_connection_id_key, which also indexes the keyset order) and it
-    // is what the associated data binds, so the row shape and AAD match the other tables.
-    {
-      label: "webhook_endpoints",
-      aad: (row) => webhookEndpointSecretAad(row.workspace_id, row.id),
-      async page(cursor) {
-        let query = supabase
-          .from("webhook_endpoints")
-          .select("connection_id, workspace_id, key_id, iv, ciphertext, auth_tag")
-          .neq("key_id", keyId)
-          .order("connection_id", { ascending: true })
-          .limit(BATCH_SIZE);
-        if (cursor !== null) query = query.gt("connection_id", cursor);
-        const { data, error } = await query;
-        if (error) throw new Error(`Reading webhook_endpoints failed (code ${error.code}).`);
-        return data.map(({ connection_id, ...rest }) => ({ id: connection_id, ...rest }));
-      },
-      async replace(row, sealed) {
-        const { data, error } = await supabase
-          .from("webhook_endpoints")
-          .update({ ...sealed, updated_at: new Date().toISOString() })
-          .eq("connection_id", row.id)
-          .eq("key_id", row.key_id)
-          .eq("iv", row.iv)
-          .select("connection_id");
-        if (error) throw new Error(`Updating webhook_endpoints failed (code ${error.code}).`);
-        return data.length > 0;
-      },
-      async remaining() {
-        const { count, error } = await supabase
-          .from("webhook_endpoints")
-          .select("connection_id", { count: "exact", head: true })
-          .neq("key_id", keyId);
-        if (error) throw new Error(`Counting webhook_endpoints failed (code ${error.code}).`);
-        return count;
-      },
+    async remaining() {
+      const { count, error } = await supabase.from(table).select(key, { count: "exact", head: true }).neq("key_id", keyId);
+      if (error) throw new Error(`Counting ${table} failed (code ${error.code}).`);
+      return count;
     },
-  ];
+  };
 }
 
 export async function rotate(table: SealedTable): Promise<Counts> {
   const counts: Counts = { scanned: 0, rotated: 0, skipped: 0, unreadable: 0 };
-  // Keyset pagination by primary key: rotated rows drop out of the filter, so offsets would skip
-  // rows, while a cursor visits each remaining row exactly once per run.
+  // Keyset pagination by the table's unique key: rotated rows drop out of the filter, so offsets
+  // would skip rows, while a cursor visits each remaining row exactly once per run.
   let cursor: string | null = null;
   for (;;) {
     const rows = await table.page(cursor);
