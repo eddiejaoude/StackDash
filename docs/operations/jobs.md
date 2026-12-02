@@ -38,14 +38,14 @@ GitLab's per-project webhook work runs against a time budget (`REQUEST_BUDGET_MS
 
 ### A sync job
 
-For each included external account of the connection:
+The job reads the connection's included accounts the one synced longest ago first, those never synced before them (`external_accounts.last_synced_at`). For each one, until the time limit below:
 
 1. Load and decrypt the credential. If the access token expires within 5 minutes, refresh it under the connection's refresh lock and save the new credential before anything else.
 2. Call the adapter's `sync` with the account's stored cursor. The result is validated (`validateAdapterMetrics`, `validateAdapterEvents`); an invalid batch fails the job as `invalid_response`.
-3. Store the result: one `usage_snapshots` row per account, metric, and UTC day (upserted, so the latest row is the current value), events inserted once per `dedupe_key` (`insert_activity_events`: an event already stored only gains a body it was stored without, nothing else of it changes), then the new cursor. A billing period rollover writes one `stackdash.allowance_reset` event. An account's first completed sync (`external_accounts.first_synced_at` still null) writes one `stackdash.first_sync_summary` event of the deploys, signups, and allowance use it found, none when it found nothing, and sets `first_synced_at` with the cursor, so no later sync writes one.
+3. Store the result: one `usage_snapshots` row per account, metric, and UTC day (upserted, so the latest row is the current value), events inserted once per `dedupe_key` (`insert_activity_events`: an event already stored only gains a body it was stored without, nothing else of it changes), then the new cursor and the account's `last_synced_at`. A billing period rollover writes one `stackdash.allowance_reset` event. An account's first completed sync (`external_accounts.first_synced_at` still null) writes one `stackdash.first_sync_summary` event of the deploys, signups, and allowance use it found, none when it found nothing, and sets `first_synced_at` with the cursor, so no later sync writes one.
 4. On success: `consecutive_failures = 0`, `last_synced_at = now`, `next_sync_at = now + poll_interval_seconds`. Parts the grant could not reach are recorded in `missing_scopes`; the connection stays `active`.
 
-The sync writes its result to the connection, success or failure, only while the connection is still `active` or `failed`, checked in the same statement as the write. An uninstall delivery (see [A webhook job](#a-webhook-job)) applied while the sync ran has already marked the connection `needs_attention`, and that stays: the sync logs `sync.superseded`, keeps the data it stored, adds no `stackdash.sync_failed` event of its own unless the uninstall lands between the sync's last status read and its event (the event is written before the status, so that gap cannot be closed), creates no webhook for new sources, and ends without a retry.
+**The time limit.** The tick leases a job for 120 seconds (`TICK_LEASE_SECONDS`) and a job may start up to 50 seconds into the tick (`TICK_BUDGET_MS`), so a sync has about 70 seconds. The runner passes the sync a deadline, the lease end less one adapter timeout (`SYNC_DEADLINE_MARGIN_MS`, 15 seconds, so the account already in flight ends within the lease), and the sync starts no further account, and no after-sync webhook pass, once it is reached (`sync.partial` in the log, with the counts synced and unreached). It keeps everything it stored and ends as a succeeded, partial sync. Because the accounts are read oldest sync first, the ones it did not reach are first in line on the next scheduled run, so a connection with more included accounts than fit in one sync (GitHub budgets its own time within the 70 seconds, `docs/providers/github.md`; the other providers do not) reaches every one of them across consecutive runs. A sync whose lease still expires, because one account outran the whole lease or the tick died, is settled as an overrun on the next tick (see [Failures and retries](#failures-and-retries)).
 
 ### A webhook job
 
@@ -90,10 +90,13 @@ Polling keeps running on its schedule: it catches a delivery that never arrived 
 | `auth_revoked`, `permission_missing`, no stored credential | `needs_attention` at once | Failed, no retry |
 | `rate_limited` | Stays `active` while retrying | Retried after `Retry-After` (at most a day), or the backoff below when absent |
 | `provider_unavailable`, `timeout`, `invalid_response`, anything unexpected | Stays `active` while retrying | Retried with exponential backoff and full jitter: a random delay in [0, min(1 h, 60 s x 2^(attempt-1))] |
+| `lease_expired` (the sync's lease expired before its tick finished it) | Stays `active` while retrying | Settled by the next tick (`claim_sync_overruns`, `settleSyncOverrun`): retried with the backoff above |
 
 After 5 attempts the job fails and the connection becomes `failed`; the scheduler tries it again once an hour, one attempt per run, until a sync succeeds. Every failure records `last_error_code` and `last_error_reference` (the reference id in the server logs).
 
-The timeline gets exactly one `stackdash.sync_failed` event per failure episode. An episode starts when a connection leaves `active` for `needs_attention` or `failed`; retries and later failed runs in the same episode add nothing. The event names the provider and account and says to reconnect. A successful sync ends the episode, so the next failure writes a new event.
+A `lease_expired` failure is a sync the tick cut off, not a provider error (see **The time limit** above): the deadline keeps most syncs from reaching it, but one account that outruns the whole lease, or a tick that dies mid-sync, still leaves the job's lease to expire while it is `running` with `started_at` set. The next tick finds it with `claim_sync_overruns` and settles it as a failed attempt through the same path a provider failure takes, so a connection cut off this way records `lease_expired` and, after repeated cut-offs, reaches `failed` with one `stackdash.sync_failed` event and the hourly retry, rather than being re-queued every couple of minutes without end. A job the tick claimed but never started (its `started_at` is null when the lease expires) is a different case: the claim functions return it to the queue without spending an attempt, so a dying tick costs its unstarted jobs nothing.
+
+The timeline gets exactly one `stackdash.sync_failed` event per failure episode. An episode starts when a connection leaves `active` for `needs_attention` or `failed`; retries and later failed runs in the same episode add nothing. The event names the provider and account and says to reconnect, except a `lease_expired` episode, which says the sync did not finish in time and to exclude accounts the connection does not need. A successful sync ends the episode, so the next failure writes a new event.
 
 ### Sync now
 
@@ -241,6 +244,6 @@ Alert email needs a Resend account with a verified sending domain on a self-host
 ## Where to look when syncs stop
 
 - `connections.status`, `last_error_code`, `last_error_reference` for one connection; search the server logs for the reference id.
-- `sync_jobs` for the queue: `status`, `attempts`, `run_after`, `error_code`. A `running` job whose `locked_until` passed belongs to a tick that died; the next tick reclaims it.
+- `sync_jobs` for the queue: `status`, `attempts`, `run_after`, `started_at`, `error_code`. A `running` job whose `locked_until` passed belongs to a tick that died or was cut off: the next tick settles a sync it had started (`started_at` set) as a `lease_expired` attempt, re-queues one it had not started (`started_at` null) without spending an attempt, and reclaims any other kind.
 - `webhook_deliveries` (`status`, `received_at`, `processed_at`) and the `webhook` jobs in `sync_jobs` for pushed events; `webhook.rejected` and `webhook.secret_missing` in the server logs for deliveries the route refused.
 - `cron.job_run_details` and `net._http_response` for whether ticks reach the app at all.
