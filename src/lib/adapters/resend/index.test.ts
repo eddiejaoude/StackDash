@@ -714,7 +714,6 @@ describe("resendAdapter webhooks", () => {
     signature: string | null;
     secret: Secret;
     signedId: string;
-    signedBody: string;
   }>;
 
   // A delivery as Resend sends it through Svix. Each option bends one part for a boundary test.
@@ -730,7 +729,7 @@ describe("resendAdapter webhooks", () => {
             options.secret ?? SIGNING_SECRET,
             options.signedId ?? id ?? "",
             timestamp ?? "",
-            new TextEncoder().encode(options.signedBody ?? rawBody),
+            new TextEncoder().encode(rawBody),
           )
         : options.signature;
     if (signature !== null) headers.set(RESEND_WEBHOOK_HEADERS.signature, signature);
