@@ -433,6 +433,7 @@ describe("webhook delivery outcome stored as JSON (#28)", () => {
     },
     { kind: "events", externalAccountId: "fake-acct-1", events: [] },
     { kind: "events", externalAccountId: "fake-acct-1", installationId: "fake-installation-1", events: [event] },
+    { kind: "events", externalAccountId: "fake-acct-1", events: [{ ...event, attributes: { environment: "production", target: "production" } }] },
     { kind: "uninstalled", externalAccountId: "fake-acct-1", occurredAt: new Date("2026-11-14T08:00:00.000Z") },
     { kind: "uninstalled", by: "account", externalAccountId: "fake-acct-1", occurredAt: new Date("2026-11-14T08:00:00.000Z") },
     { kind: "uninstalled", by: "installation", installationId: "fake-installation-1", occurredAt: new Date("2026-11-14T08:00:00.000Z") },
@@ -477,6 +478,10 @@ describe("webhook delivery outcome stored as JSON (#28)", () => {
     { name: "an unknown kind", value: { kind: "deleted", externalAccountId: "fake-acct-1" } },
     { name: "a field the outcome does not name", value: { kind: "ignored", reason: "test", payload: "raw body" } },
     { name: "an event field the model does not name", value: { kind: "events", externalAccountId: "fake-acct-1", events: [{ ...storedEvent, author: "someone" }] } },
+    {
+      name: "an event attribute the model does not name (#155)",
+      value: { kind: "events", externalAccountId: "fake-acct-1", events: [{ ...storedEvent, attributes: { environment: "production", author: "someone" } }] },
+    },
     { name: "an occurredAt that is not an ISO instant", value: { kind: "events", externalAccountId: "fake-acct-1", events: [{ ...storedEvent, occurredAt: "yesterday" }] } },
     { name: "an uninstall without occurredAt", value: { kind: "uninstalled", externalAccountId: "fake-acct-1" } },
     { name: "an uninstall occurredAt that is not an ISO instant", value: { kind: "uninstalled", externalAccountId: "fake-acct-1", occurredAt: "yesterday" } },

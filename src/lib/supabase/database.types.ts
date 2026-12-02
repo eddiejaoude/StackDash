@@ -41,14 +41,14 @@ isOneToOne: false
                   ]
                 },"activity_events": {
                   Row: {
-                    "body": string | null,"connection_id": string | null,"created_at": string,"dedupe_key": string,"external_account_id": string | null,"id": string,"occurred_at": string,"provider": Database["public"]['Enums']["provider_id"] | null,"severity": Database["public"]['Enums']["event_severity"],"title": string,"type_id": string,"url": string | null,"workspace_id": string
+                    "attributes": Json | null,"body": string | null,"connection_id": string | null,"created_at": string,"dedupe_key": string,"external_account_id": string | null,"id": string,"occurred_at": string,"provider": Database["public"]['Enums']["provider_id"] | null,"severity": Database["public"]['Enums']["event_severity"],"title": string,"type_id": string,"url": string | null,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "body"?: string | null,"connection_id"?: string | null,"created_at"?: string,"dedupe_key": string,"external_account_id"?: string | null,"id"?: string,"occurred_at": string,"provider"?: Database["public"]['Enums']["provider_id"] | null,"severity": Database["public"]['Enums']["event_severity"],"title": string,"type_id": string,"url"?: string | null,"workspace_id": string
+                    "attributes"?: Json | null,"body"?: string | null,"connection_id"?: string | null,"created_at"?: string,"dedupe_key": string,"external_account_id"?: string | null,"id"?: string,"occurred_at": string,"provider"?: Database["public"]['Enums']["provider_id"] | null,"severity": Database["public"]['Enums']["event_severity"],"title": string,"type_id": string,"url"?: string | null,"workspace_id": string
                   }
                   Update: {
-                    "body"?: string | null,"connection_id"?: string | null,"created_at"?: string,"dedupe_key"?: string,"external_account_id"?: string | null,"id"?: string,"occurred_at"?: string,"provider"?: Database["public"]['Enums']["provider_id"] | null,"severity"?: Database["public"]['Enums']["event_severity"],"title"?: string,"type_id"?: string,"url"?: string | null,"workspace_id"?: string
+                    "attributes"?: Json | null,"body"?: string | null,"connection_id"?: string | null,"created_at"?: string,"dedupe_key"?: string,"external_account_id"?: string | null,"id"?: string,"occurred_at"?: string,"provider"?: Database["public"]['Enums']["provider_id"] | null,"severity"?: Database["public"]['Enums']["event_severity"],"title"?: string,"type_id"?: string,"url"?: string | null,"workspace_id"?: string
                   }
                   Relationships: [
                     {

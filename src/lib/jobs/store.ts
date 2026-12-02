@@ -390,6 +390,10 @@ function isSimulatedTarget(row: Readonly<{ simulated: boolean | undefined }>): b
 // stored without it (every shape before #481) still reads back and reaches connections of every
 // mode, as before. A build before #481 refuses an outcome stored with it, the third mixed window of
 // 20261118150000_connection_mode.sql.
+// An event's `attributes` (#155) travel in the outcome as they are. A build before #155 refuses an
+// outcome whose events carry them, so after an Instant Rollback to such a build each Vercel
+// deployment delivery received and not yet applied fails its job for good within about 15 minutes,
+// and polling brings the same events (20261202140000_activity_event_attributes.sql names the window).
 const StoredModeSchema = z.enum(connectionModes).exactOptional();
 const StoredWebhookOutcomeSchema = z.union([
   z.strictObject({

@@ -40,6 +40,25 @@ export const EventTypeSchema = z.strictObject({
 
 export const EventSeveritySchema = z.enum(["info", "success", "warning", "critical"]);
 
+/** A provider's own name for where a deployment went: Vercel's `production` or `staging`. */
+export const EventTargetSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/, "must be a lowercase name like production or staging");
+
+/**
+ * Facts about an event that figures count by, so no figure parses a title (#155): the boards count
+ * production deployments by `environment`. Strict, and every value follows its own rule, so no free
+ * text or personal data can travel here; a key or value outside them rejects the batch. Stored as
+ * `activity_events.attributes`, whose check constraint mirrors this schema
+ * (supabase/migrations/20261202140000_activity_event_attributes.sql), so adding a key changes both.
+ */
+export const EventAttributesSchema = z.strictObject({
+  // Where a deployment went, as the same two values for every provider: `production`, or `preview`
+  // for anything else (a Vercel preview or staging deployment).
+  environment: z.enum(["production", "preview"]).optional(),
+  // The provider's own name for that target when it gives one, which tells a staging deployment
+  // from a preview where `environment` does not.
+  target: EventTargetSchema.optional(),
+});
+
 /**
  * Strict so an adapter cannot attach fields the model does not name: there is
  * deliberately no field for an author, email, or other personal data.
@@ -55,6 +74,8 @@ export const ActivityEventSchema = z.strictObject({
   dedupeKey: z.string().min(1).max(200),
   // https only: the link is rendered in the dashboard and must not downgrade or run script.
   url: z.url({ protocol: /^https$/ }).optional(),
+  // Stored with the event's first write and never changed, like its title.
+  attributes: EventAttributesSchema.optional(),
 });
 
 export type EventCategory = z.infer<typeof EventCategorySchema>;
