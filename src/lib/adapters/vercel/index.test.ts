@@ -14,6 +14,7 @@ import { ingestSyncResult, toEventRow, toSnapshotRow } from "@/lib/jobs/ingest";
 import { MemoryJobStore } from "@/lib/jobs/memory-store";
 import { hmacHex } from "@/lib/webhooks/signature";
 import {
+  AdapterTimeoutError,
   AuthRevokedError,
   InvalidResponseError,
   PermissionMissingError,
@@ -202,6 +203,31 @@ function ctxAt(at: Date, fetch: FetchLike) {
   const { ctx, logger } = makeCtx(fetch);
   return { ctx: { ...ctx, now: () => at }, logger };
 }
+
+/** How a request fails: with an HTTP status, before any response, or by outlasting `ctx.timeoutMs`. */
+type Failure = number | "network" | "timeout";
+
+/** `fetch`, except that each request `fails` picks out fails as `failure` says. */
+function failing(fetch: FetchLike, fails: (url: URL) => boolean, failure: Failure): FetchLike {
+  return async (input, init) => {
+    if (!fails(new URL(input))) return fetch(input, init);
+    if (failure === "network") throw new TypeError("fetch failed");
+    if (failure === "timeout") {
+      const { promise, reject } = Promise.withResolvers<Response>();
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      return promise;
+    }
+    return new Response(null, { status: failure });
+  };
+}
+
+const billingFailures = [
+  { name: "a rate limit (429)", failure: 429, error: RateLimitedError, status: 429, code: "rate_limited" },
+  { name: "an outage (500)", failure: 500, error: ProviderUnavailableError, status: 500, code: "provider_unavailable" },
+  { name: "billing data unavailable (503)", failure: 503, error: ProviderUnavailableError, status: 503, code: "provider_unavailable" },
+  { name: "no response", failure: "network", error: ProviderUnavailableError, status: undefined, code: "provider_unavailable" },
+  { name: "a timeout", failure: "timeout", error: AdapterTimeoutError, status: undefined, code: "timeout" },
+] as const satisfies readonly { name: string; failure: Failure; error: new (...args: never[]) => Error; status: number | undefined; code: string }[];
 
 describe("vercelAdapter declaration", () => {
   it("polls hourly, declares no refresh or revoke, and discloses that deployment read includes build logs", () => {
@@ -1245,12 +1271,15 @@ describe("vercelAdapter.sync on an account's first sync (backfill)", () => {
     expect(logger.warn).not.toHaveBeenCalledWith("vercel.billing.backfill_not_found", expect.anything());
   });
 
-  it("fails the first sync, so it is retried with its backfill, when the request for earlier days fails (500)", async () => {
-    const api = fakeVercel({
-      "/v1/billing/charges": billing(MONTH_FROM, () => new Response(billingJsonl), () => new Response(null, { status: 500 })),
-    });
-    await expect(vercelAdapter.sync(firstSync, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(ProviderUnavailableError);
-  });
+  it.each(billingFailures)(
+    "fails the first sync, so it is retried with its backfill, when the request for earlier days fails: $name",
+    async ({ failure, error }) => {
+      const api = fakeVercel({ "/v1/billing/charges": () => new Response(billingJsonl) });
+      const fetch = failing(api.fetch, (url) => url.pathname === "/v1/billing/charges" && url.searchParams.get("from") !== MONTH_FROM, failure);
+      const { ctx } = makeCtx(fetch);
+      await expect(vercelAdapter.sync(firstSync, { ...ctx, timeoutMs: 20 })).rejects.toBeInstanceOf(error);
+    },
+  );
 });
 
 describe("vercelAdapter.sync: a month's last billing day, which ends on the next month's 1st (#731)", () => {
@@ -1365,13 +1394,15 @@ describe("vercelAdapter.sync: a month's last billing day, which ends on the next
     { name: "a millisecond before October's last billing day ends", at: "2026-11-01T06:59:59.999Z", monthToDate: 0, previous: null },
     { name: "as October's last billing day ends", at: "2026-11-01T07:00:00.000Z", monthToDate: 200, previous: october },
     // November's first billing day lasts 25 hours, until 08:00 UTC on 2026-11-02 (daylight saving ends).
-    { name: "a millisecond before November's first billing day ends", at: "2026-11-02T07:59:59.999Z", monthToDate: 200, previous: october },
-    { name: "as November's first billing day ends", at: "2026-11-02T08:00:00.000Z", monthToDate: 200, previous: null },
+    { name: "as November's second billing day starts", at: "2026-11-02T08:00:00.000Z", monthToDate: 200, previous: october },
+    // November's third billing day, the last that reads October, runs until 08:00 UTC on 2026-11-04.
+    { name: "a millisecond before November's third billing day ends", at: "2026-11-04T07:59:59.999Z", monthToDate: 200, previous: october },
+    { name: "as November's third billing day ends", at: "2026-11-04T08:00:00.000Z", monthToDate: 200, previous: null },
     // November's last billing day runs until 08:00 UTC on 2026-12-01, in Pacific standard time.
     { name: "a millisecond before November's last billing day ends", at: "2026-12-01T07:59:59.999Z", monthToDate: 0, previous: null },
     { name: "as November's last billing day ends", at: "2026-12-01T08:00:00.000Z", monthToDate: 200, previous: november },
   ])(
-    "reads the previous month once more on a later sync while Los Angeles is on the month's 1st, and states its final total on its last day ($name, boundary)",
+    "reads the previous month once more on a later sync while Los Angeles is on one of the month's first 3 days, and states its final total on its last day ($name, boundary)",
     async ({ at, monthToDate, previous }) => {
       const now = new Date(at);
       const api = fakeVercel({ "/v1/billing/charges": overlapping(() => rows, now) });
@@ -1565,9 +1596,29 @@ describe("vercelAdapter.sync: a month's last billing day, which ends on the next
     });
   });
 
-  it("fails the sync, so it is retried with the previous month, when the previous month's request fails (500)", async () => {
-    const api = fakeVercel({ "/v1/billing/charges": billing(NOVEMBER_FROM, novemberSoFar, status(500)) });
-    await expect(vercelAdapter.sync(teamSync, ctxAt(new Date("2026-11-01T12:00:00.000Z"), api.fetch).ctx)).rejects.toBeInstanceOf(ProviderUnavailableError);
+  it.each(billingFailures)(
+    "leaves the previous month's final total to the next sync, and keeps the month and the deployments, when its request fails: $name",
+    async ({ failure, status, code }) => {
+      const now = new Date("2026-11-01T12:00:00.000Z");
+      const api = fakeVercel({ "/v1/billing/charges": novemberSoFar });
+      const fetch = failing(api.fetch, (url) => url.pathname === "/v1/billing/charges" && url.searchParams.get("from") === OCTOBER.from, failure);
+      const { ctx, logger } = ctxAt(now, fetch);
+
+      const result = await vercelAdapter.sync(teamSync, { ...ctx, timeoutMs: 20 });
+
+      expect(checkSyncResult(vercelAdapter, TEAM_ID, result, { now })).toEqual([]);
+      expect(statedFor(result.metrics, "2026-10-31")).toEqual({});
+      expect(liveReadings(result.metrics)).toMatchObject({ "vercel.spend.usage": 200, "vercel.spend.total": 200 });
+      expect(result.events).toHaveLength(3);
+      expect(result.partialErrors).toBeUndefined();
+      expect(logger.warn).toHaveBeenCalledWith("vercel.billing.previous_month_unavailable", { status, code, ...OCTOBER });
+      expect(logger.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("fails the sync when the previous month's request finds the token revoked (401)", async () => {
+    const api = fakeVercel({ "/v1/billing/charges": billing(NOVEMBER_FROM, novemberSoFar, status(401)) });
+    await expect(vercelAdapter.sync(teamSync, ctxAt(new Date("2026-11-01T12:00:00.000Z"), api.fetch).ctx)).rejects.toBeInstanceOf(AuthRevokedError);
   });
 });
 

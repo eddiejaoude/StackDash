@@ -4,10 +4,13 @@ import { PROVIDER_NAMES } from "@/lib/providers";
 import { hmacHex, isFresh, safeEqual } from "@/lib/webhooks/signature";
 import type { Achievement } from "../achievements";
 import {
+  AdapterTimeoutError,
   AuthRevokedError,
   fetchJson,
   InvalidResponseError,
   PermissionMissingError,
+  ProviderUnavailableError,
+  RateLimitedError,
 } from "../errors";
 import type { ActivityEvent, EventType } from "../events";
 import { eventsBackfillFrom, utcDayStartMs } from "../backfill";
@@ -246,6 +249,15 @@ function minorUnits(value: Decimal, endpoint: string): number {
 const DAY_MS = 86_400_000;
 
 /**
+ * The month's first Vercel days on which a later sync reads the previous month once more for its
+ * final total (`syncBilling`). As many as GitHub's grace for its previous month
+ * (`PREVIOUS_MONTH_GRACE_DAYS` in src/lib/adapters/github/billing.ts), so both providers close a
+ * month on one rule, and a sync that fails or does not run on one of those days leaves the
+ * closing reading to the next.
+ */
+const PREVIOUS_MONTH_GRACE_DAYS = 3;
+
+/**
  * Vercel's billing day. Every charge row covers one day from midnight in America/Los_Angeles, so
  * it starts at 07:00 or 08:00 UTC and lasts 23, 24, or 25 hours across a daylight saving change
  * (List FOCUS billing charges, `ChargePeriodStart`, checked 2026-12-01). A past day is stored under
@@ -471,15 +483,19 @@ function monthTotals(charges: readonly BillingCharge[], reading: MonthReading, c
   return metrics;
 }
 
-/** A billing read beside the month's: its range, and the log events for a refusal and an invalid response. */
-type ReadBesideMonth = Readonly<{ from: Date; to: Date; refused: string; invalidResponse: string }>;
+/**
+ * A billing read beside the month's: its range, and the log events for a refusal, an invalid
+ * response, and, for a read later syncs repeat, a failure a retry can clear (`unavailable`).
+ */
+type ReadBesideMonth = Readonly<{ from: Date; to: Date; refused: string; invalidResponse: string; unavailable?: string }>;
 
 /**
  * One billing read beside the month's: the days before the month on an account's first sync, or
  * the previous month once more after its last Vercel day ended (`previousMonthTotals`). Null when
- * Vercel refuses it or answers with something a retry cannot change, which leaves out what it
- * would state and keeps the month that was read. A `404` is whatever `read` makes of it, against
- * what the month request answered.
+ * Vercel refuses it, answers with something a retry cannot change, or, for a read the next sync
+ * makes again, fails in a way a retry can clear: that leaves out what it would state and keeps the
+ * month that was read. A `404` is whatever `read` makes of it, against what the month request
+ * answered.
  */
 async function readBesideMonth<T>(ctx: OAuthContext, log: ReadBesideMonth, read: () => Promise<T>): Promise<T | null> {
   try {
@@ -489,13 +505,27 @@ async function readBesideMonth<T>(ctx: OAuthContext, log: ReadBesideMonth, read:
       ctx.logger.warn(log.refused, { status: error.status });
       return null;
     }
-    // A retry can clear a rate limit, an outage, or a timeout, and a revoked token fails every
-    // request: those fail the sync, so it is retried with this read. Any other invalid response (a
-    // 400 or 410, a row the schema rejects, a charge category below zero) would fail every retry,
-    // and with it the deployments and the month.
+    // Any other invalid response (a 400 or 410, a row the schema rejects, a charge category below
+    // zero) would fail every retry, and with it the deployments and the month.
     if (error instanceof InvalidResponseError) {
       ctx.logger.error(log.invalidResponse, {
         status: error.status,
+        from: log.from.toISOString(),
+        to: log.to.toISOString(),
+      });
+      return null;
+    }
+    // A retry can clear a rate limit, an outage, or a timeout. A read the next sync makes again
+    // (`log.unavailable`) leaves it to that sync and keeps what this one read. A read made once,
+    // the days before the month, fails the sync, so it is retried with that read. A revoked token
+    // fails every request, so it always fails the sync.
+    if (
+      log.unavailable !== undefined &&
+      (error instanceof RateLimitedError || error instanceof ProviderUnavailableError || error instanceof AdapterTimeoutError)
+    ) {
+      ctx.logger.warn(log.unavailable, {
+        status: error.status,
+        code: error.code,
         from: log.from.toISOString(),
         to: log.to.toISOString(),
       });
@@ -513,7 +543,8 @@ async function readBesideMonth<T>(ctx: OAuthContext, log: ReadBesideMonth, read:
  * the net total's daily amount a first sync stated. Read once that day has ended, the month's
  * stored total holds all of it. A `404` reads as a month of no costs only when the month request
  * answered 200, which shows the endpoint is enabled for the team; otherwise nothing is stated, and
- * the month keeps the total its last sync read.
+ * the month keeps the total its last sync read. So does a rate limit, an outage, or a timeout: the
+ * next sync in the month's first Vercel days reads the month again.
  */
 async function previousMonthTotals(
   scope: VercelScope,
@@ -534,6 +565,7 @@ async function previousMonthTotals(
     to: monthStart,
     refused: "vercel.billing.previous_month_refused",
     invalidResponse: "vercel.billing.previous_month_invalid_response",
+    unavailable: "vercel.billing.previous_month_unavailable",
   };
   const totals = await readBesideMonth(ctx, log, async () => {
     const charges = await readCharges(scope, input, ctx, from, monthStart);
@@ -558,8 +590,8 @@ async function previousMonthTotals(
  * On an account's first sync (`input.backfillFrom`) it also states a daily amount of the net
  * total for each day from `backfillFrom` to yesterday: this month's from the same response, the
  * days before it from one more request (#707).
- * A later sync while Los Angeles is on the month's first day, once the previous month's last
- * Vercel day has ended, also states that month's final total from one more request (#731).
+ * A later sync on one of the month's first PREVIOUS_MONTH_GRACE_DAYS Vercel days, once the previous
+ * month's last Vercel day has ended, also states that month's final total from one more request (#731).
  * Returns a `PermissionMissingError` instead of metrics when the plan or role has no billing
  * access, so deployments still sync and the gap reaches `SyncResult.partialErrors`.
  */
@@ -635,9 +667,12 @@ async function syncBilling(
   // 07:00 or 08:00 UTC on the 1st.
   const billingToday = billingDateOf(now).date;
   if (input.backfillFrom === undefined) {
-    // Every later sync of the month's first Vercel day states the previous month's final total
+    // Every later sync of the month's first Vercel days states the previous month's final total
     // again, in place of the one before it, so what Vercel adds to that month by then is counted.
-    if (billingToday === monthDate) metrics.push(...(await previousMonthTotals(scope, input, ctx, from, base, monthAnswered)));
+    const lastGraceDate = isoDate(from.getTime() + (PREVIOUS_MONTH_GRACE_DAYS - 1) * DAY_MS);
+    if (billingToday >= monthDate && billingToday <= lastGraceDate) {
+      metrics.push(...(await previousMonthTotals(scope, input, ctx, from, base, monthAnswered)));
+    }
     return metrics;
   }
   // Credits exceeded charges, so the total is left out (`monthTotals`), and with it every past
