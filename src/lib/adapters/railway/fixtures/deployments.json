@@ -88,11 +88,27 @@
               "name": "production"
             }
           }
+        },
+        {
+          "node": {
+            "id": "dep-web-ancient",
+            "status": "REMOVED",
+            "createdAt": "2026-08-20T09:00:00.000Z",
+            "updatedAt": "2026-08-21T09:04:00.000Z",
+            "statusUpdatedAt": "2026-08-21T09:04:00.000Z",
+            "canRollback": false,
+            "service": {
+              "name": "web"
+            },
+            "environment": {
+              "name": "production"
+            }
+          }
         }
       ],
       "pageInfo": {
         "hasNextPage": true,
-        "endCursor": "cursor-shop-5"
+        "endCursor": "cursor-shop-6"
       }
     },
     "d1": {
