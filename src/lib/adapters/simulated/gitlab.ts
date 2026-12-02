@@ -24,6 +24,7 @@ import {
   SLOT_MS,
   unit,
   utcMonthStart,
+  seedOfNumber,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -208,6 +209,7 @@ function eventsInSlot(accountId: string, slot: number, volume: number): Activity
 export const gitlabProfile: SimulatedProfile = {
   real: gitlabAdapter,
   accounts: (seed) => [{ externalId: String(parseInt(seed, 16)), displayName: GROUP, kind: "group" }],
+  seedOfAccount: (externalId) => seedOfNumber(Number(externalId)),
   metrics,
   eventsInSlot,
   // The live adapter's project webhooks run as they are (#428); its automatic setup, simulated,

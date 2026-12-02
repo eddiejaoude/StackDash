@@ -24,6 +24,7 @@ import {
   SLOTS_PER_HOUR,
   simulatedEndpoint,
   utcDayStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -225,6 +226,7 @@ function metrics(accountId: string, at: Date): AdapterMetric[] {
 export const supabaseProfile: SimulatedProfile = {
   real: supabaseAdapter,
   accounts: (seed) => PROJECTS.map(({ suffix, name }) => ({ externalId: `sim${seed}${suffix}`, displayName: name, kind: "project" })),
+  seedOfAccount: seedAfter("sim"),
   metrics,
   eventsInSlot,
 };

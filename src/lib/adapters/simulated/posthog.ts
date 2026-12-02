@@ -21,6 +21,7 @@ import {
   SLOT_MS,
   utcMonthStart,
   utcNextMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -178,6 +179,7 @@ function eventsInSlot(accountId: string, slot: number, volume: number): Activity
 export const postHogProfile: SimulatedProfile = {
   real: postHogAdapter,
   accounts: (seed) => [{ externalId: `sim${seed}`, displayName: "Example organization", kind: "organization" }],
+  seedOfAccount: seedAfter("sim"),
   metrics,
   eventsInSlot,
 };

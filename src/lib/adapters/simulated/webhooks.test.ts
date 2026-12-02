@@ -8,7 +8,7 @@ import { Secret, type OAuthContext, type WebhookDescriptor } from "@/lib/adapter
 
 import { simulatedAdapters } from "./index";
 import { SIMULATED_SCOPE, simulatedCredentialMetadata } from "./marker";
-import { SIMULATED_WEBHOOK_WRITE_SCOPE } from "./webhooks";
+import { SIMULATED_WEBHOOK_WRITE_SCOPE, simulatedConnectionSetup } from "./webhooks";
 
 /*
  * Per-connection webhooks of simulated providers (#426): the live declaration each twin forwards,
@@ -117,11 +117,38 @@ describe("simulated connection webhooks (#426)", () => {
     const twinSetup = setupOf(twin);
     expect(twinSetup.manualSteps).toEqual(setupOf(live).manualSteps);
     expect(twinSetup.automatic?.extraPermissions.map((permission) => permission.scope)).toEqual([SIMULATED_WEBHOOK_WRITE_SCOPE]);
+    // The live one organization limit (#529): a simulated reconnect keeps the grant's organization.
+    expect(setupOf(live).automatic).toMatchObject({ accounts: "one" });
     if (twinSetup.secretSource !== "provider") throw new Error("expected Polar's own secret");
+    expect(twinSetup.automatic?.accounts).toBe("one");
     // oauthCtx.fetch rejects: a call to Polar would fail the create.
     const credential = { accessToken: new Secret("simulated-at"), scopes: [SIMULATED_WEBHOOK_WRITE_SCOPE], tokenType: "bearer" };
     const created = await twinSetup.automatic?.create({ credential, url: "http://localhost/api/webhooks/polar/id", externalAccountIds: ["sim-org-1"] }, oauthCtx);
     expect(created?.secret.reveal()).toMatch(/^whsec_/);
     await expect(twinSetup.automatic?.remove({ credential, webhookId: created?.webhookId ?? "" }, oauthCtx)).resolves.toBeUndefined();
+  });
+
+  describe("the live limit on the accounts a connection includes (#529)", () => {
+    const write = { scope: "webhooks:write", access: "full", description: "Write.", fullAccessReason: "No read-only access." } as const;
+    const steps = { manualSteps: ["Add the address."], removalSteps: ["Delete the webhook."] };
+    const create = async () => ({ webhookId: "live-webhook" });
+    const remove = async () => {};
+    const provided = async () => ({ webhookId: "live-webhook", secret: SECRET });
+
+    it.each([
+      ["StackDash's secret", { ...steps, secretSource: "stackdash", automatic: { extraPermissions: [write], accounts: "one", create, remove } }],
+      ["the provider's secret", { ...steps, secretSource: "provider", automatic: { extraPermissions: [write], accounts: "one", create: provided, remove } }],
+    ] as const)("keeps accounts: \"one\" with %s", (_title, live) => {
+      expect(simulatedConnectionSetup("polar", live, undefined).automatic).toMatchObject({ accounts: "one" });
+    });
+
+    it.each([
+      ["StackDash's secret", { ...steps, secretSource: "stackdash", automatic: { extraPermissions: [write], create, remove } }],
+      ["the provider's secret", { ...steps, secretSource: "provider", automatic: { extraPermissions: [], create: provided, remove } }],
+    ] as const)("adds no limit the live setup does not have, with %s (boundary)", (_title, live) => {
+      const automatic = simulatedConnectionSetup("resend", live, undefined).automatic;
+      expect(automatic).toBeDefined();
+      expect(automatic).not.toHaveProperty("accounts");
+    });
   });
 });

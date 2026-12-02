@@ -26,6 +26,7 @@ import {
   unit,
   utcDayStart,
   utcMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -205,6 +206,7 @@ function eventsInSlot(accountId: string, slot: number, volume: number): Activity
 export const digitaloceanProfile: SimulatedProfile = {
   real: digitaloceanAdapter,
   accounts: (seed) => [{ externalId: `team-sim-${seed}`, displayName: "Example team", kind: "team" }],
+  seedOfAccount: seedAfter("team-sim-"),
   metrics,
   eventsInSlot,
 };

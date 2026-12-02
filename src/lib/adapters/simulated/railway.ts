@@ -14,6 +14,7 @@ import {
   simulatedEndpoint,
   utcMonthStart,
   utcNextMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -141,6 +142,7 @@ function metrics(accountId: string, at: Date): AdapterMetric[] {
 export const railwayProfile: SimulatedProfile = {
   real: railwayAdapter,
   accounts: (seed) => [{ externalId: `sim${seed}`, displayName: "Example workspace", kind: "workspace" }],
+  seedOfAccount: seedAfter("sim"),
   metrics,
   eventsInSlot,
 };

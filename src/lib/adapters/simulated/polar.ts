@@ -23,6 +23,7 @@ import {
   unit,
   utcDayStart,
   utcMonthStart,
+  seedAfter,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -223,13 +224,13 @@ function metrics(accountId: string, at: Date, ctx: AdapterContext): AdapterMetri
 export const polarProfile: SimulatedProfile = {
   real: polarAdapter,
   accounts: (seed) => [{ externalId: `sim-org-${seed}`, displayName: "Example organization", kind: "organization" }],
+  seedOfAccount: seedAfter("sim-org-"),
   metrics,
   eventsInSlot,
   // No `webhooks`: the live adapter's declaration (#429) is forwarded, with automatic setup kept in
   // this process and its `webhooks:write` swapped for the simulated write scope
   // (simulated/webhooks.ts). A signed delivery runs the live `verify` and `parse`, so one naming the
-  // twin's `sim-org-<seed>` organization is stored on that connection like a real one. The twin's
-  // automatic setup does not carry the live `accounts: "one"` limit: every simulated grant mints a
-  // new seed, so the write access consent's reconnect leaves the connection with a second
-  // organization, and the limit would refuse every simulated automatic setup (#529).
+  // twin's `sim-org-<seed>` organization is stored on that connection like a real one. Automatic
+  // setup keeps the live `accounts: "one"` limit: the write access consent's reconnect keeps the
+  // grant's seed (#529), so the connection still includes its one organization afterwards.
 };

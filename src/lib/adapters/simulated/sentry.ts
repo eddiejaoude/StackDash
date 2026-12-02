@@ -22,6 +22,7 @@ import {
   simulatedEndpoint,
   unit,
   utcDayStart,
+  seedOfNumber,
   type SimulatedProfile,
 } from "./simulation";
 
@@ -136,6 +137,7 @@ export const sentryProfile: SimulatedProfile = {
       displayName: name,
       kind: "project",
     })),
+  seedOfAccount: (externalId) => seedOfNumber(Math.floor((Number(externalId) - 1) / 10)),
   metrics,
   eventsInSlot,
 };

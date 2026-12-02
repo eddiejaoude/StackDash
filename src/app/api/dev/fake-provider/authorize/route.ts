@@ -9,9 +9,19 @@ import {
   fakeScopes,
   parseFakeScopes,
 } from "@/lib/adapters/fake";
-import { isProviderSimulationEnabled, SIMULATED_CODE_PREFIX, simulatedAdapters } from "@/lib/adapters/simulated";
-import { SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
-import { liveProviderIds, type LiveProviderId } from "@/lib/adapters/types";
+import {
+  isProviderSimulationEnabled,
+  simulatedAdapters,
+  simulatedAuthorizationCode,
+  simulatedSeedOfAccounts,
+} from "@/lib/adapters/simulated";
+import { isSimulatedCredential, SIMULATED_SCOPE } from "@/lib/adapters/simulated/marker";
+import { liveProviderIds, type LiveProviderId, type OAuthCredential } from "@/lib/adapters/types";
+import { isStateToken } from "@/lib/connections/oauth-state";
+import { DecryptionFailedError, UnknownEncryptionKeyError } from "@/lib/crypto/credentials";
+import { loadCredential, type CredentialKey } from "@/lib/data/credentials";
+import { logError } from "@/lib/log/logger";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 const LiveProviderIdSchema = z.enum(liveProviderIds);
 
@@ -76,8 +86,64 @@ function fakeConsent(requestUrl: URL): NextResponse {
   return NextResponse.redirect(callback, 302);
 }
 
-/** A simulated live provider (#131): one read scope, approved at once, no test switches. */
-function simulatedConsent(requestUrl: URL, providerParam: string): NextResponse {
+/**
+ * The connection's credential, or null when none is stored or it cannot be decrypted (sealed with
+ * a key that is no longer configured, or damaged): reconnecting is that row's remedy, so it must
+ * not block the reconnect. A failed select still throws, because it is transient.
+ */
+async function readableCredential(key: CredentialKey): Promise<OAuthCredential | null> {
+  try {
+    return await loadCredential(key);
+  } catch (error) {
+    if (error instanceof DecryptionFailedError || error instanceof UnknownEncryptionKeyError) return null;
+    throw error;
+  }
+}
+
+/**
+ * The seed of the simulated grant a reconnect replaces, or null for a first connect (#529). The
+ * state is the one the start route stored for this flow and the callback consumes, so it is read
+ * here without deleting it; it names the connection being reconnected. Only a seed leaves this
+ * function, never a token, and the seed is not secret: every account id of the grant is made from
+ * it. The seed is the credential's; with no readable credential (Disconnect deleted it, or its key
+ * is gone) it is recovered from the connection's accounts, which outlive both. A state for another
+ * provider, a credential the simulator did not mint, or accounts no simulated grant listed keep
+ * nothing, and the grant gets a fresh seed as before.
+ */
+async function reconnectSeed(state: string, provider: LiveProviderId): Promise<string | null> {
+  if (!isStateToken(state)) return null;
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from("oauth_states")
+    .select("workspace_id, provider, reconnect_connection_id")
+    .eq("state", state)
+    .maybeSingle();
+  if (error) throw new Error(`oauth_states lookup failed (code ${error.code}).`);
+  if (data === null || data.provider !== provider || data.reconnect_connection_id === null) return null;
+  const key = { workspaceId: data.workspace_id, connectionId: data.reconnect_connection_id };
+  const credential = await readableCredential(key);
+  if (credential !== null) return isSimulatedCredential(credential) ? (credential.metadata?.seed ?? null) : null;
+
+  // Included accounts first, then the latest synced: an account of an earlier grant is not synced.
+  const { data: accounts, error: accountsError } = await admin
+    .from("external_accounts")
+    .select("external_id, display_name")
+    .eq("workspace_id", key.workspaceId)
+    .eq("connection_id", key.connectionId)
+    .order("included", { ascending: false })
+    .order("updated_at", { ascending: false });
+  if (accountsError) throw new Error(`external_accounts lookup failed (code ${accountsError.code}).`);
+  return simulatedSeedOfAccounts(
+    provider,
+    accounts.map((account) => ({ externalId: account.external_id, displayName: account.display_name })),
+  );
+}
+
+/**
+ * A simulated live provider (#131): one read scope, approved at once, no test switches. A
+ * reconnect's code names the seed of the grant it replaces, so the connection keeps its accounts.
+ */
+async function simulatedConsent(requestUrl: URL, providerParam: string): Promise<NextResponse> {
   if (!isProviderSimulationEnabled()) return plainText("Not found", 404);
   const parsed = LiveProviderIdSchema.safeParse(providerParam);
   if (!parsed.success) return plainText(`provider must be one of: ${liveProviderIds.join(", ")}.`, 400);
@@ -99,7 +165,17 @@ function simulatedConsent(requestUrl: URL, providerParam: string): NextResponse 
   const requested = query.get("scope");
   if (requested === null || !allowed.includes(requested)) return plainText(`scope must be one of: ${allowed.join(", ")}.`, 400);
 
-  callback.searchParams.set("code", `${SIMULATED_CODE_PREFIX}${crypto.randomUUID()}`);
+  // `callbackFor` refused a missing or empty state.
+  const state = query.get("state") ?? "";
+  let keptSeed: string | null;
+  try {
+    keptSeed = await reconnectSeed(state, provider);
+  } catch (error) {
+    // Failing rather than minting a fresh seed, which would give a reconnect a second account.
+    const ref = logError("dev.simulated_consent_failed", error, { provider });
+    return plainText(`The simulated consent screen could not read this connect flow. Go back to Connections and connect again. Reference ${ref}.`, 500);
+  }
+  callback.searchParams.set("code", simulatedAuthorizationCode(keptSeed));
   callback.searchParams.set("granted_scope", requested);
   return NextResponse.redirect(callback, 302);
 }
@@ -118,7 +194,7 @@ function simulatedConsent(requestUrl: URL, providerParam: string): NextResponse 
  *
  * Flags are read on every request, not at module load, so they cannot be baked into a build.
  */
-export function GET(request: Request): NextResponse {
+export async function GET(request: Request): Promise<NextResponse> {
   const requestUrl = new URL(request.url);
   const provider = requestUrl.searchParams.get("provider");
   return provider === null ? fakeConsent(requestUrl) : simulatedConsent(requestUrl, provider);
