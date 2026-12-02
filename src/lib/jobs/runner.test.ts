@@ -213,7 +213,9 @@ describe("runTick", () => {
     for (let i = 0; i < 5; i += 1) await deliver(store, `delivery-${i}`);
     await store.enqueueSync({ workspaceId: "w", connectionId: connection.id });
 
-    const result = await runTick(deps(store, () => clock));
+    // One worker, so each job starts after the one before it has spent the share; three would each
+    // start one before the first finished.
+    const result = await runTick(deps(store, () => clock), { concurrency: 1 });
 
     expect(result).toMatchObject({ claimed: 6, succeeded: 2, released: 4 });
     expect(store.jobs.find((job) => job.kind === "sync")?.status).toBe("succeeded");
@@ -252,7 +254,8 @@ describe("runTick", () => {
       },
     };
 
-    const result = await runTick(tickDeps);
+    // One worker, so the four other jobs are still unstarted when the first has spent the share.
+    const result = await runTick(tickDeps, { concurrency: 1 });
 
     expect(result).toMatchObject({ claimed: 5, succeeded: 1, retried: 0, failed: 1, released: 3 });
     expect(result.succeeded + result.retried + result.failed + result.released).toBe(result.claimed);
@@ -367,7 +370,8 @@ describe("runTick", () => {
       },
     };
 
-    const result = await runTick(tickDeps);
+    // One worker, so the four other jobs are still unstarted when the first has spent the share.
+    const result = await runTick(tickDeps, { concurrency: 1 });
 
     expect(result).toMatchObject({ claimed: 5, succeeded: 1, released: 4 });
     const released = store.jobs.filter((job) => job.kind === "webhook" && job.status === "queued");
@@ -456,8 +460,144 @@ describe("runTick", () => {
     const settled = store.jobs.find((job) => job.kind === "sync");
     expect(settled?.status).toBe("queued");
     expect(settled?.error_code).toBe("lease_expired");
+    // Queued for its retry, so not started: the next claim's tick starts it.
+    expect(settled?.started_at).toBeNull();
     expect(store.connections[0]?.last_error_code).toBe("lease_expired");
     expect(store.connections[0]?.status).toBe("active");
+  });
+
+  it.each([
+    { name: "attempts left: retried", attempts: 1, status: "queued", counts: { retried: 1, failed: 0 } },
+    { name: "final attempt: failed", attempts: 5, status: "failed", counts: { retried: 0, failed: 1 } },
+  ])("ends an overrun whose settlement throws as a crashed attempt, never left running (boundary: $name, #760)", async ({ attempts, status, counts }) => {
+    const clock = new Date("2026-10-14T10:00:00.000Z");
+    class FailingWriteStore extends QueuedOnlyStore {
+      override async updateConnectionInStatus(): Promise<boolean> {
+        throw new Error("database unavailable");
+      }
+    }
+    const store = new FailingWriteStore(() => clock);
+    const connection = store.addConnection({ workspace_id: "w", provider: "fake" });
+    store.jobs.push(
+      store.newJob({
+        workspace_id: "w",
+        connection_id: connection.id,
+        kind: "sync",
+        status: "running",
+        attempts,
+        started_at: new Date(clock.getTime() - 120_000).toISOString(),
+        locked_until: new Date(clock.getTime() - 1000).toISOString(),
+      }),
+    );
+    const errors: string[] = [];
+    const tickDeps: SyncDeps = {
+      ...deps(store, () => clock),
+      logError: (event) => {
+        errors.push(event);
+        return "REF-TEST0000";
+      },
+    };
+
+    const result = await runTick(tickDeps);
+
+    expect(result).toMatchObject({ claimed: 1, succeeded: 0, ...counts });
+    expect(store.jobs[0]).toMatchObject({ status, attempts, error_code: "internal_error", locked_until: null });
+    expect(errors).toContain("job.crashed");
+  });
+
+  it("settles an overrun before it starts any other job, behind the webhook jobs only (#760)", async () => {
+    const clock = new Date("2026-10-14T10:00:00.000Z");
+    const started: string[] = [];
+    class OrderStore extends QueuedOnlyStore {
+      override async getConnection(key: ConnectionKey) {
+        started.push(key.connectionId);
+        return super.getConnection(key);
+      }
+    }
+    const store = new OrderStore(() => clock);
+    const queued = store.addConnection({ workspace_id: "w", provider: "fake", status: "needs_attention" });
+    const cutOff = store.addConnection({ workspace_id: "w", provider: "fake" });
+    // Queued an hour before the overrun's lease expired, so no order by time puts the overrun first.
+    store.jobs.push(store.newJob({ workspace_id: "w", connection_id: queued.id, kind: "sync", run_after: "2026-10-14T09:00:00.000Z" }));
+    store.jobs.push(
+      store.newJob({
+        workspace_id: "w",
+        connection_id: cutOff.id,
+        kind: "sync",
+        status: "running",
+        attempts: 1,
+        started_at: new Date(clock.getTime() - 120_000).toISOString(),
+        locked_until: new Date(clock.getTime() - 1000).toISOString(),
+      }),
+    );
+
+    const result = await runTick(deps(store, () => clock), { concurrency: 1 });
+
+    expect(started).toEqual([cutOff.id, queued.id]);
+    expect(result).toMatchObject({ claimed: 2, retried: 1, succeeded: 1 });
+  });
+
+  it("marks each job it runs started before its work, and leaves each job it releases not started (#760)", async () => {
+    let clock = new Date("2026-10-14T10:00:00.000Z");
+    // Each job takes 30 s of clock time, so the 50 s budget starts two and releases the other two.
+    const startedAtWork: Array<string | null> = [];
+    class SlowStore extends QueuedOnlyStore {
+      override async getConnection(key: ConnectionKey) {
+        startedAtWork.push(this.jobs.find((job) => job.connection_id === key.connectionId)?.started_at ?? null);
+        clock = new Date(clock.getTime() + 30_000);
+        return super.getConnection(key);
+      }
+    }
+    const store = new SlowStore(() => clock);
+    for (let i = 0; i < 4; i += 1) store.addConnection({ workspace_id: "w", provider: "fake", status: "needs_attention" });
+    for (const connection of store.connections) await store.enqueueSync({ workspaceId: "w", connectionId: connection.id });
+
+    const result = await runTick(deps(store, () => clock), { concurrency: 1 });
+
+    expect(result).toMatchObject({ claimed: 4, succeeded: 2, released: 2 });
+    // Recorded when the tick started each one, before its first read.
+    expect(startedAtWork).toEqual(["2026-10-14T10:00:00.000Z", "2026-10-14T10:00:30.000Z"]);
+    expect(
+      store.jobs
+        .filter((job) => job.status === "succeeded")
+        .map((job) => job.started_at)
+        .sort(),
+    ).toEqual(startedAtWork);
+    expect(store.jobs.filter((job) => job.status === "queued").map((job) => job.started_at)).toEqual([null, null]);
+  });
+
+  it("runs no job whose start it cannot record, and releases it with its attempt (boundary: the start write fails, #760)", async () => {
+    const clock = new Date("2026-10-14T10:00:00.000Z");
+    let reads = 0;
+    class FailingStartStore extends QueuedOnlyStore {
+      override async startJob(): Promise<void> {
+        throw new Error("database unavailable");
+      }
+
+      override async getConnection(key: ConnectionKey) {
+        reads += 1;
+        return super.getConnection(key);
+      }
+    }
+    const store = new FailingStartStore(() => clock);
+    const connection = store.addConnection({ workspace_id: "w", provider: "fake" });
+    await store.enqueueSync({ workspaceId: "w", connectionId: connection.id });
+    const errors: Array<{ event: string; fields: LogFields | undefined }> = [];
+    const tickDeps: SyncDeps = {
+      ...deps(store, () => clock),
+      logError: (event, _error, fields) => {
+        errors.push({ event, fields });
+        return "REF-TEST0000";
+      },
+    };
+
+    const result = await runTick(tickDeps);
+
+    expect(result).toMatchObject({ claimed: 1, succeeded: 0, retried: 0, failed: 0, released: 1 });
+    expect(reads).toBe(0);
+    const job = store.jobs[0];
+    expect(job).toMatchObject({ status: "queued", attempts: 0, started_at: null, locked_until: null });
+    expect(errors).toEqual([{ event: "job.start_failed", fields: { jobId: job?.id, kind: "sync" } }]);
   });
 
   it("does not claim a sync whose lease expired before its tick started it as an overrun (#760)", async () => {

@@ -342,6 +342,7 @@ export class MemoryJobStore implements JobStore {
     Object.assign(this.#job(jobId), {
       status: "queued",
       locked_until: null,
+      started_at: null,
       run_after: runAfter.toISOString(),
       error_code: failure.errorCode,
       error_reference: failure.errorReference,

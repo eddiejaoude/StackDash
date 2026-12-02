@@ -603,6 +603,8 @@ export function createSupabaseJobStore(): JobStore {
         .update({
           status: "queued",
           locked_until: null,
+          // Not started again until the next claim's tick starts it, as releaseJob leaves it.
+          started_at: null,
           run_after: runAfter.toISOString(),
           error_code: errorCode,
           error_reference: errorReference,
