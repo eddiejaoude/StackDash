@@ -1555,6 +1555,11 @@ isOneToOne: false
         isOneToOne: false
         isSetofReturn: true
       } },
+"usage_snapshot_monthly_latest_rows":
+{ Args: { "p_limit": number,"p_since": string,"p_workspace_id": string }; Returns: {
+              "complete": boolean,"rows": (Database["public"]['Tables']["usage_snapshots"]['Row'])[]
+            }[]
+                           },
 "usage_snapshot_series_heads":
 { Args: { "p_workspace_id": string }; Returns: {
               "amount_minor": number | null,
