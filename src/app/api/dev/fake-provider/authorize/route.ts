@@ -124,12 +124,15 @@ async function reconnectSeed(state: string, provider: LiveProviderId): Promise<s
   const credential = await readableCredential(key);
   if (credential !== null) return isSimulatedCredential(credential) ? (credential.metadata?.seed ?? null) : null;
 
-  // Included accounts first, then the latest synced: an account of an earlier grant is not synced.
+  // The accounts the grant covers first, then included ones, then the latest written: a reconnect
+  // marks an account of an earlier grant not covered (#761), which also makes it the latest written
+  // until the next sync, and before that such an account was only synced less recently.
   const { data: accounts, error: accountsError } = await admin
     .from("external_accounts")
     .select("external_id, display_name")
     .eq("workspace_id", key.workspaceId)
     .eq("connection_id", key.connectionId)
+    .order("not_covered_since", { ascending: false, nullsFirst: true })
     .order("included", { ascending: false })
     .order("updated_at", { ascending: false });
   if (accountsError) throw new Error(`external_accounts lookup failed (code ${accountsError.code}).`);
