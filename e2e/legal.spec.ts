@@ -52,9 +52,11 @@ test.describe("privacy policy and terms of use", () => {
       "href",
       `mailto:${E2E_OPERATOR.STACKDASH_OPERATOR_EMAIL}`,
     );
-    for (const heading of ["Cookies", "Who processes data for us", "How long we keep it", "Deleting your account"]) {
+    for (const heading of ["Support chat", "Cookies", "Who processes data for us", "How long we keep it", "Deleting your account"]) {
       await expect(main.getByRole("heading", { level: 2, name: heading })).toBeVisible();
     }
+    // The e2e server sends email through the fake Resend API, so the policy names a generic email service.
+    await expect(main.getByText("the service that sends alert, digest, and support chat emails receives")).toBeVisible();
     await expect(main.getByRole("link", { name: "Stripe", exact: true })).toHaveAttribute("href", "/docs/providers/stripe");
   });
 

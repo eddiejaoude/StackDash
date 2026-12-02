@@ -152,11 +152,31 @@ describe("with an operator configured", () => {
     const html = renderToStaticMarkup(createElement(PrivacyPage));
 
     const statements = [
-      "Alert and digest emails already sent: the email service keeps its record of them",
+      "Alert, digest, and support chat emails already sent: the email service keeps its record of them",
       "also keeps its own record of the emails it already sent",
+      "Emails already sent are not removed: they stay in the inboxes they reached",
     ];
     for (const statement of statements) expect(html.includes(statement)).toBe(kept);
     expect(html).toContain("any copy in our database stays until we delete it. To have a copy removed");
+  });
+
+  // Support chat (#680) emails through the alert email client (src/lib/support/notify.ts), so the
+  // policy describes those emails, and names who sends them, only where alert email is set up.
+  it.each<[string, Hosting["email"], string | null]>([
+    ["alert email through Resend", RESEND, "Resend, our email provider, sends them"],
+    ["alert email through another server", RELAY, "Our email service sends them"],
+    ["no alert email", false, null],
+  ])("with %s, the support chat section describes its emails only where they are sent", (_title, email, sender) => {
+    stubOperator(OPERATOR);
+    stubHosting({ vercel: false, email });
+    const html = renderToStaticMarkup(createElement(PrivacyPage));
+
+    expect(html).toContain('id="support"');
+    expect(html).toContain("are kept until you delete your account, and deleting it removes them, the images first.");
+    expect(html).toContain("Your support chat conversations, their messages, and their images: until you delete your account.");
+    const emailed = ["the reply is emailed to the address on your account", "and the record of the emails sent about them"];
+    for (const statement of emailed) expect(html.includes(statement)).toBe(sender !== null);
+    if (sender !== null) expect(html).toContain(sender);
   });
 
   it.each([
