@@ -1323,6 +1323,30 @@ describe("sync: a first sync's past days of spend", () => {
       (series) => series.metricKey === "github.spend.actions",
     );
     expect(daily?.points.filter((point) => point.bucket >= "2026-10-30" && point.bucket <= "2026-11-01").map((point) => point.value)).toEqual([3_000, 3_150, 100]);
+
+    // The monthly read (`usage_snapshot_monthly_latest`, its case pinned in
+    // supabase/tests/database/24b_finished_month_monthly_latest.test.sql) returns two rows for
+    // October: the month to date the daily amounts of the 1st to the 30th make, and the final total
+    // on the 31st. The monthly trend plots the final total, the newer of the two, in either order.
+    const actionsRows = (await rows()).filter((row) => row.metric_key === "github.spend.actions");
+    const octoberDays = actionsRows.filter((row) => row.snapshot_date >= "2026-10-01" && row.snapshot_date < "2026-10-31");
+    const thirtieth = octoberDays.find((row) => row.snapshot_date === "2026-10-30");
+    const finalTotal = actionsRows.find((row) => row.snapshot_date === "2026-10-31");
+    if (thirtieth === undefined || finalTotal === undefined) throw new Error("October's rows are missing");
+    const octoberToDate = {
+      ...thirtieth,
+      period_start: "2026-10-01T00:00:00.000Z",
+      amount_minor: octoberDays.reduce((sum, row) => sum + (row.amount_minor ?? 0), 0),
+    };
+    for (const monthRows of [
+      [finalTotal, octoberToDate],
+      [octoberToDate, finalTotal],
+    ]) {
+      const monthly = buildTrends(monthRows, [{ id: "conn-1", provider: "github", granted_scopes: [] }], "monthly", laterAt).find(
+        (series) => series.metricKey === "github.spend.actions",
+      );
+      expect(monthly?.points.find((point) => point.bucket === "2026-10")?.value).toBe(3_150);
+    }
   });
 
   it("states the previous month's product totals on its last day when Copilot billed before this month and no day is stated (boundary: month rollover with Copilot)", async () => {
