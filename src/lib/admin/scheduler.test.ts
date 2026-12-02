@@ -48,6 +48,14 @@ describe("the instance overview's background job checks", () => {
     expect(schedulerCheck(stale, NOW)).toMatchObject({ status: "attention", summary: "Stopped" });
     expect(queueCheck([jobRow({ last_finished_at: ago(SCHEDULER_STOPPED_AFTER_MS).toISOString() })], false, NOW).status).toBe("ok");
   });
+
+  // A tick that throws before it queues anything (scheduleDueJobs, a claim) leaves the queue empty
+  // too, so only the heartbeat's last finish shows it.
+  it("need attention when ticks start and none finished in the 5 minutes before the last one started, with nothing queued", () => {
+    const failing = heartbeat(20_000, 20_000 + SCHEDULER_STOPPED_AFTER_MS + 60_000);
+    expect(schedulerCheck(failing, NOW)).toMatchObject({ name: "Scheduler", status: "attention", summary: "Failing" });
+    expect(queueCheck([], true, NOW)).toMatchObject({ name: "Job queue", status: "ok", summary: "Keeping up" });
+  });
 });
 
 describe("schedulerCheck", () => {
@@ -79,6 +87,26 @@ describe("schedulerCheck", () => {
     expect(detail).toContain("No tick has started in the last 5 minutes");
     expect(detail).toContain("Last tick started 3 hours ago.");
     expect(detail).toContain("CRON_SECRET");
+  });
+
+  it.each([
+    ["none yet, as while the first tick runs", "Running", null],
+    ["exactly 5 minutes before it (boundary: still running)", "Running", 20_000 + SCHEDULER_STOPPED_AFTER_MS],
+    ["5 minutes and 1 ms before it (boundary: failing)", "Failing", 20_000 + SCHEDULER_STOPPED_AFTER_MS + 1],
+    ["a day before it", "Failing", 20_000 + 86_400_000],
+  ])("reads a last tick that started 20 seconds ago, with the last finish %s, as %s", (_title, summary, finishedMsAgo) => {
+    expect(schedulerCheck(heartbeat(20_000, finishedMsAgo), NOW).summary).toBe(summary);
+  });
+
+  it("reads ticks that stopped as stopped, however long before the last start the last one finished", () => {
+    expect(schedulerCheck(heartbeat(SCHEDULER_STOPPED_AFTER_MS + 1, 86_400_000), NOW)).toMatchObject({ status: "attention", summary: "Stopped" });
+  });
+
+  it("says when the last tick started and finished, and where to look, once ticks stop finishing", () => {
+    const { detail } = schedulerCheck(heartbeat(20_000, 600_000), NOW);
+    expect(detail).toContain("Ticks start but do not finish: none has finished in the 5 minutes before the last one started");
+    expect(detail).toContain("Last tick started 20 seconds ago. Last tick finished 10 minutes ago.");
+    expect(detail).toContain("Search the server logs for jobs.tick.failed");
   });
 });
 

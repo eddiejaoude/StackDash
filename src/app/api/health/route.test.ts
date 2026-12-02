@@ -23,6 +23,12 @@ function startedAgo(ms: number): TickHeartbeat {
   return { lastStartedAt: new Date(NOW.getTime() - ms), lastFinishedAt: new Date(NOW.getTime() - ms + 3_000) };
 }
 
+/** Ticks that start, the last one 20 seconds ago, whose last finish came `ms` before that start. */
+function finishedBeforeLastStart(ms: number): TickHeartbeat {
+  const lastStartedAt = new Date(NOW.getTime() - 20_000);
+  return { lastStartedAt, lastFinishedAt: new Date(lastStartedAt.getTime() - ms) };
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
@@ -40,6 +46,9 @@ describe("GET /api/health", () => {
     ["a tick that started exactly 5 minutes ago (boundary: running)", 200, "running", startedAgo(SCHEDULER_STOPPED_AFTER_MS)],
     ["a tick that started 5 minutes and 1 ms ago (boundary: stopped)", 503, "stopped", startedAgo(SCHEDULER_STOPPED_AFTER_MS + 1)],
     ["no tick ever", 503, "stopped", null],
+    ["ticks that start, none finished yet", 200, "running", { lastStartedAt: NOW, lastFinishedAt: null }],
+    ["ticks whose last finish came exactly 5 minutes before the last start (boundary: running)", 200, "running", finishedBeforeLastStart(SCHEDULER_STOPPED_AFTER_MS)],
+    ["ticks whose last finish came 5 minutes and 1 ms before the last start (boundary: failing)", 503, "failing", finishedBeforeLastStart(SCHEDULER_STOPPED_AFTER_MS + 1)],
   ])("answers %s with %i and the scheduler %s, saying nothing else", async (_title, status, scheduler, heartbeat) => {
     loadTickHeartbeat.mockResolvedValue(heartbeat);
 

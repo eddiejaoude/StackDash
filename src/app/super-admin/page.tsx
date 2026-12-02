@@ -36,7 +36,7 @@ import {
   type ProviderUsage,
 } from "@/lib/data/admin";
 import { formatDateTime, formatDuration, formatList, formatPercent, formatRelative } from "@/lib/format";
-import { loadTickHeartbeat, tickIsRecent } from "@/lib/jobs/heartbeat";
+import { loadTickHeartbeat, schedulerState } from "@/lib/jobs/heartbeat";
 import { log } from "@/lib/log/logger";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Database } from "@/lib/supabase/database.types";
@@ -190,7 +190,7 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
   const expectedMigration = expectedMigrationVersion();
   const migration = MIGRATION_STATES[compareMigrations(appliedMigration, expectedMigration)];
   const scheduler = schedulerCheck(heartbeat, now);
-  const queue = queueCheck(jobHealth, tickIsRecent(heartbeat, now), now);
+  const queue = queueCheck(jobHealth, schedulerState(heartbeat, now) !== "stopped", now);
 
   const attention = [
     ...configuration.flatMap((group) => group.checks),

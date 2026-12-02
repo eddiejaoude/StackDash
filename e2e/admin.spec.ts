@@ -190,10 +190,10 @@ ownerTest.describe("the instance overview as a super admin", () => {
 });
 
 // The scheduler's heartbeat is one row for the whole instance (scheduler_heartbeat, #762), so the
-// two tests below set it in turn, in one worker, and put back what was there. Nothing else in the
+// tests below set it in turn, in one worker, and put back what was there. Nothing else in the
 // `chromium` project writes it: every spec that runs the tick is in `instance-wide`, which waits for
 // this one (playwright.config.ts). A local tick watcher or pg_cron against the same database moves
-// it forward meanwhile, which the stopped state waits out.
+// it forward meanwhile, which the stopped and failing states wait out.
 type Heartbeat = Pick<Database["public"]["Tables"]["scheduler_heartbeat"]["Row"], "last_tick_started_at" | "last_tick_finished_at">;
 
 async function readHeartbeat(): Promise<Heartbeat | null> {
@@ -259,11 +259,40 @@ ownerTest.describe("the scheduler on the instance overview and at /api/health", 
     }
   });
 
-  ownerTest("is running, and the health route answers 200, once a tick has started", async ({ page, playwright }) => {
+  ownerTest("is failing, and the health route answers 503, when ticks start and none finished in the 5 minutes before the last one", async ({ page, playwright }) => {
     const original = await readHeartbeat();
     try {
-      // What a tick records as it starts; one from elsewhere only moves it forward.
-      const { error } = await adminClient().rpc("record_scheduler_tick", { p_started_at: new Date().toISOString() });
+      // A tick from elsewhere that finishes between the write and the reads makes ticks finish
+      // again, so the attempt is repeated whole.
+      await expect(async () => {
+        const startedAt = new Date(Date.now() - 20_000);
+        await setHeartbeat({
+          last_tick_started_at: startedAt.toISOString(),
+          last_tick_finished_at: new Date(startedAt.getTime() - 10 * 60_000).toISOString(),
+        });
+        await page.goto("/app/admin");
+        await expect(jobChecks(page).getByText("Needs attention: Failing", { exact: true })).toBeVisible({ timeout: 2_000 });
+        expect(await checkHealth(playwright.request)).toEqual({ status: 503, cacheControl: "no-store", body: { database: "ok", scheduler: "failing" } });
+      }).toPass({ timeout: 60_000 });
+
+      await expect(jobChecks(page).filter({ hasText: "Failing" })).toContainText("Search the server logs for jobs.tick.failed");
+      await expect(attentionSummary(page)).toContainText("Scheduler");
+      await expectNoAxeViolations(page);
+    } finally {
+      await setHeartbeat(original);
+    }
+  });
+
+  ownerTest("is running, and the health route answers 200, while ticks start and finish", async ({ page, playwright }) => {
+    const original = await readHeartbeat();
+    try {
+      // What a tick records once it finished; one from elsewhere only moves it forward. A start
+      // alone would keep whatever finish the row held, which may be far enough behind to fail.
+      const finishedAt = new Date();
+      const { error } = await adminClient().rpc("record_scheduler_tick", {
+        p_started_at: new Date(finishedAt.getTime() - 3_000).toISOString(),
+        p_finished_at: finishedAt.toISOString(),
+      });
       if (error) throw new Error(`Recording a tick failed (code ${error.code}).`);
 
       await page.goto("/app/admin");

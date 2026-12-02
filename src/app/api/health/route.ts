@@ -1,15 +1,16 @@
 import { connection } from "next/server";
 
-import { loadTickHeartbeat, tickIsRecent } from "@/lib/jobs/heartbeat";
+import { loadTickHeartbeat, schedulerState, type SchedulerState } from "@/lib/jobs/heartbeat";
 import { logError } from "@/lib/log/logger";
 
 /*
- * GET /api/health (#762), for an uptime monitor (#91): 200 when the database answers and a job tick
- * started in the last 5 minutes (SCHEDULER_STOPPED_AFTER_MS in src/lib/jobs/heartbeat.ts), 503
- * otherwise. Public, like any monitor's target, so the body says those two things and nothing
- * else: no counts, ids, times, versions, or error details. A failed read is logged with a
- * reference id the body leaves out. Never cached, so a monitor always sees the state now. Next.js
- * answers HEAD from this handler too, without the body.
+ * GET /api/health (#762), for an uptime monitor (#91): 200 when the database answers and the
+ * scheduler is running, 503 otherwise: no job tick started in the last 5 minutes, or ticks start
+ * and none finished in the 5 minutes before the last start (schedulerState in
+ * src/lib/jobs/heartbeat.ts). Public, like any monitor's target, so the body says those two things
+ * and nothing else: no counts, ids, times, versions, or error details. A failed read is logged
+ * with a reference id the body leaves out. Never cached, so a monitor always sees the state now.
+ * Next.js answers HEAD from this handler too, without the body.
  *
  * One primary key read per call, so it gets no rate limit: counting requests would write a row
  * per call, more work than answering one.
@@ -25,12 +26,12 @@ const READ_TIMEOUT_MS = 10_000;
 export async function GET(): Promise<Response> {
   // Every answer reads the database at request time, never at build time.
   await connection();
-  let running: boolean;
+  let scheduler: SchedulerState;
   try {
-    running = tickIsRecent(await loadTickHeartbeat(AbortSignal.timeout(READ_TIMEOUT_MS)), new Date());
+    scheduler = schedulerState(await loadTickHeartbeat(AbortSignal.timeout(READ_TIMEOUT_MS)), new Date());
   } catch (error) {
     logError("health.database_unavailable", error);
     return Response.json({ database: "unavailable", scheduler: "unknown" }, { status: 503, headers: NO_STORE });
   }
-  return Response.json({ database: "ok", scheduler: running ? "running" : "stopped" }, { status: running ? 200 : 503, headers: NO_STORE });
+  return Response.json({ database: "ok", scheduler }, { status: scheduler === "running" ? 200 : 503, headers: NO_STORE });
 }

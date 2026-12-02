@@ -8,11 +8,15 @@ import { createAdminClient } from "@/lib/supabase/admin";
  * itself (runRecordedTick in ./runner), whoever calls it: pg_cron through POST /api/jobs/tick, or
  * `npm run jobs:tick` and its watch loop. The instance overview and GET /api/health read it, so a
  * scheduler that never called the tick, or stopped, shows as stopped whether or not any job is
- * waiting: only a tick queues scheduled work, so with no tick nothing ever waits.
+ * waiting: only a tick queues scheduled work, so with no tick nothing ever waits. Ticks that start
+ * and do not finish, which queue nothing either, show as failing (schedulerState).
  */
 
 // pg_cron calls the tick every minute (docs/operations/jobs.md), so with no tick started for this
 // long the scheduler has stopped: five missed calls, which one slow or failed tick never reaches.
+// The same span from the last finish to the last start means ticks start and do not finish: five
+// starts since one last finished, which one slow tick, or one the route cut off at 120 seconds
+// (TICK_MAX_DURATION_SECONDS in ./runner), never reaches.
 export const SCHEDULER_STOPPED_AFTER_MS = 5 * 60_000;
 
 // A record is one row written through the Data API, which answers in milliseconds. The start is
@@ -32,9 +36,22 @@ export type TickRecorder = Readonly<{
   finished(startedAt: Date, finishedAt: Date): Promise<void>;
 }>;
 
-/** True while the last tick started at most SCHEDULER_STOPPED_AFTER_MS before `now`. */
-export function tickIsRecent(heartbeat: TickHeartbeat | null, now: Date): boolean {
-  return heartbeat !== null && now.getTime() - heartbeat.lastStartedAt.getTime() <= SCHEDULER_STOPPED_AFTER_MS;
+/**
+ * The scheduler as the heartbeat shows it at `now`, the one rule the instance overview and GET
+ * /api/health share:
+ * - `stopped`: no tick started in the last SCHEDULER_STOPPED_AFTER_MS, or none ever did.
+ * - `failing`: ticks start, but none finished in the SCHEDULER_STOPPED_AFTER_MS before the last
+ *   start: each threw (jobs.tick.failed), was cut off, or could not record its finish.
+ * - `running`: otherwise. A heartbeat with no finish yet is running: its first tick may still be at
+ *   work, and nothing tells it from one that never finishes.
+ */
+export type SchedulerState = "running" | "failing" | "stopped";
+
+export function schedulerState(heartbeat: TickHeartbeat | null, now: Date): SchedulerState {
+  if (heartbeat === null || now.getTime() - heartbeat.lastStartedAt.getTime() > SCHEDULER_STOPPED_AFTER_MS) return "stopped";
+  const { lastStartedAt, lastFinishedAt } = heartbeat;
+  if (lastFinishedAt !== null && lastStartedAt.getTime() - lastFinishedAt.getTime() > SCHEDULER_STOPPED_AFTER_MS) return "failing";
+  return "running";
 }
 
 /** The production recorder: record_scheduler_tick through the service role, each record bounded by TICK_RECORD_TIMEOUT_MS. */
