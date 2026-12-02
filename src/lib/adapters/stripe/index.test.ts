@@ -148,6 +148,19 @@ describe("stripeAdapter.buildAuthorizeUrl", () => {
     expect(Object.fromEntries(url.searchParams)).toEqual({ client_id: "ca_fixture_client", redirect_uri: redirectUri, state: "state-123" });
   });
 
+  it("replaces an empty or repeated client id on the link with the instance's", () => {
+    const url = stripeAdapter.buildAuthorizeUrl({
+      client: linkClient("https://marketplace.stripe.com/oauth/v2/chnlink_fixture/authorize?client_id=&client_id="),
+      state: "state-123",
+      redirectUri,
+    });
+    expect([...url.searchParams]).toEqual([
+      ["client_id", "ca_fixture_client"],
+      ["redirect_uri", redirectUri],
+      ["state", "state-123"],
+    ]);
+  });
+
   it("refuses to start from an external test link outside Stripe's Marketplace", () => {
     expect(() =>
       stripeAdapter.buildAuthorizeUrl({ client: linkClient("https://evil.example/oauth/v2/authorize"), state: "state-123", redirectUri }),
@@ -178,6 +191,9 @@ describe("parseExternalTestLink", () => {
     ["another path", "https://marketplace.stripe.com/oauth/v1/authorize"],
     ["dot segments leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/../../apps/authorize"],
     ["encoded dot segments leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/%2e%2e/%2e%2e/apps"],
+    ["an encoded slash leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/..%2f..%2fapps"],
+    ["encoded dot segments and slashes leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/%2e%2e%2f%2e%2e%2fapps"],
+    ["an encoded backslash leaving the OAuth path", "https://marketplace.stripe.com/oauth/v2/..%5c..%5capps"],
   ])("refuses %s with a message naming the variable", (_title, value) => {
     expect(() => parseExternalTestLink(value)).toThrow(
       "STRIPE_APP_EXTERNAL_TEST_LINK must be the app's external test install link, starting with https://marketplace.stripe.com/oauth/v2/.",

@@ -59,7 +59,8 @@ import {
 // The public install link. Stripe: "The public OAuth install links don't work until the app is
 // published" (https://docs.stripe.com/stripe-apps/api-authentication/oauth, "Publish your app").
 const AUTHORIZE_URL = "https://marketplace.stripe.com/oauth/v2/authorize";
-// Every install link Stripe gives an app, public or external test, starts here.
+// The documented prefix of the public install link, and the assumed prefix of the external test
+// link: Stripe documents no path for that one (docs/providers/stripe.md, Unverified #15).
 const INSTALL_LINK_PREFIX = "https://marketplace.stripe.com/oauth/v2/";
 const TOKEN_URL = "https://api.stripe.com/v1/oauth/token";
 const API_BASE = "https://api.stripe.com/v1";
@@ -310,15 +311,18 @@ function secretKeyFor(livemode: boolean, client: OAuthClient): Secret {
  * The install link set in STRIPE_APP_EXTERNAL_TEST_LINK (#754), copied from the app's External test
  * tab. Stripe shows where to copy it but documents no path for it
  * (https://docs.stripe.com/stripe-apps/test-app, "Set up an external test"), so any https link under
- * the Marketplace's OAuth path is taken and nothing else: the connect start never sends a user to
- * another host. Throws for any other value; the message names the variable, never the value.
+ * the Marketplace's OAuth path is taken and nothing else (Unverified #15): the connect start never
+ * sends a user to another host. Throws for any other value; the message names the variable, never
+ * the value.
  */
 export function parseExternalTestLink(value: string): URL {
   const trimmed = value.trim();
   // `new URL` lowercases the host, drops the default port, and resolves dot segments, so
   // `/oauth/v2/../x` is checked as `/x`, and a user name or another port moves the prefix: all refused.
+  // It keeps an encoded `/` or `\` as written, so `/oauth/v2/..%2fx` would pass the prefix and leave
+  // the path wherever the server decodes it first: refused too.
   const url = URL.canParse(trimmed) ? new URL(trimmed) : null;
-  if (url === null || !url.href.startsWith(INSTALL_LINK_PREFIX)) {
+  if (url === null || !url.href.startsWith(INSTALL_LINK_PREFIX) || /%2f|%5c/i.test(url.pathname)) {
     throw new Error(
       `${STRIPE_EXTERNAL_TEST_LINK_ENV} must be the app's external test install link, starting with ${INSTALL_LINK_PREFIX}. Copy it again from the External test tab of the app in the Stripe Dashboard, or remove it to use the public link.`,
     );
@@ -1030,13 +1034,14 @@ export const stripeAdapter: ProviderAdapter = {
     parse: parseStripeWebhook,
   },
 
-  // The external test link when the instance sets one, else the public link. The link's own
-  // `client_id` is kept when it has one: it is the one Stripe showed for that link's environment
-  // (Unverified #4). `redirect_uri` and `state` are always this start's.
+  // The external test link when the instance sets one, else the public link. A `client_id` the link
+  // carries is kept: Stripe's public links carry a different one per environment, and whether an
+  // external test link carries its environment's is Unverified #4. A missing or empty one is
+  // STRIPE_APP_CLIENT_ID. `redirect_uri` and `state` are always this start's.
   buildAuthorizeUrl({ client, state, redirectUri }) {
     const externalTestLink = client.extra[EXTERNAL_TEST_LINK_KEY];
     const url = externalTestLink === undefined ? new URL(AUTHORIZE_URL) : parseExternalTestLink(externalTestLink.reveal());
-    if (!url.searchParams.has("client_id")) url.searchParams.set("client_id", client.clientId);
+    if (!url.searchParams.get("client_id")) url.searchParams.set("client_id", client.clientId);
     url.searchParams.set("redirect_uri", redirectUri);
     url.searchParams.set("state", state);
     return url;
