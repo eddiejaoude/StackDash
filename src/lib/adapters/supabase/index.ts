@@ -540,6 +540,7 @@ async function queryLogs<Row>(
 
 type SignupMoment = Readonly<{ timestamp: LogTimestamp }>;
 
+/** The window's signups; `truncated` when a page stayed full after the last split, so some are missing. */
 async function querySignups(
   http: HttpContext,
   credential: OAuthCredential,
@@ -547,23 +548,25 @@ async function querySignups(
   window: Window,
   depth: number,
   ctx: OAuthContext,
-): Promise<SignupMoment[]> {
+): Promise<Readonly<{ moments: SignupMoment[]; truncated: boolean }>> {
   const rows = await queryLogs(http, credential, ref, window, SIGNUPS_SQL, SignupRowSchema);
-  if (rows.length >= SIGNUP_QUERY_LIMIT) {
+  const truncated = rows.length >= SIGNUP_QUERY_LIMIT;
+  if (truncated) {
     const middle = Math.floor((window.start + window.end) / 2 / MINUTE_MS) * MINUTE_MS;
     if (depth < MAX_SIGNUP_SPLIT_DEPTH && middle > window.start) {
       const first = await querySignups(http, credential, ref, { start: window.start, end: middle }, depth + 1, ctx);
       const second = await querySignups(http, credential, ref, { start: middle, end: window.end }, depth + 1, ctx);
-      return [...first, ...second];
+      return { moments: [...first.moments, ...second.moments], truncated: first.truncated || second.truncated };
     }
     // The daily count still comes from `count()`, so only timeline entries are missing.
     ctx.logger.warn("supabase.signups_truncated", { projectRef: ref, windowStart: isoMinute(window.start) });
   }
   // Half-open windows, so a row on a boundary minute belongs to exactly one window.
-  return rows.filter((row) => {
+  const moments = rows.filter((row) => {
     const at = row.timestamp.at.getTime();
     return at >= window.start && at < window.end;
   });
+  return { moments, truncated };
 }
 
 function signupEvents(ref: string, signups: readonly SignupMoment[]): ActivityEvent[] {
@@ -861,8 +864,13 @@ export const supabaseAdapter: ProviderAdapter = {
       Math.ceil((now.getTime() - plan.auditRetentionMs + RETENTION_SAFETY_MS) / MINUTE_MS) * MINUTE_MS;
     let windowStart: number;
     let gapped = false;
+    // A first read starts at 00:00 UTC today, or later when the plan's auth logs do not reach back
+    // that far (Free keeps an hour). Started at 00:00, it reads every signup of the day on, so the
+    // project's events are covered from that day (#724).
+    let coveredFrom: string | undefined;
     if (cursor === undefined) {
       windowStart = Math.max(startOfUtcDay(settledEnd), oldestAllowed);
+      if (windowStart === startOfUtcDay(settledEnd)) coveredFrom = utcDate(windowStart);
     } else {
       windowStart = Date.parse(cursor.windowEnd);
       if (windowStart < oldestAllowed) {
@@ -901,7 +909,9 @@ export const supabaseAdapter: ProviderAdapter = {
       const counts = await queryLogs(http, credential, ref, window, COUNTS_SQL, ActionCountRowSchema);
       const signups = await querySignups(http, credential, ref, window, 0, ctx);
       tally = addCounts(tally, counts);
-      events.push(...signupEvents(ref, signups));
+      events.push(...signupEvents(ref, signups.moments));
+      // Signups a full page left out are not stored, so the events are not all there.
+      if (signups.truncated) coveredFrom = undefined;
       windowStart = window.end;
 
       if (window.end === dayEnd) {
@@ -919,6 +929,12 @@ export const supabaseAdapter: ProviderAdapter = {
       ...(tally === undefined ? {} : { day: tally }),
       ...(health === undefined ? {} : { health }),
     };
-    return { metrics, events, cursor: JSON.stringify(next), ...partial };
+    return {
+      metrics,
+      events,
+      cursor: JSON.stringify(next),
+      ...(coveredFrom === undefined ? {} : { eventsCoveredFrom: coveredFrom }),
+      ...partial,
+    };
   },
 };
