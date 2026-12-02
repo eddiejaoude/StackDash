@@ -312,7 +312,7 @@ ownerTest.describe("signed in", () => {
   ownerTest("the app entry redirects into a workspace that responds to input", async ({ page }) => {
     const violations = await watchViolations(page);
     await page.goto("/app");
-    await expect(page).toHaveURL(/\/w\/[a-z0-9]+\/timeline$/);
+    await expect(page).toHaveURL(/\/w\/[a-z0-9-]+\/timeline$/);
     await expectHydrated(page);
 
     // The switcher opens from a click handler, so this works only on a hydrated page.

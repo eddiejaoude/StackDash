@@ -1,14 +1,17 @@
 import { createServerClient, type CookieOptions } from "@supabase/ssr";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { NextResponse, type NextRequest } from "next/server";
 
 import { isAppPath, safeNextPath } from "@/lib/auth/redirect";
 import { ADMIN_PATH, ADMIN_ROUTE, admitsToAdminRoute } from "@/lib/auth/super-admin";
 import { findPublicProjectPage } from "@/lib/data/project-pages";
 import { isLoopbackUrl, publicEnv } from "@/lib/env";
+import { log } from "@/lib/log/logger";
 import { parseProjectPagePath, projectPagePath } from "@/lib/public-metrics/project-page";
 import { checkPublicRateLimit, rateLimitedHeaders, rateLimitedPageHtml, type RateLimitDecision } from "@/lib/public-metrics/requests";
 import type { Database } from "@/lib/supabase/database.types";
 import { SUPPORT_INBOX_PATH } from "@/lib/support/paths";
+import { isWorkspaceAddress, parseWorkspacePath, workspacePathAt } from "@/lib/workspaces/paths";
 
 /**
  * Where a form on an app page may lead. Browsers apply form-action to every redirect hop of a
@@ -180,6 +183,44 @@ function withNoncePolicy(
 }
 
 /**
+ * Where a member's full page load of a workspace address belongs (#703), or null to carry on. A
+ * workspace answers at its handle while it has one and at its slug otherwise; its slug and every
+ * handle it released still name it for its members, and answer 307 to the same path and query at
+ * the current address (the browser keeps the fragment). Temporary, not 308, for the reason the
+ * public pages give above: the current address changes whenever a handle is claimed, changed, or
+ * removed.
+ *
+ * resolve_workspace_address() runs as the member, among their own workspaces only, so an address
+ * nobody holds and another workspace's address both get no row and carry on to the page, which
+ * answers not found exactly as before, with no Location header to tell them apart. A failed read
+ * carries on too, and the page's own read reports it.
+ *
+ * Only a document load of GET or HEAD costs the read, because an old address arrives as one: a
+ * bookmark, an email, a typed or pasted URL. Links inside the app already use the current address.
+ * The proxy cannot see the `rsc` header (Next strips its Flight headers from the request it hands
+ * the proxy), so the browser's `Sec-Fetch-Dest` tells them apart instead: a client navigation and a
+ * `<Link>` prefetch send `empty`, an image under the address sends `image`, and those skip the read,
+ * since the page and the image route resolve any address themselves. A request without the header
+ * (an older browser, curl, a link checker) is read as a document, so it still gets the 307.
+ */
+async function currentWorkspacePath(request: NextRequest, supabase: SupabaseClient<Database>, userId: string): Promise<string | null> {
+  if (request.method !== "GET" && request.method !== "HEAD") return null;
+  const destination = request.headers.get("sec-fetch-dest");
+  if (destination !== null && destination !== "document") return null;
+  const path = parseWorkspacePath(request.nextUrl.pathname);
+  if (path === null) return null;
+  const { data, error } = await supabase
+    .rpc("resolve_workspace_address", { p_user_id: userId, p_address: path.address })
+    .maybeSingle();
+  if (error !== null) {
+    log.warn("proxy.workspace_address_unresolved", { code: error.code });
+    return null;
+  }
+  if (data === null || data.current_address === path.address || !isWorkspaceAddress(data.current_address)) return null;
+  return workspacePathAt(data.current_address, path.rest);
+}
+
+/**
  * Refreshes the Supabase session cookie, bounces signed-out visitors away from app pages, sets the
  * CSP headers, rewrites public project page addresses, sends a super admin's ADMIN_ROUTES address to
  * its page's route (the only way to reach it), answers those routes' own paths as not found, and puts
@@ -278,7 +319,14 @@ export async function proxy(request: NextRequest) {
     target.pathname = adminRoute;
     response = withNoncePolicy(request, NEXT_PUBLIC_SUPABASE_URL, (init) => NextResponse.rewrite(target, init));
   } else {
-    response = withNoncePolicy(request, NEXT_PUBLIC_SUPABASE_URL, (init) => NextResponse.next(init));
+    const moved = data === null ? null : await currentWorkspacePath(request, supabase, data.claims.sub);
+    if (moved === null) {
+      response = withNoncePolicy(request, NEXT_PUBLIC_SUPABASE_URL, (init) => NextResponse.next(init));
+    } else {
+      const target = request.nextUrl.clone();
+      target.pathname = moved;
+      response = NextResponse.redirect(target, 307);
+    }
   }
 
   for (const { name, value, options } of cookiesToApply) response.cookies.set(name, value, options);
@@ -296,7 +344,9 @@ export async function proxy(request: NextRequest) {
 // landing page, the docs, the signed-out /account/deleted page, API routes, and static assets stay
 // out: they need no session refresh, and a nonce would force static pages to render per request.
 // next.config.ts applies the static CSP to every path except the paths listed here; keep them in
-// sync. src/proxy.test.ts checks the two together, in any case of the path.
+// sync. src/proxy.test.ts checks the two together, in any case of the path. Under /w/, a signed-in
+// member's page load of an old workspace address answers 307 to its current one
+// (currentWorkspacePath, #703).
 //
 // Next compiles each matcher to a case-sensitive regular expression, so the docs entry matches only
 // paths that contain an uppercase letter and correctly cased docs never invoke the proxy. "/@" is

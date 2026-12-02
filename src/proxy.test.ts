@@ -18,10 +18,13 @@ import { config, proxy } from "./proxy";
 // never neither. Last, the one directive of the nonce policy that depends on the request (#597).
 
 // vi.mock factories run before the imports above, so the mocks they share are hoisted with them.
-const { checkPublicRateLimit, findPublicProjectPage, getClaims, warn } = vi.hoisted(() => ({
+const { checkPublicRateLimit, findPublicProjectPage, getClaims, resolveAddress, rpc, warn } = vi.hoisted(() => ({
   checkPublicRateLimit: vi.fn<(headers: Headers, now: Date) => Promise<RateLimitDecision>>(),
   findPublicProjectPage: vi.fn<(address: string, pageSlug: string) => Promise<PublicPageMatch | null>>(),
   getClaims: vi.fn<() => Promise<{ data: { claims: { sub: string; email?: string } } | null }>>(),
+  // resolve_workspace_address() through the request's own client: rpc(...).maybeSingle().
+  resolveAddress: vi.fn<() => Promise<{ data: { current_address: string } | null; error: { code: string } | null }>>(),
+  rpc: vi.fn<(name: string, args: Record<string, string>) => { maybeSingle: () => Promise<unknown> }>(),
   warn: vi.fn(),
 }));
 
@@ -30,7 +33,7 @@ vi.mock("@/lib/public-metrics/requests", async (importOriginal) => ({
   ...(await importOriginal<typeof RequestsModule>()),
   checkPublicRateLimit,
 }));
-vi.mock("@supabase/ssr", () => ({ createServerClient: () => ({ auth: { getClaims } }) }));
+vi.mock("@supabase/ssr", () => ({ createServerClient: () => ({ auth: { getClaims }, rpc }) }));
 // The admin refusal's warning is asserted; the invalid list case's error line stays out of the output.
 vi.mock("@/lib/log/logger", async (importOriginal) => {
   const original = await importOriginal<typeof LoggerModule>();
@@ -297,6 +300,110 @@ describe("proxy for the support messages page (#680)", () => {
     expect(response.headers.get("x-middleware-next")).toBe("1");
     expect(response.headers.get("Location")).toBeNull();
     expect(response.headers.get("Content-Security-Policy")).toMatch(/script-src 'self' 'nonce-/);
+  });
+});
+
+// Workspace addresses (#703): a workspace answers at its handle while it has one and at its slug
+// otherwise. A member's page load of the slug or of a handle the workspace released answers 307 to
+// the current address; anything resolve_workspace_address() has no row for carries on to the page.
+describe("proxy for workspace addresses (#703)", () => {
+  const MEMBER = "10000000-0000-4000-8000-000000000001";
+
+  beforeEach(() => {
+    getClaims.mockResolvedValue({ data: { claims: { sub: MEMBER } } });
+    rpc.mockImplementation(() => ({ maybeSingle: resolveAddress }));
+    resolveAddress.mockResolvedValue({ data: { current_address: "acme-labs" }, error: null });
+  });
+
+  function documentRequest(path: string, init: { method?: string; headers?: Record<string, string> } = {}): NextRequest {
+    return new NextRequest(`http://localhost${path}`, { method: init.method ?? "GET", headers: init.headers ?? {} });
+  }
+
+  it("sends a member's ID address to the handle address with 307, path and query kept, asking as that member", async () => {
+    const response = await proxy(documentRequest("/w/k3j4h5g6f7/alerts/settings?rulesAfter=x"));
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("Location")).toBe("http://localhost/w/acme-labs/alerts/settings?rulesAfter=x");
+    expect(rpc).toHaveBeenCalledExactlyOnceWith("resolve_workspace_address", { p_user_id: MEMBER, p_address: "k3j4h5g6f7" });
+  });
+
+  it("sends a released handle to the current one, and HEAD as well as GET", async () => {
+    resolveAddress.mockResolvedValue({ data: { current_address: "acme-two" }, error: null });
+
+    const response = await proxy(documentRequest("/w/acme-labs/timeline", { method: "HEAD" }));
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("Location")).toBe("http://localhost/w/acme-two/timeline");
+  });
+
+  it("sends a bare workspace address on with nothing after it (boundary: no section)", async () => {
+    const response = await proxy(documentRequest("/w/k3j4h5g6f7"));
+
+    expect(response.headers.get("Location")).toBe("http://localhost/w/acme-labs");
+  });
+
+  it("renders the current address under the nonce policy, with no redirect", async () => {
+    const response = await proxy(documentRequest("/w/acme-labs/timeline"));
+
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+    expect(response.headers.get("Location")).toBeNull();
+    expect(response.headers.get("Content-Security-Policy")).toMatch(/script-src 'self' 'nonce-/);
+  });
+
+  // The resolver answers no row alike for an address nobody holds and another workspace's address.
+  it("carries a non-member and an unknown address on to the page alike, with no Location", async () => {
+    resolveAddress.mockResolvedValue({ data: null, error: null });
+
+    const response = await proxy(documentRequest("/w/acme-labs/timeline"));
+
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+    expect(response.headers.get("Location")).toBeNull();
+  });
+
+  // Next strips `rsc` before the proxy runs, so Sec-Fetch-Dest tells a document load apart. A
+  // request without the header (curl, a link checker, an older browser) counts as a document.
+  it.each<[string, Record<string, string>]>([
+    ["a document load (Sec-Fetch-Dest: document)", { "Sec-Fetch-Dest": "document" }],
+    ["a request without Sec-Fetch-Dest", {}],
+  ])("reads the address for %s and sends it on with 307", async (_title, headers) => {
+    const response = await proxy(documentRequest("/w/k3j4h5g6f7/timeline", { headers }));
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("Location")).toBe("http://localhost/w/acme-labs/timeline");
+    expect(rpc).toHaveBeenCalledOnce();
+  });
+
+  it.each<[string, string, { method?: string; headers?: Record<string, string> }]>([
+    ["a client navigation or prefetch (Sec-Fetch-Dest: empty)", "/w/k3j4h5g6f7/timeline", { headers: { "Sec-Fetch-Dest": "empty" } }],
+    ["a slide image (Sec-Fetch-Dest: image)", "/w/k3j4h5g6f7/year/2026/card.png", { headers: { "Sec-Fetch-Dest": "image" } }],
+    ["a Server Action post", "/w/k3j4h5g6f7/settings", { method: "POST" }],
+    ["a segment no address can be", "/w/acme--labs/timeline", {}],
+    ["a path outside /w/", "/app", {}],
+  ])("reads nothing for %s and carries on", async (_title, path, init) => {
+    const response = await proxy(documentRequest(path, init));
+
+    expect(rpc).not.toHaveBeenCalled();
+    expect(response.headers.get("Location")).toBeNull();
+  });
+
+  it("sends a signed-out visitor to sign in with the address they asked for, reading nothing", async () => {
+    getClaims.mockResolvedValue({ data: null });
+
+    const response = await proxy(documentRequest("/w/acme-labs/timeline"));
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("Location")).toBe("http://localhost/sign-in?next=%2Fw%2Facme-labs%2Ftimeline");
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("carries on to the page when the read fails, and warns (boundary: database down)", async () => {
+    resolveAddress.mockResolvedValue({ data: null, error: { code: "57014" } });
+
+    const response = await proxy(documentRequest("/w/k3j4h5g6f7/timeline"));
+
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+    expect(response.headers.get("Location")).toBeNull();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("proxy.workspace_address_unresolved", { code: "57014" });
   });
 });
 

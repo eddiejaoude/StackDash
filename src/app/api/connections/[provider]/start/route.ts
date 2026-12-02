@@ -23,7 +23,7 @@ import { connectionWebhookSetup, setupRefusal, webhookWritePermissions } from "@
 import { getConnection, isConnectionId } from "@/lib/data/connections";
 import { logError } from "@/lib/log/logger";
 import { requireWorkspaceAction, type WorkspaceAccess } from "@/lib/workspaces/access";
-import { isWorkspaceSlug, workspacePath } from "@/lib/workspaces/paths";
+import { isWorkspaceSlug, workspaceAddress, workspacePath } from "@/lib/workspaces/paths";
 import { ForbiddenError } from "@/lib/workspaces/permissions";
 
 /** A text field of the posted form, or null when it is missing or a file. */
@@ -70,8 +70,10 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/connect
   const slug = textField(form, "workspace") ?? "";
   if (!isWorkspaceSlug(slug)) notFound();
   const reconnectParam = textField(form, "connection");
-  const connectionsPath = workspacePath(slug, "connections");
-  const disclosurePath = `${connectionsPath}/new/${provider}`;
+  // Until the membership is read, the posted workspace ID is the only address known; the app sends
+  // it on to the workspace's current address (#703).
+  const postedConnectionsPath = workspacePath(workspaceAddress({ slug, handle: null }), "connections");
+  const disclosurePath = `${postedConnectionsPath}/new/${provider}`;
 
   const back = (path: string, feedback: ConnectFeedback, extra?: Record<string, string>) => {
     const url = new URL(`${path}?${connectFeedbackQuery(feedback)}`, request.nextUrl.origin);
@@ -102,10 +104,11 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/connect
     access = await requireWorkspaceAction(slug, "manage_connections");
   } catch (error) {
     unstable_rethrow(error);
-    if (error instanceof ForbiddenError) return back(connectionsPath, { error: "forbidden", provider });
+    if (error instanceof ForbiddenError) return back(postedConnectionsPath, { error: "forbidden", provider });
     const ref = logError("connections.start_authorize_failed", error, { provider });
-    return back(connectionsPath, { error: "failed", provider, ref });
+    return back(postedConnectionsPath, { error: "failed", provider, ref });
   }
+  const connectionsPath = workspacePath(access.workspace.address, "connections");
 
   const adapter = getAdapter(provider);
   const client = loadOAuthClient(adapter);

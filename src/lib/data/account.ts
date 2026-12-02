@@ -15,6 +15,7 @@ import { log, logError } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { deleteOwnerObjects } from "@/lib/support/attachment-store";
 import type { Database } from "@/lib/supabase/database.types";
+import { workspaceAddress } from "@/lib/workspaces/paths";
 
 /*
  * Account deletion (#42). Everything here runs with the service role, because deletion touches the
@@ -57,7 +58,7 @@ export async function loadMembershipFacts(userId: string): Promise<MembershipFac
   const admin = createAdminClient();
   const { data: memberships, error } = await admin
     .from("workspace_members")
-    .select("role, workspaces!inner(id, slug, name, is_personal)")
+    .select("role, workspaces!inner(id, slug, handle, name, is_personal)")
     .eq("user_id", userId)
     .limit(MAX_MEMBERSHIPS + 1);
   if (error) throw new Error(`Loading memberships failed (code ${error.code}).`);
@@ -78,7 +79,7 @@ export async function loadMembershipFacts(userId: string): Promise<MembershipFac
       const inWorkspace = members.filter((member) => member.workspace_id === workspace.id);
       return {
         workspaceId: workspace.id,
-        slug: workspace.slug,
+        address: workspaceAddress(workspace),
         name: workspace.name,
         isPersonal: workspace.is_personal,
         role,

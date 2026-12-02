@@ -9,10 +9,11 @@ import {
   planAccountDeletion,
   type MembershipFacts,
 } from "@/lib/account/delete-account";
+import { workspaceAddress } from "@/lib/workspaces/paths";
 
 function membership(overrides: Partial<MembershipFacts> & Pick<MembershipFacts, "workspaceId">): MembershipFacts {
   return {
-    slug: overrides.workspaceId,
+    address: workspaceAddress({ slug: overrides.workspaceId, handle: null }),
     name: `Workspace ${overrides.workspaceId}`,
     isPersonal: false,
     role: "owner",

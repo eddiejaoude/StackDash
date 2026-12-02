@@ -1,5 +1,6 @@
 import { ProviderIdSchema, type ProviderId } from "@/lib/adapters/types";
 import { REFERENCE_ID_PATTERN } from "@/lib/log/reference";
+import type { WorkspaceAddress } from "@/lib/workspaces/paths";
 import type { WorkspaceRole } from "@/lib/workspaces/permissions";
 
 /*
@@ -10,7 +11,8 @@ import type { WorkspaceRole } from "@/lib/workspaces/permissions";
 /** One membership of the user, with the counts the rules need. */
 export type MembershipFacts = Readonly<{
   workspaceId: string;
-  slug: string;
+  /** Where the workspace's settings link points: its current address. */
+  address: WorkspaceAddress;
   name: string;
   isPersonal: boolean;
   role: WorkspaceRole;

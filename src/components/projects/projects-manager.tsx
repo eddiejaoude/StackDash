@@ -11,6 +11,7 @@ import { accountCountLabel, type ProjectDeletionImpact } from "@/components/proj
 import { RenameProjectForm } from "@/components/projects/rename-project-form";
 import { buttonClass } from "@/components/ui/button";
 import { LiveRegion } from "@/components/ui/live-region";
+import { workspacePath, type WorkspaceAddress } from "@/lib/workspaces/paths";
 
 export type ProjectItem = { id: string; name: string } & ProjectDeletionImpact;
 
@@ -21,12 +22,15 @@ export type ProjectItem = { id: string; name: string } & ProjectDeletionImpact;
  */
 export function ProjectsManager({
   workspaceSlug,
+  workspaceAddress,
   projects,
   hasMore,
   limit,
   deniedReason,
 }: {
   workspaceSlug: string;
+  /** The workspace's current address, which the project links use; forms post the slug. */
+  workspaceAddress: WorkspaceAddress;
   projects: ProjectItem[];
   hasMore: boolean;
   limit: number;
@@ -116,6 +120,7 @@ export function ProjectsManager({
             <ProjectRow
               key={project.id}
               workspaceSlug={workspaceSlug}
+              workspaceAddress={workspaceAddress}
               project={project}
               canManage={canManage}
               renaming={renamingId === project.id}
@@ -145,6 +150,7 @@ export function ProjectsManager({
 
 function ProjectRow({
   workspaceSlug,
+  workspaceAddress,
   project,
   canManage,
   renaming,
@@ -153,6 +159,7 @@ function ProjectRow({
   onDeleted,
 }: {
   workspaceSlug: string;
+  workspaceAddress: WorkspaceAddress;
   project: ProjectItem;
   canManage: boolean;
   renaming: boolean;
@@ -186,6 +193,7 @@ function ProjectRow({
     );
   }
 
+  const projectPath = `${workspacePath(workspaceAddress, "projects")}/${project.id}`;
   return (
     <li className="flex flex-col gap-3 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
@@ -194,14 +202,11 @@ function ProjectRow({
       </div>
       <div className="flex shrink-0 flex-wrap gap-2">
         {/* Every role: viewers see what is published, owners and admins publish (#148). */}
-        <Link
-          href={`/w/${workspaceSlug}/projects/${project.id}/public-metrics`}
-          className={buttonClass("secondary", "sm")}
-        >
+        <Link href={`${projectPath}/public-metrics`} className={buttonClass("secondary", "sm")}>
           Public metrics<span className="sr-only"> for {project.name}</span>
         </Link>
         {/* Every role: members see what the project has earned, owners and admins publish it (#413). */}
-        <Link href={`/w/${workspaceSlug}/projects/${project.id}/achievements`} className={buttonClass("secondary", "sm")}>
+        <Link href={`${projectPath}/achievements`} className={buttonClass("secondary", "sm")}>
           Achievements<span className="sr-only"> for {project.name}</span>
         </Link>
         {canManage ? (

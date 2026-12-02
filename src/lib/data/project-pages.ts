@@ -3,17 +3,12 @@ import "server-only";
 import { cache } from "react";
 import { z } from "zod";
 
-import {
-  isPageSlug,
-  isWorkspaceAddress,
-  projectPagePath,
-  workspaceAddress,
-  type PublicAddressOwner,
-} from "@/lib/public-metrics/project-page";
+import { isPageSlug, projectPagePath } from "@/lib/public-metrics/project-page";
 import { loadPublishedProjectMetrics, type PublishedProjectMetrics } from "@/lib/public-metrics/published";
 import type { ShareProjectPage } from "@/lib/public-metrics/share";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { isWorkspaceAddress, workspaceAddress, type PublicAddressOwner } from "@/lib/workspaces/paths";
 
 /*
  * Public project pages (#150). The public reads run with the service role through

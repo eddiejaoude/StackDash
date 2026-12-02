@@ -7,6 +7,7 @@ import { EmailSendError, type EmailMessage, type EmailTransport } from "@/lib/em
 import type { EmailFrequency } from "@/lib/notifications/model";
 import type { AttemptLimit, RateLimitDecision } from "@/lib/rate-limit/attempts";
 import type { WorkspaceAccess } from "@/lib/workspaces/access";
+import { workspaceAddress } from "@/lib/workspaces/paths";
 import { actionDeniedReason, ForbiddenError } from "@/lib/workspaces/permissions";
 
 import { acknowledgeAllAlerts, addConnectAlerts, sendAlertEmailTest } from "./actions";
@@ -70,7 +71,7 @@ vi.mock("@/lib/notifications/unsubscribe", () => ({ unsubscribeToken: () => "tok
 
 const ACCESS: WorkspaceAccess = {
   user: { id: "26800000-0000-4000-8000-0000000000aa", email: "e2e-owner@example.com", profile: { name: null, avatarUrl: null } },
-  workspace: { id: "26800000-0000-4000-8000-000000000001", slug: "acme", name: "Acme", handle: null },
+  workspace: { id: "26800000-0000-4000-8000-000000000001", slug: "acme", name: "Acme", handle: null, address: workspaceAddress({ slug: "acme", handle: null }) },
   role: "admin",
 };
 

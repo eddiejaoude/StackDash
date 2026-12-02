@@ -45,7 +45,7 @@ import { formatMoney } from "@/lib/format";
 import { createJobDeps } from "@/lib/jobs/queue";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Database } from "@/lib/supabase/database.types";
-import { workspacePath } from "@/lib/workspaces/paths";
+import { workspaceAddress, workspacePath } from "@/lib/workspaces/paths";
 
 const DEFAULT_ORIGIN = "http://localhost:3000";
 const SEND_HINT = "The next tick emails and posts it: keep `npm run jobs:tick -- --watch` running, or run `npm run jobs:tick` now.";
@@ -135,7 +135,9 @@ async function main(): Promise<number> {
     target: lookup.target,
     incident: demoIncident(chosen),
   });
-  const timeline = `${connectOrigin(DEFAULT_ORIGIN, process.env.NEXT_PUBLIC_SITE_URL)}${workspacePath(workspace.slug, "timeline")}`;
+  // The workspace ID address: the app sends it on to the workspace's current address.
+  const address = workspaceAddress({ slug: workspace.slug, handle: null });
+  const timeline = `${connectOrigin(DEFAULT_ORIGIN, process.env.NEXT_PUBLIC_SITE_URL)}${workspacePath(address, "timeline")}`;
   switch (outcome.status) {
     case "sync_failed": {
       const reference = outcome.errorReference === null ? "" : ` Reference ${outcome.errorReference}.`;

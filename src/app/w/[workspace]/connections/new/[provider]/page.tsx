@@ -49,7 +49,7 @@ async function ConnectProviderContent({
   const provider = parsedProvider.data;
   if (provider === "fake" && !isFakeProviderEnabled()) notFound();
   const adapter = getAdapter(provider);
-  const connectionsPath = workspacePath(workspace.slug, "connections");
+  const connectionsPath = workspacePath(workspace.address, "connections");
 
   const connectionParam = typeof query.connection === "string" ? query.connection : undefined;
   const reconnect =

@@ -136,7 +136,7 @@ export async function TriggeredAlerts({
     canAcknowledge ? countUnacknowledgedAlerts(workspace.id) : 0,
   ]);
 
-  const alertsPath = workspacePath(workspace.slug, "alerts");
+  const alertsPath = workspacePath(workspace.address, "alerts");
   // Each link changes only its own part of the inbox's query (#316).
   const query: AlertsInboxQuery = { acknowledged: showAcknowledged ? "show" : null, alertsAfter: after };
   // Showing or hiding acknowledged alerts is a different list, so it starts from the newest.
@@ -192,7 +192,7 @@ export async function TriggeredAlerts({
             <p className="mt-1 text-muted">
               {canManageRules ? (
                 <>
-                  <Link href={alertSettingsPath(workspace.slug, ALERT_SETTINGS_IDS.newRule)} className={linkClass}>
+                  <Link href={alertSettingsPath(workspace.address, ALERT_SETTINGS_IDS.newRule)} className={linkClass}>
                     Add an alert rule
                   </Link>{" "}
                   to hear about usage or spend before it becomes a problem.
@@ -200,7 +200,7 @@ export async function TriggeredAlerts({
               ) : (
                 <>
                   Alerts appear here when an{" "}
-                  <Link href={alertSettingsPath(workspace.slug, ALERT_SETTINGS_IDS.rules)} className={linkClass}>
+                  <Link href={alertSettingsPath(workspace.address, ALERT_SETTINGS_IDS.rules)} className={linkClass}>
                     alert rule
                   </Link>{" "}
                   crosses its threshold.

@@ -9,7 +9,7 @@ import { getWorkspaceMembership } from "@/lib/data/workspaces";
 import { log, logError } from "@/lib/log/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { Constants } from "@/lib/supabase/database.types";
-import { isWorkspaceSlug } from "@/lib/workspaces/paths";
+import { parseWorkspacePath } from "@/lib/workspaces/paths";
 
 import { attachmentRow, checkStagedAttachments, signAttachments } from "./attachment-store";
 import { MESSAGE_PAGE_SIZE, THREAD_PAGE_SIZE } from "./limits";
@@ -357,10 +357,10 @@ type Context = Readonly<{ workspaceId: string; workspaceName: string; role: z.in
  * lookup that fails must never be why a message cannot be sent.
  */
 async function captureContext(userId: string, fromPage: string | null): Promise<Context | null> {
-  const slug = /^\/w\/([^/]+)/.exec(fromPage ?? "")?.[1];
-  if (slug === undefined || !isWorkspaceSlug(slug)) return null;
+  const page = parseWorkspacePath(fromPage ?? "");
+  if (page === null) return null;
   try {
-    const membership = await getWorkspaceMembership(userId, slug);
+    const membership = await getWorkspaceMembership(userId, page.address);
     return membership === null ? null : { workspaceId: membership.workspace.id, workspaceName: membership.workspace.name, role: membership.role };
   } catch (error) {
     log.warn("support.context_unavailable", { reason: error instanceof Error ? error.message : "unknown" });

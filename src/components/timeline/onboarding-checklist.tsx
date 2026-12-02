@@ -15,6 +15,7 @@ import {
   connectionAlertsOfferPath,
   readmeBadgePath,
   workspacePath,
+  type WorkspaceAddress,
 } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform, type WorkspaceAction, type WorkspaceRole } from "@/lib/workspaces/permissions";
 
@@ -38,7 +39,7 @@ type StepCopy = Readonly<{
   linkLabel: string;
   /** The role matrix action the linked control needs. */
   action: WorkspaceAction;
-  href: (slug: string) => string;
+  href: (address: WorkspaceAddress) => string;
 }>;
 
 const STEPS: Readonly<Record<OnboardingStepId, StepCopy>> = {
@@ -47,14 +48,14 @@ const STEPS: Readonly<Record<OnboardingStepId, StepCopy>> = {
     description: "Link Vercel, GitHub, Stripe, or another provider so its events and usage show up here.",
     linkLabel: "Go to Connections",
     action: "manage_connections",
-    href: (slug) => workspacePath(slug, "connections"),
+    href: (address) => workspacePath(address, "connections"),
   },
   alert_destination: {
     title: "Choose where alerts go",
     description: "Pick how often alert emails arrive, or post alerts to Discord, Slack, or a webhook.",
     linkLabel: "Go to alert settings",
     action: "manage_alert_channels",
-    href: (slug) => alertSettingsPath(slug, ALERT_SETTINGS_IDS.emails),
+    href: (address) => alertSettingsPath(address, ALERT_SETTINGS_IDS.emails),
   },
   assistant: {
     title: "Connect your assistant",
@@ -76,12 +77,15 @@ const TITLE_ID = "setup-checklist-title";
 
 export function OnboardingChecklist({
   workspaceSlug,
+  workspaceAddress,
   role,
   steps,
   afterDismissFocusId,
   alertsOfferConnectionId,
 }: {
   workspaceSlug: string;
+  /** The workspace's current address, which the step links use. */
+  workspaceAddress: WorkspaceAddress;
   role: WorkspaceRole;
   steps: OnboardingSteps;
   /** The page heading, which takes focus once the panel is gone. */
@@ -97,7 +101,7 @@ export function OnboardingChecklist({
       : {
           ...STEPS.alert_destination,
           linkLabel: "Set up alerts",
-          href: (slug) => connectionAlertsOfferPath(slug, alertsOfferConnectionId),
+          href: (address) => connectionAlertsOfferPath(address, alertsOfferConnectionId),
         };
   return (
     <section aria-labelledby={TITLE_ID} className="mt-6 rounded-xl border border-line bg-panel">
@@ -118,7 +122,7 @@ export function OnboardingChecklist({
             key={id}
             copy={id === "alert_destination" && alertsOffer !== null ? alertsOffer : STEPS[id]}
             status={steps[id]}
-            workspaceSlug={workspaceSlug}
+            workspaceAddress={workspaceAddress}
             role={role}
           />
         ))}
@@ -141,12 +145,12 @@ const STATUS_RINGS: Record<OnboardingStepStatus, string> = {
 function ChecklistStep({
   copy,
   status,
-  workspaceSlug,
+  workspaceAddress,
   role,
 }: {
   copy: StepCopy;
   status: OnboardingStepStatus;
-  workspaceSlug: string;
+  workspaceAddress: WorkspaceAddress;
   role: WorkspaceRole;
 }) {
   // A step whose state the role cannot read shows no badge and no ring, so it reads as neither done
@@ -173,7 +177,7 @@ function ChecklistStep({
       </div>
       {canPerform(role, copy.action) ? (
         <Link
-          href={copy.href(workspaceSlug)}
+          href={copy.href(workspaceAddress)}
           className={`shrink-0 gap-2 self-start sm:self-center ${buttonClass(status === "done" ? "secondary" : "raised", "sm")}`}
         >
           {copy.linkLabel}

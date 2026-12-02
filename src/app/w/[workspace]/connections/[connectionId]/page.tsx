@@ -67,7 +67,7 @@ import { REFERENCE_ID_PATTERN } from "@/lib/log/reference";
 import { emailStatus } from "@/lib/notifications/email-status";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import { requireWorkspace } from "@/lib/workspaces/access";
-import { ALERT_SETTINGS_IDS, alertSettingsPath, workspacePath } from "@/lib/workspaces/paths";
+import { ALERT_SETTINGS_IDS, alertSettingsPath, workspacePath, type WorkspaceAddress } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform } from "@/lib/workspaces/permissions";
 
 export const metadata: Metadata = { title: "Connection" };
@@ -122,7 +122,7 @@ async function ConnectionContent({
     webhookSetup === null || !canManage ? Promise.resolve(0) : countWorkspaceWebhookEndpoints(workspace.id),
     requestPublicOrigin(),
     leftNoun === null ? Promise.resolve(null) : getWebhookEndpointSetup(workspace.id, connection.id),
-    offersAlerts ? alertsOfferView(workspace.id, workspace.slug, user, connection, providerName) : Promise.resolve(null),
+    offersAlerts ? alertsOfferView(workspace.id, workspace.slug, workspace.address, user, connection, providerName) : Promise.resolve(null),
   ]);
   // A provider whose deliveries name their source (#428, GitLab projects) lists them; read once
   // the endpoint is known.
@@ -139,7 +139,7 @@ async function ConnectionContent({
   const deliveryTime = (at: Date) => ({ iso: at.toISOString(), text: `${formatRelative(at, now)} (${formatDateTime(at)})` });
 
   const simulated = isSimulatedConnection(connection);
-  const connectionsPath = workspacePath(workspace.slug, "connections");
+  const connectionsPath = workspacePath(workspace.address, "connections");
   const reconnect = reconnectTarget({ connectionsPath, connectionId: connection.id, providerName, adapter });
   const lastSynced = connection.last_synced_at === null ? null : new Date(connection.last_synced_at);
   const remaining = cooldownRemainingSeconds(
@@ -232,7 +232,7 @@ async function ConnectionContent({
             </p>
             <p className="mt-2">
               <Link
-                href={workspacePath(workspace.slug, "timeline")}
+                href={workspacePath(workspace.address, "timeline")}
                 className="font-medium text-foreground underline underline-offset-4"
               >
                 Open the timeline
@@ -494,6 +494,7 @@ const SPEND_NOUN: Partial<Record<ProviderId, "fees">> = { stripe: "fees" };
 async function alertsOfferView(
   workspaceId: string,
   workspaceSlug: string,
+  workspaceAddress: WorkspaceAddress,
   user: SessionUser,
   connection: ConnectionSummary,
   providerName: string,
@@ -544,7 +545,7 @@ async function alertsOfferView(
     coveredBy:
       offer.coveredBy === null ? null : `${ruleChoiceLabel(offer.coveredBy, lookups)}${offer.coveredBy.paused ? " (paused)" : ""}`,
     unusualDayLine: anomaly.enabled ? UNUSUAL_DAY_ON : null,
-    unusualSettingsHref: alertSettingsPath(workspaceSlug, ALERT_SETTINGS_IDS.unusual),
+    unusualSettingsHref: alertSettingsPath(workspaceAddress, ALERT_SETTINGS_IDS.unusual),
     // Nothing reaches the member with no channel and alert emails never chosen or off: offer the choice.
     destination:
       channels.total === 0 && (savedFrequency === null || savedFrequency === "off")
@@ -557,6 +558,6 @@ async function alertsOfferView(
           ? { kind: "no_address" }
           : { kind: "ready", address: user.email },
     ruleOptions: rules.map((rule) => ({ value: rule.id, label: ruleChoiceLabel(rule, lookups) })),
-    settingsHref: alertSettingsPath(workspaceSlug),
+    settingsHref: alertSettingsPath(workspaceAddress),
   };
 }

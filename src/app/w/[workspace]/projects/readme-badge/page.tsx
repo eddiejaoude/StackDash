@@ -23,7 +23,7 @@ import { publicationSummary, UNAVAILABLE_LABELS } from "@/lib/public-metrics/dis
 import { HISTORY_DAYS } from "@/lib/public-metrics/history";
 import { badgeAltText, badgePath, CARD_TREND_DAYS, metricSentence, metricShareLinks, shareableMetric } from "@/lib/public-metrics/share";
 import { requireWorkspace } from "@/lib/workspaces/access";
-import { workspacePath } from "@/lib/workspaces/paths";
+import { workspacePath, type WorkspaceAddress } from "@/lib/workspaces/paths";
 import { actionDeniedReason, canPerform } from "@/lib/workspaces/permissions";
 
 export const metadata: Metadata = { title: "Add a badge to your README" };
@@ -48,7 +48,7 @@ export default function ReadmeBadgePage(props: PageProps<"/w/[workspace]/project
 async function ReadmeBadgeContent({ params }: PageProps<"/w/[workspace]/projects/readme-badge">) {
   const { workspace: slug } = await params;
   const { workspace, role } = await requireWorkspace(slug, "viewer");
-  const projectsPath = workspacePath(workspace.slug, "projects");
+  const projectsPath = workspacePath(workspace.address, "projects");
 
   const header = (
     <>
@@ -91,7 +91,9 @@ async function ReadmeBadgeContent({ params }: PageProps<"/w/[workspace]/projects
 }
 
 function ReadmeBadgeBody({ state, workspace, origin, projectsPath }: { state: ReadmeBadgeState; workspace: WorkspaceRef; origin: string; projectsPath: string }) {
-  if (state.state === "published") return <PublishedBadge state={state} workspaceSlug={workspace.slug} origin={origin} />;
+  if (state.state === "published") {
+    return <PublishedBadge state={state} workspaceSlug={workspace.slug} workspaceAddress={workspace.address} origin={origin} />;
+  }
   const accountsNote = <ElsewhereNote elsewhere={state.elsewhere} projectsPath={projectsPath} />;
   const otherMetrics = (
     <p className="mt-6 text-sm leading-6 text-muted">
@@ -105,7 +107,7 @@ function ReadmeBadgeBody({ state, workspace, origin, projectsPath }: { state: Re
   if (state.chosen === null) {
     return (
       <>
-        <NothingToShow blocked={state.blocked} connectionsPath={workspacePath(workspace.slug, "connections")} accountsNote={accountsNote} />
+        <NothingToShow blocked={state.blocked} connectionsPath={workspacePath(workspace.address, "connections")} accountsNote={accountsNote} />
         {otherMetrics}
       </>
     );
@@ -248,10 +250,12 @@ function blockedText(metric: ReadmeBadgeBlocked): string {
 function PublishedBadge({
   state,
   workspaceSlug,
+  workspaceAddress,
   origin,
 }: {
   state: Extract<ReadmeBadgeState, { state: "published" }>;
   workspaceSlug: string;
+  workspaceAddress: WorkspaceAddress;
   origin: string;
 }) {
   const { project, projectPage, publication } = state;
@@ -284,7 +288,7 @@ function PublishedBadge({
       />
       <div className="mt-6 flex flex-wrap items-center gap-4 border-t border-line pt-4">
         <UnpublishButton workspaceSlug={workspaceSlug} publicationId={publication.publicationId} text="Unpublish badge" focusId={STATUS_HEADING_ID} />
-        <Link href={`${workspacePath(workspaceSlug, "projects")}/${project.id}/public-metrics`} className={LINK_CLASS}>
+        <Link href={`${workspacePath(workspaceAddress, "projects")}/${project.id}/public-metrics`} className={LINK_CLASS}>
           Open the public metrics page for {project.name}
         </Link>
       </div>

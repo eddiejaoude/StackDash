@@ -39,7 +39,7 @@ async function AlertSettingsContent({ params, searchParams }: PageProps<"/w/[wor
     <>
       <p className="mb-4 text-sm">
         <Link
-          href={workspacePath(workspace.slug, "alerts")}
+          href={workspacePath(workspace.address, "alerts")}
           className="text-muted underline-offset-4 hover:text-foreground hover:underline"
         >
           All alerts

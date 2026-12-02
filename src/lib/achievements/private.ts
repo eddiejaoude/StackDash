@@ -1,10 +1,11 @@
 import "server-only";
 
 import { providerName } from "@/lib/providers";
-import { projectPagePath, type PublicAddressOwner } from "@/lib/public-metrics/project-page";
+import { projectPagePath } from "@/lib/public-metrics/project-page";
 import type { ShareProjectPage } from "@/lib/public-metrics/share";
 import type { Database } from "@/lib/supabase/database.types";
 import { createClient } from "@/lib/supabase/server";
+import { workspaceAddress, workspacePath, type PublicAddressOwner, type WorkspaceAddress } from "@/lib/workspaces/paths";
 
 import { achievementEventDedupeKey } from "./events";
 
@@ -49,13 +50,13 @@ export type ProjectAchievementGroup = Readonly<{
 const ACHIEVEMENTS_LIMIT = 1000;
 
 /** `/w/<workspace>/projects/<project id>/achievements`; each item is anchored by its achievement id. */
-export function achievementsPath(workspaceSlug: string, projectId: string): string {
-  return `/w/${workspaceSlug}/projects/${projectId}/achievements`;
+export function achievementsPath(address: WorkspaceAddress, projectId: string): string {
+  return `${workspacePath(address, "projects")}/${projectId}/achievements`;
 }
 
 /** The achievement's own item in its project's Achievements section. */
-export function achievementHref(workspaceSlug: string, projectId: string, achievementId: string): string {
-  return `${achievementsPath(workspaceSlug, projectId)}#${achievementId}`;
+export function achievementHref(address: WorkspaceAddress, projectId: string, achievementId: string): string {
+  return `${achievementsPath(address, projectId)}#${achievementId}`;
 }
 
 /**
@@ -172,7 +173,7 @@ export async function loadTimelineAchievements(
       projectId: row.project_id,
       projectName: row.projects.name,
       achievementId: row.achievement_id,
-      href: achievementHref(workspace.slug, row.project_id, row.achievement_id),
+      href: achievementHref(workspaceAddress(workspace), row.project_id, row.achievement_id),
       providerName: providerName(row.provider),
       publicTitle: row.public_title,
       simulated: row.simulated,

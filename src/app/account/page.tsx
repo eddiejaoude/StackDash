@@ -25,7 +25,7 @@ import { manualRevokeStep } from "@/lib/connections/revoke";
 import { loadAccountIdentity, loadDeletionPreview, loadMembershipFacts, type WorkspaceDeletionSummary } from "@/lib/data/account";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import { SUPPORT_MESSAGES_PATH } from "@/lib/support/paths";
-import { isWorkspaceSlug, workspacePath } from "@/lib/workspaces/paths";
+import { workspacePath } from "@/lib/workspaces/paths";
 
 export const metadata: Metadata = { title: "Account" };
 
@@ -128,13 +128,9 @@ async function AccountContent() {
               <ul aria-label="Workspaces that need another owner" className="list-disc space-y-1 pl-5">
                 {plan.blocked.map((workspace) => (
                   <li key={workspace.workspaceId}>
-                    {isWorkspaceSlug(workspace.slug) ? (
-                      <Link href={workspacePath(workspace.slug, "settings")} className="underline underline-offset-4">
-                        {workspace.name}
-                      </Link>
-                    ) : (
-                      workspace.name
-                    )}{" "}
+                    <Link href={workspacePath(workspace.address, "settings")} className="underline underline-offset-4">
+                      {workspace.name}
+                    </Link>{" "}
                     <span className="text-muted">({count(workspace.memberCount - 1, "other member", "other members")})</span>
                   </li>
                 ))}

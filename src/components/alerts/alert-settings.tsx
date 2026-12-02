@@ -180,7 +180,7 @@ export async function AlertSettings({
         ),
       ].sort();
 
-  const settingsPath = alertSettingsPath(workspace.slug);
+  const settingsPath = alertSettingsPath(workspace.address);
   // A pager replaces its list, so it lands on that list's heading rather than the top of the page.
   // Each pager changes only its own cursor and keeps the other list's place (#316).
   const query: AlertSettingsQuery = { rulesAfter, budgetsAfter };

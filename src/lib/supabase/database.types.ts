@@ -975,6 +975,26 @@ isOneToOne: false
       referencedColumns: ["id"]
     }
                   ]
+                },"workspace_handle_history": {
+                  Row: {
+                    "handle": string,"released_at": string,"workspace_id": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "handle": string,"released_at"?: string,"workspace_id": string
+                  }
+                  Update: {
+                    "handle"?: string,"released_at"?: string,"workspace_id"?: string
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "workspace_handle_history_workspace_id_fkey"
+      columns: ["workspace_id"]
+isOneToOne: false
+      referencedRelation: "workspaces"
+      referencedColumns: ["id"]
+    }
+                  ]
                 },"workspace_members": {
                   Row: {
                     "created_at": string,"role": Database["public"]['Enums']["workspace_role"],"user_id": string,"workspace_id": string
@@ -1372,6 +1392,11 @@ isOneToOne: false
                            },
 "require_workspace_handle_admin":
 { Args: { "p_actor_id": string,"p_workspace_id": string }; Returns: undefined
+                           },
+"resolve_workspace_address":
+{ Args: { "p_address": string,"p_user_id": string }; Returns: {
+              "current_address": string,"handle": string,"name": string,"role": Database["public"]['Enums']["workspace_role"],"slug": string,"workspace_id": string
+            }[]
                            },
 "save_created_webhook_source":
 { Args: { "p_endpoint_id": string,"p_provider_webhook_id": string,"p_source_id": string,"p_source_name": string }; Returns: boolean
