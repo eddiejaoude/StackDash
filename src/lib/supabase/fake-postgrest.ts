@@ -12,8 +12,10 @@ import type { Database } from "@/lib/supabase/database.types";
  * character; `ilike` ignores case), `is.null`, `not.is.null`,
  * and `cs` on an array column (`.contains(column, [values])`, which a null cell never matches),
  * the logic filters `or` and `and` over them (a keyset page's
- * `or=(occurred_at.gt."x",and(occurred_at.eq."x",id.gt.y))`), `order` (asc or desc per column),
- * `offset`, `limit`, `select` by column name (renamed too, `alias:column`) or as a many-to-one embed (`table(columns)`, the row
+ * `or=(occurred_at.gt."x",and(occurred_at.eq."x",id.gt.y))`), `order` (asc or desc per column,
+ * nulls last ascending and first descending as Postgres puts them, or where `nullsfirst` or
+ * `nullslast` says), `offset`, `limit`, `select` by column name (renamed too, `alias:column`) or
+ * as a many-to-one embed (`table(columns)`, the row
  * of `table` whose `id` is this row's `<table less its final s>_id`, or null when there is none),
  * and an exact count (`count: "exact"`, with `head` or
  * without); any other query fails as PostgREST would rather than answer wrongly. That includes a
@@ -242,14 +244,21 @@ function isRows(values: readonly Row[] | readonly Cell[]): values is readonly Ro
 
 function compareBy(order: string): (a: Row, b: Row) => number {
   const keys = order.split(",").map((part) => {
-    const [column = "", direction = "asc"] = part.split(".");
-    return { column, sign: direction === "desc" ? -1 : 1 };
+    const [column = "", direction = "asc", nulls] = part.split(".");
+    const sign = direction === "desc" ? -1 : 1;
+    return { column, sign, nullsFirst: nulls === undefined ? sign === -1 : nulls === "nullsfirst" };
   });
   return (a, b) => {
-    for (const { column, sign } of keys) {
-      const left = String(a[column]);
-      const right = String(b[column]);
-      if (left !== right) return left < right ? -sign : sign;
+    for (const { column, sign, nullsFirst } of keys) {
+      const left = a[column] ?? null;
+      const right = b[column] ?? null;
+      if (left === null || right === null) {
+        if (left !== right) return (left === null) === nullsFirst ? -1 : 1;
+        continue;
+      }
+      const leftText = String(left);
+      const rightText = String(right);
+      if (leftText !== rightText) return leftText < rightText ? -sign : sign;
     }
     return 0;
   };

@@ -8,7 +8,7 @@ import { runRetention } from "./retention";
 import { runSampleDataJob } from "./sample-data";
 import { scheduleDueJobs, type ScheduleResult } from "./schedule";
 import type { ClaimedJob, ConnectionKey } from "./store";
-import { runSyncJob, type JobOutcome, type SyncDeps } from "./sync-connection";
+import { runSyncJob, settleSyncOverrun, type JobOutcome, type SyncDeps } from "./sync-connection";
 import { evaluateDeliveredConnections, runWebhookJob } from "./webhook-delivery";
 
 /*
@@ -20,7 +20,8 @@ import { evaluateDeliveredConnections, runWebhookJob } from "./webhook-delivery"
  * started first, but only within their share of the budget (WEBHOOK_TICK_BUDGET_MS); every other
  * kind shares TICK_CLAIM_LIMIT (claim_sync_jobs) and the rest of the budget. Neither can take the
  * other's claim or time, so a burst of deliveries never stops polling or email, and a backlog of
- * syncs never holds a delivery back behind it.
+ * syncs never holds a delivery back behind it. Syncs the previous tick cut off (claim_sync_overruns,
+ * #760) are settled after the webhook jobs and before the other kinds.
  */
 
 export const TICK_CLAIM_LIMIT = 10;
@@ -44,6 +45,23 @@ export const TICK_BUDGET_MS = 50_000;
 // to drain a full claim on a normal tick while a slow burst still cannot starve syncs and email.
 export const WEBHOOK_TICK_BUDGET_MS = TICK_BUDGET_MS / 2;
 export const TICK_CONCURRENCY = 3;
+// The route's maxDuration (src/app/api/jobs/tick/route.ts states it as a literal, which Next.js
+// reads at build time): the platform stops the tick, and every job still running in it, this long
+// after the request started. A sync's deadline is measured against it, not against the lease, which
+// starts later, at the claim.
+export const TICK_MAX_DURATION_SECONDS = 120;
+// What a sync keeps of the tick for its work after its last account (#760): writing the
+// connection, evaluating the workspace's alerts and the connection's achievements (rounds of bounded
+// reads, src/lib/alerts/run.ts and src/lib/achievements/run.ts, neither of which checks the time),
+// and recording the job. Its size is a judgment, not a measurement: none of that work calls a
+// provider, and every sync did it after its accounts before #760. A sync's deadline is this much
+// before the tick's stop, and syncConnection starts no account unless the time left to the
+// deadline is more than the longest account of the sync so far, and more than one adapter
+// request's timeout (ADAPTER_TIMEOUT_MS in src/lib/adapters/registry.ts, 15 s). A sync stopped
+// there keeps what it stored and resumes with the accounts it did not reach. One whose lease still
+// expires (an account far slower than those before it, or a tick that died) is settled as an
+// overrun by the next tick (settleSyncOverrun).
+export const SYNC_DEADLINE_MARGIN_MS = 15_000;
 // Generated with `openssl rand -hex 32`; anything shorter is treated as not configured.
 export const CRON_SECRET_MIN_LENGTH = 32;
 
@@ -74,8 +92,9 @@ async function runJob(
   deps: SyncDeps,
   hasTime: () => boolean,
   delivered: Map<string, ConnectionKey>,
+  syncDeadline: Date,
 ): Promise<JobOutcome> {
-  if (job.kind === "sync") return runSyncJob(job, deps);
+  if (job.kind === "sync") return runSyncJob(job, deps, syncDeadline);
   if (job.kind === "webhook") return runWebhookJob(job, deps, delivered);
   if (job.kind === "daily_summary") return runDailySummaryJob(job, deps);
   if (job.kind === "alert_dispatch") return runAlertDispatchJob(job, deps.notifications());
@@ -91,30 +110,8 @@ async function runJob(
   return { status: "failed", errorCode: "unsupported_kind", errorReference: null };
 }
 
-async function settle(
-  job: ClaimedJob,
-  deps: SyncDeps,
-  hasTime: () => boolean,
-  delivered: Map<string, ConnectionKey>,
-): Promise<JobOutcome> {
-  let outcome: JobOutcome;
-  try {
-    outcome = await runJob(job, deps, hasTime, delivered);
-  } catch (error) {
-    // Only store failures reach here; provider failures are outcomes. Retry like any transient
-    // failure; the job's own attempt limit still applies.
-    const errorReference = deps.logError("job.crashed", error, { jobId: job.id, kind: job.kind, attempt: job.attempts });
-    outcome =
-      job.attempts < job.max_attempts
-        ? {
-            status: "retry",
-            runAfter: new Date(deps.now().getTime() + backoffDelayMs(job.attempts, deps.random)),
-            errorCode: "internal_error",
-            errorReference,
-          }
-        : { status: "failed", errorCode: "internal_error", errorReference };
-  }
-
+/** Records the outcome on the job row: the only place a job leaves `running`. */
+async function recordOutcome(job: ClaimedJob, outcome: JobOutcome, deps: SyncDeps): Promise<void> {
   switch (outcome.status) {
     case "succeeded":
       await deps.store.completeJob(job.id, deps.now());
@@ -126,6 +123,61 @@ async function settle(
       await deps.store.failJob(job.id, deps.now(), outcome);
       break;
   }
+}
+
+/**
+ * The outcome of a job whose own code threw. Only store failures get here: provider failures are
+ * outcomes. Retried like any transient failure while the job has attempts left, so its attempt
+ * limit still applies.
+ */
+function crashOutcome(job: ClaimedJob, error: unknown, deps: SyncDeps): JobOutcome {
+  const errorReference = deps.logError("job.crashed", error, { jobId: job.id, kind: job.kind, attempt: job.attempts });
+  return job.attempts < job.max_attempts
+    ? {
+        status: "retry",
+        runAfter: new Date(deps.now().getTime() + backoffDelayMs(job.attempts, deps.random)),
+        errorCode: "internal_error",
+        errorReference,
+      }
+    : { status: "failed", errorCode: "internal_error", errorReference };
+}
+
+async function settle(
+  job: ClaimedJob,
+  deps: SyncDeps,
+  hasTime: () => boolean,
+  delivered: Map<string, ConnectionKey>,
+  syncDeadline: Date,
+): Promise<JobOutcome> {
+  let outcome: JobOutcome;
+  try {
+    outcome = await runJob(job, deps, hasTime, delivered, syncDeadline);
+  } catch (error) {
+    outcome = crashOutcome(job, error, deps);
+  }
+  await recordOutcome(job, outcome, deps);
+  return outcome;
+}
+
+/**
+ * Settles a sync the previous tick cut off (claimSyncOverruns): it makes no provider call. A
+ * settlement that throws is a crashed attempt like any other, so the job always leaves `running`
+ * and its attempt limit applies: left running, claim_sync_overruns would hand it over again on
+ * every tick, and its open job would keep the connection out of the queue.
+ */
+async function settleOverrun(job: ClaimedJob, deps: SyncDeps): Promise<JobOutcome> {
+  let outcome: JobOutcome;
+  if (job.workspace_id === null || job.connection_id === null) {
+    // claim_sync_overruns reads only `sync` rows, which the table requires a connection for.
+    outcome = { status: "failed", errorCode: "invalid_job", errorReference: null };
+  } else {
+    try {
+      outcome = await settleSyncOverrun({ job, key: { workspaceId: job.workspace_id, connectionId: job.connection_id }, deps });
+    } catch (error) {
+      outcome = crashOutcome(job, error, deps);
+    }
+  }
+  await recordOutcome(job, outcome, deps);
   return outcome;
 }
 
@@ -145,9 +197,15 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
 
   const scheduled = await scheduleDueJobs(deps.store, new Date(startedAt));
   const leaseSeconds = options.leaseSeconds ?? TICK_LEASE_SECONDS;
+  // The route stops the tick TICK_MAX_DURATION_SECONDS after its request started, a moment before
+  // startedAt, so from this deadline to the stop is the margin less that moment: a sync's accounts
+  // end by the deadline, and what the sync does after them takes the rest (#760).
+  const syncDeadline = new Date(startedAt + TICK_MAX_DURATION_SECONDS * 1000 - SYNC_DEADLINE_MARGIN_MS);
   const webhookJobs = await deps.store.claimWebhookJobs(WEBHOOK_TICK_CLAIM_LIMIT, leaseSeconds);
   const otherJobs = await deps.store.claimJobs(options.claimLimit ?? TICK_CLAIM_LIMIT, leaseSeconds);
-  const claimed = webhookJobs.length + otherJobs.length;
+  // Syncs the previous tick cut off: settled here as failed attempts, with no provider call (#760).
+  const overrunJobs = await deps.store.claimSyncOverruns(options.claimLimit ?? TICK_CLAIM_LIMIT, leaseSeconds);
+  const claimed = webhookJobs.length + otherJobs.length + overrunJobs.length;
 
   const result: TickResult = {
     ...scheduled,
@@ -164,21 +222,47 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
       await deps.store.releaseJob(job.id);
       result.released += 1;
     } catch (error) {
-      // The lease expires and the job is claimed again, at the cost of the attempt the claim took.
-      // The caller goes on releasing the rest.
+      // Its started_at is still null, so once its lease expires the claims return it to the queue
+      // with the attempt this claim took (20261202150000_sync_time_limit.sql). The caller goes on
+      // releasing the rest.
       deps.logError("job.release_failed", error, { jobId: job.id, kind: job.kind });
       result.failed += 1;
     }
   };
   const delivered = new Map<string, ConnectionKey>();
+  const tally = (outcome: JobOutcome) => {
+    if (outcome.status === "succeeded") result.succeeded += 1;
+    else if (outcome.status === "retry") result.retried += 1;
+    else result.failed += 1;
+  };
   const run = async (job: ClaimedJob) => {
+    // Marked started before any of its work, and awaited, so a lease that expires mid-run reads as
+    // a job cut off, not one its tick never reached: the claims tell the two apart by started_at
+    // (#760). A start that cannot be recorded leaves the job not started, so it is not run.
     try {
-      const outcome = await settle(job, deps, hasTime, delivered);
-      if (outcome.status === "succeeded") result.succeeded += 1;
-      else if (outcome.status === "retry") result.retried += 1;
-      else result.failed += 1;
+      await deps.store.startJob(job.id, deps.now());
     } catch (error) {
-      // Recording the outcome failed; the lease expires and the job is claimed again.
+      deps.logError("job.start_failed", error, { jobId: job.id, kind: job.kind });
+      await release(job);
+      return;
+    }
+    try {
+      tally(await settle(job, deps, hasTime, delivered, syncDeadline));
+    } catch (error) {
+      // Recording the outcome failed, so the job stays running until its lease expires. Then a
+      // sync is settled as an overrun by the next tick (claim_sync_overruns): its connection
+      // records lease_expired and the job is retried with backoff, even one that finished and
+      // wrote its recovery. A job of any other kind is claimed again, or failed with lease_expired
+      // on its final attempt.
+      deps.logError("job.settle_failed", error, { jobId: job.id, kind: job.kind });
+      result.failed += 1;
+    }
+  };
+  const runOverrun = async (job: ClaimedJob) => {
+    try {
+      tally(await settleOverrun(job, deps));
+    } catch (error) {
+      // Recording the outcome failed; its fresh lease expires and the next tick settles it again.
       deps.logError("job.settle_failed", error, { jobId: job.id, kind: job.kind });
       result.failed += 1;
     }
@@ -206,6 +290,14 @@ export async function runTick(deps: SyncDeps, options: TickOptions = {}): Promis
       if (webhookJob !== undefined) {
         await run(webhookJob);
         await webhookJobsDone(1);
+        continue;
+      }
+      // Overruns next, before any sync starts: settling one makes no provider call, and each one
+      // left unsettled keeps its connection out of the queue for another lease. For the same
+      // reason they are settled whether or not the budget is left.
+      const overrun = overrunJobs.shift();
+      if (overrun !== undefined) {
+        await runOverrun(overrun);
         continue;
       }
       const job = otherJobs.shift();

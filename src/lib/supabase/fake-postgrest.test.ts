@@ -182,3 +182,29 @@ describe("fakeSupabase embeds", () => {
     }
   });
 });
+
+describe("fakeSupabase order", () => {
+  // Two accounts started, one never: Postgres's default puts the null last ascending and first descending.
+  const accounts = [
+    { id: "a2", last_sync_started_at: "2026-12-02T10:00:00.000Z" },
+    { id: "a0", last_sync_started_at: null },
+    { id: "a1", last_sync_started_at: "2026-12-02T09:00:00.000Z" },
+  ];
+
+  async function ids(options: { ascending: boolean; nullsFirst?: boolean }): Promise<string[]> {
+    const { db } = fakeSupabase({ external_accounts: accounts });
+    const { data, error } = await db.from("external_accounts").select("id").order("last_sync_started_at", options);
+    if (error) throw new Error(error.message);
+    return data.map((row) => row.id);
+  }
+
+  it("puts nulls last ascending and first descending, as Postgres does (happy path)", async () => {
+    expect(await ids({ ascending: true })).toEqual(["a1", "a2", "a0"]);
+    expect(await ids({ ascending: false })).toEqual(["a0", "a2", "a1"]);
+  });
+
+  it("puts nulls on the side nullsFirst names, either way round (boundary: explicit side)", async () => {
+    expect(await ids({ ascending: true, nullsFirst: true })).toEqual(["a0", "a1", "a2"]);
+    expect(await ids({ ascending: false, nullsFirst: false })).toEqual(["a2", "a1", "a0"]);
+  });
+});

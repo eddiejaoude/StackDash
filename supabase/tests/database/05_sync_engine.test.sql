@@ -103,21 +103,25 @@ reset request.jwt.claims;
 -- Instance wide kinds need no connection, so the one-open-sync index does not
 -- interfere. True skip locked contention needs two sessions and is out of
 -- reach in one transaction; the lease is what stops a second claimer here.
+-- A running job's started_at says whether its tick started it (20261202150000_sync_time_limit.sql);
+-- 51_sync_time_limit.test.sql covers the jobs a tick never started.
 -- ---------------------------------------------------------------------------
-insert into public.sync_jobs (id, kind, status, run_after, attempts, max_attempts, locked_until)
+insert into public.sync_jobs (id, kind, status, run_after, attempts, max_attempts, started_at, locked_until)
 values
   -- J1 queued and due: claimed first.
-  ('f00000c1-0000-4000-8000-000000000000', 'retention', 'queued', timestamptz '1970-01-01 00:00:00+00', 0, 5, null),
+  ('f00000c1-0000-4000-8000-000000000000', 'retention', 'queued', timestamptz '1970-01-01 00:00:00+00', 0, 5, null, null),
   -- J2 queued but not due yet: never claimed.
-  ('f00000c2-0000-4000-8000-000000000000', 'retention', 'queued', now() + interval '1 hour', 0, 5, null),
-  -- J3 running with an expired lease: its tick died, so it is claimable again.
-  ('f00000c3-0000-4000-8000-000000000000', 'retention', 'running', timestamptz '1970-01-02 00:00:00+00', 1, 5, timestamptz '1970-01-02 00:05:00+00'),
+  ('f00000c2-0000-4000-8000-000000000000', 'retention', 'queued', now() + interval '1 hour', 0, 5, null, null),
+  -- J3 running with an expired lease: its tick died while it ran, so it is claimable again.
+  ('f00000c3-0000-4000-8000-000000000000', 'retention', 'running', timestamptz '1970-01-02 00:00:00+00', 1, 5,
+   timestamptz '1970-01-02 00:01:00+00', timestamptz '1970-01-02 00:05:00+00'),
   -- J4 running with a live lease: someone holds it.
-  ('f00000c4-0000-4000-8000-000000000000', 'retention', 'running', timestamptz '1970-01-02 00:00:00+00', 1, 5, now() + interval '1 hour'),
+  ('f00000c4-0000-4000-8000-000000000000', 'retention', 'running', timestamptz '1970-01-02 00:00:00+00', 1, 5, now(), now() + interval '1 hour'),
   -- J5 queued and due but out of attempts: never claimed.
-  ('f00000c5-0000-4000-8000-000000000000', 'daily_summary', 'queued', timestamptz '1970-01-01 00:00:00+00', 5, 5, null),
-  -- J6 running, lease expired on its final attempt: marked failed.
-  ('f00000c6-0000-4000-8000-000000000000', 'daily_summary', 'running', timestamptz '1970-01-01 00:00:00+00', 5, 5, timestamptz '1970-01-01 00:05:00+00');
+  ('f00000c5-0000-4000-8000-000000000000', 'daily_summary', 'queued', timestamptz '1970-01-01 00:00:00+00', 5, 5, null, null),
+  -- J6 started, lease expired on its final attempt: marked failed.
+  ('f00000c6-0000-4000-8000-000000000000', 'daily_summary', 'running', timestamptz '1970-01-01 00:00:00+00', 5, 5,
+   timestamptz '1970-01-01 00:01:00+00', timestamptz '1970-01-01 00:05:00+00');
 
 create table rls_test.first_claim as select * from public.claim_sync_jobs(1, 60);
 
@@ -128,8 +132,8 @@ select results_eq(
 
 select results_eq(
   $$ select status::text, attempts, locked_until, started_at from public.sync_jobs where id = 'f00000c1-0000-4000-8000-000000000000' $$,
-  $$ values ('running'::text, 1, now() + interval '60 seconds', now()) $$,
-  'claim: a claimed job is running, attempts + 1, leased for p_lease_seconds, started now');
+  $$ values ('running'::text, 1, now() + interval '60 seconds', null::timestamptz) $$,
+  'claim: a claimed job is running, attempts + 1, leased for p_lease_seconds, and not started until its tick starts it');
 
 create table rls_test.second_claim as select * from public.claim_sync_jobs(100, 60);
 

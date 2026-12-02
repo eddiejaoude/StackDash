@@ -47,9 +47,25 @@ export type SyncAccount = Pick<
   "id" | "external_id" | "display_name" | "sync_cursor" | "first_synced_at" | "events_covered_from"
 >;
 
-// What a sync writes back to an account: its cursor, when its first sync completed (#677), and the
-// first day its events are all read from (#724).
-export type AccountPatch = Pick<TablesUpdate<"external_accounts">, "sync_cursor" | "first_synced_at" | "events_covered_from">;
+// An account as listIncludedAccounts lists it: with when its latest read started (#760), so a sync
+// can tell whether every included account has been started once.
+export type IncludedAccount = SyncAccount & Pick<Tables<"external_accounts">, "last_sync_started_at">;
+
+// What a sync writes back to an account: its cursor, when its first sync completed (#677), the
+// first day its events are all read from (#724), and when its latest read started and completed
+// (#760).
+export type AccountPatch = Pick<
+  TablesUpdate<"external_accounts">,
+  "sync_cursor" | "first_synced_at" | "events_covered_from" | "last_synced_at" | "last_sync_started_at"
+>;
+
+/**
+ * Where a connection's round of account reads stands (#760). `readSince`: when the included
+ * account read longest ago completed that read, so every included account has been read since;
+ * null while one has never completed a read. `unstarted`: whether the account next in line has
+ * never been started, so the first round of reads has not reached it yet.
+ */
+export type AccountRound = Readonly<{ readSince: string | null; unstarted: boolean }>;
 
 export type ConnectionPatch = Pick<
   TablesUpdate<"connections">,
@@ -181,6 +197,10 @@ export const PARKED_SYNC_AFTER_MS = 24 * 60 * 60_000;
 // registry, plus any connected by hand since. Far above either.
 const SIMULATED_CONNECTION_LIMIT = 100;
 
+// Most included accounts one sync reads (listIncludedAccounts). They come oldest last sync first
+// (#760), so a connection with more reaches every one of them across syncs.
+export const SYNC_ACCOUNT_LIMIT = 200;
+
 export interface JobStore {
   /** Queues a sync for every due connection (see enqueue_due_syncs). Returns how many were queued. */
   enqueueDueSyncs(limit: number): Promise<number>;
@@ -201,8 +221,11 @@ export interface JobStore {
 
   /**
    * Claims due jobs of every kind but `webhook`, oldest first (claim_sync_jobs), leased for
-   * `leaseSeconds`. While a workspace's `sample_data` build is queued or running, every other job
-   * of that workspace is held back (#676).
+   * `leaseSeconds` and not started (started_at null until startJob). While a workspace's
+   * `sample_data` build is queued or running, every other job of that workspace is held back
+   * (#676). A job whose lease expired before its tick started it goes back to the queue with its
+   * attempt and may be claimed again; a `sync` whose lease expired after it started is left to
+   * claimSyncOverruns (#760).
    */
   claimJobs(limit: number, leaseSeconds: number): Promise<ClaimedJob[]>;
   /**
@@ -210,6 +233,14 @@ export interface JobStore {
    * burst of deliveries nor a backlog of syncs can take the other's share of a tick.
    */
   claimWebhookJobs(limit: number, leaseSeconds: number): Promise<ClaimedJob[]>;
+  /**
+   * The `sync` jobs whose lease expired after their tick started them, longest expired first, each
+   * leased again for `leaseSeconds` with its attempts kept (claim_sync_overruns, #760): cut off
+   * while they ran, for the tick to settle as failed attempts.
+   */
+  claimSyncOverruns(limit: number, leaseSeconds: number): Promise<ClaimedJob[]>;
+  /** Records that the tick started a claimed job, so an expired lease reads as a job cut off, not one never started. */
+  startJob(jobId: string, startedAt: Date): Promise<void>;
   /** Returns a claimed job that was never started to the queue without spending an attempt. */
   releaseJob(jobId: string): Promise<void>;
   completeJob(jobId: string, finishedAt: Date): Promise<void>;
@@ -217,7 +248,13 @@ export interface JobStore {
   failJob(jobId: string, finishedAt: Date, failure: JobFailure): Promise<void>;
 
   getConnection(key: ConnectionKey): Promise<SyncConnection | null>;
-  listIncludedAccounts(key: ConnectionKey): Promise<SyncAccount[]>;
+  /**
+   * The connection's included accounts, at most SYNC_ACCOUNT_LIMIT, the one whose latest read
+   * started longest ago first and those never started before them (#760), then oldest first.
+   */
+  listIncludedAccounts(key: ConnectionKey): Promise<IncludedAccount[]>;
+  /** Where the connection's round of account reads stands, over every included account (#760). */
+  accountRound(key: ConnectionKey): Promise<AccountRound>;
   updateConnection(key: ConnectionKey, patch: ConnectionPatch): Promise<void>;
   /**
    * Applies the patch only while the connection's status is one of `statuses`, in the same
@@ -529,6 +566,19 @@ export function createSupabaseJobStore(): JobStore {
       return data;
     },
 
+    async claimSyncOverruns(limit, leaseSeconds) {
+      const { data, error } = await db
+        .rpc("claim_sync_overruns", { p_limit: limit, p_lease_seconds: leaseSeconds })
+        .select(CLAIMED_JOB_COLUMNS);
+      if (error) throw failure("claim_sync_overruns", error);
+      return data;
+    },
+
+    async startJob(jobId, startedAt) {
+      const { error } = await db.from("sync_jobs").update({ started_at: startedAt.toISOString() }).eq("id", jobId).eq("status", "running");
+      if (error) throw failure("start", error);
+    },
+
     async releaseJob(jobId) {
       const { data: job, error: readError } = await db
         .from("sync_jobs")
@@ -571,6 +621,8 @@ export function createSupabaseJobStore(): JobStore {
         .update({
           status: "queued",
           locked_until: null,
+          // Not started again until the next claim's tick starts it, as releaseJob leaves it.
+          started_at: null,
           run_after: runAfter.toISOString(),
           error_code: errorCode,
           error_reference: errorReference,
@@ -607,18 +659,55 @@ export function createSupabaseJobStore(): JobStore {
     },
 
     async listIncludedAccounts({ workspaceId, connectionId }) {
-      // Bounded: a connection with more accounts than this syncs the first ones by id. No MVP
-      // provider grant comes close.
+      // The read started longest ago first, never started first (#760): a sync stopped at its
+      // deadline leaves the accounts it did not reach first in line, an account whose read failed
+      // or was cut off goes to the back, and a connection with more included accounts than this
+      // bound reaches them all across syncs. created_at, then id, makes the order total.
+      // Through external_accounts_workspace_connection_idx; the sort is one connection's included
+      // accounts in memory, with no index on last_sync_started_at, which every sync rewrites
+      // (20261202150100_account_sync_started.sql says why).
       const { data, error } = await db
         .from("external_accounts")
-        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from")
+        .select("id, external_id, display_name, sync_cursor, first_synced_at, events_covered_from, last_sync_started_at")
         .eq("workspace_id", workspaceId)
         .eq("connection_id", connectionId)
         .eq("included", true)
+        .order("last_sync_started_at", { ascending: true, nullsFirst: true })
+        .order("created_at")
         .order("id")
-        .limit(200);
+        .limit(SYNC_ACCOUNT_LIMIT);
       if (error) throw failure("accounts read", error);
       return data;
+    },
+
+    async accountRound({ workspaceId, connectionId }) {
+      // One row each, through the same index as listIncludedAccounts: the included account whose
+      // latest read completed longest ago, and the one next in line, nulls first in both.
+      const [oldestRead, nextInLine] = await Promise.all([
+        db
+          .from("external_accounts")
+          .select("last_synced_at")
+          .eq("workspace_id", workspaceId)
+          .eq("connection_id", connectionId)
+          .eq("included", true)
+          .order("last_synced_at", { ascending: true, nullsFirst: true })
+          .limit(1),
+        db
+          .from("external_accounts")
+          .select("last_sync_started_at")
+          .eq("workspace_id", workspaceId)
+          .eq("connection_id", connectionId)
+          .eq("included", true)
+          .order("last_sync_started_at", { ascending: true, nullsFirst: true })
+          .limit(1),
+      ]);
+      if (oldestRead.error) throw failure("account round read", oldestRead.error);
+      if (nextInLine.error) throw failure("account round read", nextInLine.error);
+      const next = nextInLine.data[0];
+      return {
+        readSince: oldestRead.data[0]?.last_synced_at ?? null,
+        unstarted: next !== undefined && next.last_sync_started_at === null,
+      };
     },
 
     async updateConnection({ workspaceId, connectionId }, patch) {

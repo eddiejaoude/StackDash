@@ -10,7 +10,9 @@ import { isAuthorizedCronRequest, runTick } from "@/lib/jobs/runner";
  * POST handlers are never cached, so every call runs. The response carries counts only.
  */
 
-// Headroom over the runner's 50 s budget for jobs already running when it ends.
+// Headroom over the runner's 50 s budget for jobs already running when it ends. A sync's deadline
+// is measured against this (TICK_MAX_DURATION_SECONDS in src/lib/jobs/runner.ts, #760), so change
+// both together.
 export const maxDuration = 120;
 
 const NO_STORE = { "Cache-Control": "no-store" };

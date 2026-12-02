@@ -29,11 +29,11 @@ import type { AccountPatch, EventRow, JobStore, SnapshotRow, SyncAccount, SyncCo
  * - Events insert on (workspace_id, dedupe_key). An event already stored only gains a body it was
  *   stored without (#499): a webhook delivery that lacks a detail the poll reads, such as Vercel's
  *   error code, gets it from the next poll. Nothing else of a stored event ever changes.
- * - The cursor, the account's first_synced_at (#677), and its events_covered_from (#724) are stored
- *   last, in one update, so a crash before it only makes the next sync re-read events that the
- *   dedupe key then skips, and an account is never marked covered before its events are stored.
- *   events_covered_from is written once: a later report, such as a read started again after an
- *   unreadable cursor, never moves it.
+ * - The cursor, the account's first_synced_at (#677), its events_covered_from (#724), and its
+ *   last_synced_at (#760) are stored last, in one update, so a crash before it only makes the next
+ *   sync re-read events that the dedupe key then skips, and an account is never marked covered or
+ *   synced before its events are stored. events_covered_from is written once: a later report,
+ *   such as a read started again after an unreadable cursor, never moves it.
  */
 
 export const ALLOWANCE_RESET_TYPE_ID = "stackdash.allowance_reset";
@@ -186,7 +186,8 @@ export type IngestInput = Readonly<{
   // retry of a sync that failed after this batch never writes one twice.
   extraEvents?: readonly EventRow[];
   cursor: string | undefined;
-  // When the sync ran: stored as the account's first_synced_at if it has none yet (#677).
+  // When the sync ran: stored as the account's last_synced_at, which puts it last in the next
+  // sync's order (#760), and as its first_synced_at if it has none yet (#677).
   syncedAt: Date;
   // Already checked with eventsCoveredFromProblem: the first UTC day from which the adapter has
   // read every event of the account (#724), stored as events_covered_from if it has none yet.
@@ -216,11 +217,12 @@ export async function ingestSyncResult(input: IngestInput): Promise<void> {
   await store.upsertSnapshots(newestFirst(lastPerConflictKey(input.metrics.map((metric) => toSnapshotRow(metric, connection, account)))));
 
   // Last, so an account is marked synced only once its events and snapshots are stored: a sync
-  // that fails before this point is retried as the account's first sync again.
-  const patch: AccountPatch = {};
+  // that fails before this point is retried as the account's first sync again. Every sync moves
+  // last_synced_at, so the update always runs.
+  const patch: AccountPatch = { last_synced_at: input.syncedAt.toISOString() };
   const cursor = input.cursor ?? null;
   if (cursor !== account.sync_cursor) patch.sync_cursor = cursor;
   if (account.first_synced_at === null) patch.first_synced_at = input.syncedAt.toISOString();
   if (account.events_covered_from === null && input.eventsCoveredFrom !== undefined) patch.events_covered_from = input.eventsCoveredFrom;
-  if (Object.keys(patch).length > 0) await store.updateAccount(connection.workspace_id, account.id, patch);
+  await store.updateAccount(connection.workspace_id, account.id, patch);
 }

@@ -362,13 +362,21 @@ describe("ingestSyncResult events", () => {
 
     // First sync, nothing found and no cursor: still marked, so no later sync is a first sync.
     await sync(retrievedAt, undefined);
-    // A later sync that stores a cursor: one update, and the first sync time stays.
+    // A later sync that stores a cursor: the first sync time stays, last sync time moves.
     await sync(new Date("2026-11-01T01:30:00.000Z"), "cursor-1");
-    // A later sync with nothing new to store: no update at all.
+    // A later sync with nothing else new: still records when it synced (#760).
     await sync(new Date("2026-11-01T02:30:00.000Z"), "cursor-1");
 
-    expect(updates).toEqual([{ first_synced_at: retrievedAt.toISOString() }, { sync_cursor: "cursor-1" }]);
-    expect(stored).toMatchObject({ sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() });
+    expect(updates).toEqual([
+      { last_synced_at: retrievedAt.toISOString(), first_synced_at: retrievedAt.toISOString() },
+      { last_synced_at: "2026-11-01T01:30:00.000Z", sync_cursor: "cursor-1" },
+      { last_synced_at: "2026-11-01T02:30:00.000Z" },
+    ]);
+    expect(stored).toMatchObject({
+      sync_cursor: "cursor-1",
+      first_synced_at: retrievedAt.toISOString(),
+      last_synced_at: "2026-11-01T02:30:00.000Z",
+    });
   });
 
   it("sets the cursor and the first sync time in one update on a first sync that stores a cursor (#677)", async () => {
@@ -392,7 +400,7 @@ describe("ingestSyncResult events", () => {
       syncedAt: retrievedAt,
     });
 
-    expect(updates).toEqual([{ sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() }]);
+    expect(updates).toEqual([{ last_synced_at: retrievedAt.toISOString(), sync_cursor: "cursor-1", first_synced_at: retrievedAt.toISOString() }]);
   });
 
   it("records events_covered_from once, in the update that stores the cursor, and never moves it (#724)", async () => {
@@ -415,8 +423,9 @@ describe("ingestSyncResult events", () => {
     await sync(new Date("2026-11-01T02:30:00.000Z"), "caught-up", "2026-09-01");
 
     expect(updates).toEqual([
-      { sync_cursor: "catching-up", first_synced_at: retrievedAt.toISOString() },
-      { sync_cursor: "caught-up", events_covered_from: "2026-08-31" },
+      { last_synced_at: retrievedAt.toISOString(), sync_cursor: "catching-up", first_synced_at: retrievedAt.toISOString() },
+      { last_synced_at: "2026-11-01T01:30:00.000Z", sync_cursor: "caught-up", events_covered_from: "2026-08-31" },
+      { last_synced_at: "2026-11-01T02:30:00.000Z" },
     ]);
     expect(stored).toMatchObject({ sync_cursor: "caught-up", events_covered_from: "2026-08-31" });
   });

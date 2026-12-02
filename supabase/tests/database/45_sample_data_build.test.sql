@@ -148,8 +148,9 @@ select is(
 );
 
 -- ── claim_sync_jobs: an expired lease ───────────────────────────────────────────
+-- The tick started the build (started_at, 20261202150000_sync_time_limit.sql) and died while it ran.
 update public.sync_jobs
-set locked_until = now() - interval '1 second'
+set started_at = now() - interval '1 minute', locked_until = now() - interval '1 second'
 where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
 
 create temp table retry_claim as select * from public.claim_sync_jobs(100, 60);
@@ -161,7 +162,7 @@ select results_eq(
 );
 
 update public.sync_jobs
-set attempts = max_attempts, locked_until = now() - interval '1 second'
+set attempts = max_attempts, started_at = now() - interval '1 minute', locked_until = now() - interval '1 second'
 where workspace_id = 'c4500002-0000-4000-8000-000000000001' and kind = 'sample_data';
 
 create temp table final_claim as select * from public.claim_sync_jobs(100, 60);

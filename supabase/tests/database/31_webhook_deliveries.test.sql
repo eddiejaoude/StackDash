@@ -288,7 +288,7 @@ select is(
   'claim_webhook_jobs: never claims a job of another kind');
 
 -- Twelve more webhook jobs, all older than the sync job: eleven due, more than claim_sync_jobs'
--- limit of 10 below, and one whose lease expired on its final attempt.
+-- limit of 10 below, and one that started and whose lease expired on its final attempt.
 select is(
   (select count(*)::int from generate_series(1, 12) g
    where public.record_webhook_delivery('fake', 'webhook-test-backlog-' || g,
@@ -299,7 +299,7 @@ update public.sync_jobs j set run_after = '1980-01-01T00:00:00Z'
 from public.webhook_deliveries d
 where d.id = j.webhook_delivery_id and d.provider = 'fake' and d.delivery_id like 'webhook-test-backlog-%';
 update public.sync_jobs j
-set status = 'running', attempts = 5, max_attempts = 5, locked_until = '1980-01-01T00:05:00Z'
+set status = 'running', attempts = 5, max_attempts = 5, started_at = '1980-01-01T00:01:00Z', locked_until = '1980-01-01T00:05:00Z'
 from public.webhook_deliveries d
 where d.id = j.webhook_delivery_id and d.provider = 'fake' and d.delivery_id = 'webhook-test-backlog-12';
 
