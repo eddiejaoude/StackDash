@@ -22,7 +22,7 @@ export type PagedRows<Row> = Readonly<{
 export const MAX_REQUEST_TARGET_BYTES = 8_177;
 
 /**
- * Most ids one read puts in its `in.(…)` filter (`readAllByIdChunks`). postgrest-js sends the list
+ * Most ids one request puts in its `in.(…)` filter (`foldByIdChunks`). postgrest-js sends the list
  * percent-encoded, so a uuid and its comma (`%2C`) take 39 bytes and 100 ids about 3,900: under half
  * of MAX_REQUEST_TARGET_BYTES, which leaves the rest for the table, the columns, the other filters,
  * a paging cursor, and a proxy's path prefix.
@@ -30,11 +30,12 @@ export const MAX_REQUEST_TARGET_BYTES = 8_177;
 export const ID_FILTER_CHUNK_SIZE = 100;
 
 /**
- * Most lists of one `readAllByIdChunks` read in flight at once. PostgREST holds 10 database
- * connections by default (`db-pool`, https://docs.postgrest.org/en/stable/references/configuration.html#db-pool)
- * and supabase/config.toml does not change it, so 5 leaves half the pool to the reads
- * running beside this one. Each list holds up to the read's `maxRows` until it is merged, so this
- * also bounds the rows held to 6 caps: the running result and one batch.
+ * Most lists of one `foldByIdChunks` call in flight at once, one request each. PostgREST holds 10
+ * database connections by default (`db-pool`, https://docs.postgrest.org/en/stable/references/configuration.html#db-pool)
+ * and supabase/config.toml does not change it, so 5 leaves half the pool to the requests running
+ * beside these. In `readAllByIdChunks`, the one fold that holds rows, each list holds up to the
+ * read's `maxRows` until it is merged, so this also bounds the rows held to 6 caps: the running
+ * result and one batch.
  */
 export const ID_FILTER_CONCURRENCY = 5;
 
