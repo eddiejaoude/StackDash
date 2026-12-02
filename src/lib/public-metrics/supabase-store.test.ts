@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { log } from "@/lib/log/logger";
 import { fakeSupabase, MAX_ROWS, type Row } from "@/lib/supabase/fake-postgrest";
+import { ID_FILTER_CHUNK_SIZE, MAX_REQUEST_TARGET_BYTES } from "@/lib/supabase/paging";
 
-import { computePublicMetrics, SNAPSHOT_READ_MAX_ROWS, type SnapshotPoint } from "./engine";
+import { computePublicMetrics, SNAPSHOT_READ_MAX_ROWS, type SnapshotPoint, type StoredEvent } from "./engine";
 import { MemoryMetricStore } from "./memory-store";
 import { AccountBoundError, ACCOUNTS_LIMIT, createSupabaseMetricStore, type MetricStoreScope } from "./supabase-store";
 import { computeTrend } from "./trend";
@@ -119,12 +120,14 @@ describe("createSupabaseMetricStore snapshots", () => {
   });
 
   it("stops at SNAPSHOT_READ_MAX_ROWS, keeps the newest days, and logs the cut (boundary: more rows than the bound)", async () => {
-    // 150 accounts over 70 days: 10,500 rows.
+    // 150 accounts over 70 days: 10,500 rows, in two lists of accounts (#735).
     const { store, points, accountIds, requests } = starWorkspace(150, 70);
     const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
     const rows = await store.snapshots({ accountIds, metricKeys: [STARS], fromDate: "2026-01-01", toDate: "2026-11-05" });
     expect(rows).toEqual(newestFirst(points).slice(0, SNAPSHOT_READ_MAX_ROWS));
-    expect(requests.filter((request) => request.table === "usage_snapshots")).toHaveLength(SNAPSHOT_READ_MAX_ROWS / MAX_ROWS);
+    // Neither list reaches the bound on its own, so each is read whole: 7,000 rows (seven full pages
+    // and the empty one that proves the end) and 3,500 rows (four pages); the merge makes the cut.
+    expect(requests.filter((request) => request.table === "usage_snapshots")).toHaveLength(8 + 4);
     expect(warn).toHaveBeenCalledExactlyOnceWith(
       "public_metrics.snapshots_truncated",
       expect.objectContaining({ workspaceId: WORKSPACE_ID, projectId: PROJECT_ID, rows: SNAPSHOT_READ_MAX_ROWS }),
@@ -279,5 +282,96 @@ describe("createSupabaseMetricStore accounts", () => {
       const read = createSupabaseMetricStore(mixedWorkspace(), WORKSPACE_ID, { kind: "project_or_unassigned", projectId: injected }).accounts();
       await expect(read).rejects.toThrow("A metric store's project id must be a uuid");
     });
+  });
+});
+
+const DEPLOYED = "vercel.deployment.succeeded";
+
+/**
+ * `accountCount` included accounts of one project, each with a star count on two days and two
+ * deployments. The later an account sorts, the older its rows, so the earliest of every read is in
+ * the last list of accounts; deployment `j` of account `i` is `j * accountCount + i + 1` hours old,
+ * so newest first takes every list's turn before any account's second deployment. Row ids follow
+ * the order rows are listed in, as the memory store's event ids do.
+ */
+function manyAccounts(accountCount: number) {
+  const accountIds = Array.from({ length: accountCount }, (_, index) => uuid(1, index));
+  const points: SnapshotPoint[] = accountIds.flatMap((accountId, index) =>
+    [0, 1].map((day): SnapshotPoint => {
+      const retrievedAt = new Date(AS_OF.getTime() - (index + day) * DAY_MS - HOUR_MS);
+      return { accountId, metricKey: STARS, snapshotDate: retrievedAt.toISOString().slice(0, 10), value: 100 + index, periodStart: null, periodEnd: null, resetsAt: null, retrievedAt };
+    }),
+  );
+  const events: StoredEvent[] = [0, 1].flatMap((deployment) =>
+    accountIds.map((accountId, index) => ({ accountId, typeId: DEPLOYED, occurredAt: new Date(AS_OF.getTime() - (deployment * accountCount + index + 1) * HOUR_MS) })),
+  );
+  const { db, requests } = fakeSupabase({
+    external_accounts: accountIds.map((id) => ({ id, connection_id: CONNECTION_ID, workspace_id: WORKSPACE_ID, project_id: PROJECT_ID, included: true })),
+    usage_snapshots: points.map((point, index) => ({
+      id: uuid(2, index),
+      workspace_id: WORKSPACE_ID,
+      external_account_id: point.accountId,
+      metric_key: point.metricKey,
+      kind: "usage",
+      snapshot_date: point.snapshotDate,
+      value: point.value,
+      period_start: null,
+      period_end: null,
+      resets_at: null,
+      retrieved_at: point.retrievedAt.toISOString(),
+    })),
+    activity_events: events.map((event, index) => ({
+      id: uuid(5, index),
+      workspace_id: WORKSPACE_ID,
+      external_account_id: event.accountId,
+      type_id: event.typeId,
+      occurred_at: event.occurredAt.toISOString(),
+    })),
+  });
+  return {
+    store: createSupabaseMetricStore(db, WORKSPACE_ID, PROJECT_SCOPE),
+    // The engine's own answer for the same rows; these reads take their accounts as given.
+    truth: new MemoryMetricStore([], points, events),
+    points,
+    accountIds,
+    requests,
+  };
+}
+
+describe("createSupabaseMetricStore reads of many accounts (#735)", () => {
+  it.each([
+    { name: "one under the list size", accounts: ID_FILTER_CHUNK_SIZE - 1, lists: 1 },
+    { name: "exactly the list size", accounts: ID_FILTER_CHUNK_SIZE, lists: 1 },
+    { name: "one over the list size", accounts: ID_FILTER_CHUNK_SIZE + 1, lists: 2 },
+    { name: "ACCOUNTS_LIMIT", accounts: ACCOUNTS_LIMIT, lists: 2 },
+  ])("answers every read as one read of every account would, in requests the gateway accepts (boundary: $name)", async ({ accounts, lists }) => {
+    const { store, truth, points, accountIds, requests } = manyAccounts(accounts);
+    const since = new Date(AS_OF.getTime() - accounts * HOUR_MS);
+
+    expect(await store.snapshots({ accountIds, metricKeys: [STARS], fromDate: "2025-01-01", toDate: "2026-11-05" })).toEqual(newestFirst(points));
+    expect(await store.earliestSnapshotDate({ accountIds, metricKey: STARS })).toBe(await truth.earliestSnapshotDate({ accountIds, metricKey: STARS }));
+    // Every deployment, and a window that leaves each account's older one out.
+    for (const from of [new Date(0), since]) {
+      expect(await store.countEvents({ accountIds, typeIds: [DEPLOYED], from, to: AS_OF })).toBe(await truth.countEvents({ accountIds, typeIds: [DEPLOYED], from, to: AS_OF }));
+    }
+    expect(await store.earliestEvent({ accountIds, typeIds: [DEPLOYED] })).toEqual(await truth.earliestEvent({ accountIds, typeIds: [DEPLOYED] }));
+    // A limit inside the first list's newest, one past every row, and a lower bound.
+    for (const query of [{ limit: 5 }, { limit: accounts * 3 }, { since, limit: 1000 }]) {
+      expect(await store.recentEvents({ accountIds, typeIds: [DEPLOYED], before: AS_OF, ...query })).toEqual(
+        await truth.recentEvents({ accountIds, typeIds: [DEPLOYED], before: AS_OF, ...query }),
+      );
+    }
+    // Read whole, and cut one row short of every row, which may leave older events out.
+    for (const maxRows of [10_000, accounts * 2 - 1]) {
+      const expected = await truth.eventsBefore({ accountIds, typeIds: [DEPLOYED], before: AS_OF, maxRows });
+      expect(await store.eventsBefore({ accountIds, typeIds: [DEPLOYED], before: AS_OF, maxRows })).toEqual({
+        rows: expected.rows.map((event) => ({ ...event, id: uuid(5, Number(event.id)) })),
+        complete: expected.complete,
+      });
+    }
+
+    // Each read asked for the accounts in `lists` lists, and no request outgrew the gateway's limit.
+    expect(new Set(requests.map((request) => request.filters.find(([column]) => column === "external_account_id")?.[1])).size).toBe(lists);
+    for (const request of requests) expect(request.target.length).toBeLessThanOrEqual(MAX_REQUEST_TARGET_BYTES);
   });
 });

@@ -1,5 +1,6 @@
 import type { ProviderId } from "@/lib/adapters/types";
 import type { ConnectionStatus } from "@/lib/dashboard/aggregate";
+import type { PagedRows } from "@/lib/supabase/paging";
 import { londonDate } from "@/lib/timeline/days";
 
 import type { PublicMetricStore, SnapshotPoint, SourceAccount, StoredEvent } from "./engine";
@@ -13,8 +14,8 @@ export type MemoryAccount = SourceAccount & Readonly<{ connectionStatus?: Connec
  * In-memory `HistoryStore` and `YearReviewStore`, with the same filters as the Supabase store:
  * accounts of revoked connections left out, inclusive snapshot dates, `from <= occurred_at < to`
  * for counts and the year in review, `since <= occurred_at <= before` for recent events,
- * `occurred_at <= before` for event pages, newest first. An event's id for `eventPage` is its
- * position in the constructor's list, and its provider is its account's. Unit tests use it, and a
+ * `occurred_at <= before` for a window's events, newest first. An event's id for `eventsBefore` is
+ * its position in the constructor's list, and its provider is its account's. Unit tests use it, and a
  * card's trend computes its points against one built from rows read once (trend.ts).
  */
 export class MemoryMetricStore implements HistoryStore, YearReviewStore {
@@ -72,12 +73,13 @@ export class MemoryMetricStore implements HistoryStore, YearReviewStore {
       .slice(0, limit);
   }
 
-  async eventPage({ accountIds, typeIds, before, offset, limit }: Parameters<HistoryStore["eventPage"]>[0]): Promise<HistoryEvent[]> {
-    return this.events
+  async eventsBefore({ accountIds, typeIds, before, maxRows }: Parameters<HistoryStore["eventsBefore"]>[0]): Promise<PagedRows<HistoryEvent>> {
+    const events = this.events
       .map((event, index) => ({ ...event, id: String(index) }))
       .filter((event) => accountIds.includes(event.accountId) && typeIds.includes(event.typeId) && event.occurredAt.getTime() <= before.getTime())
-      .sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime() || Number(b.id) - Number(a.id))
-      .slice(offset, offset + limit);
+      .sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime() || Number(b.id) - Number(a.id));
+    // As readAllPages: a read that reached `maxRows` may have left older events out.
+    return { rows: events.slice(0, maxRows), complete: events.length < maxRows };
   }
 
   private inWindow(accountIds: readonly string[], typeIds: readonly string[] | null, from: Date, to: Date): StoredEvent[] {

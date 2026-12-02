@@ -6,7 +6,7 @@ import { z } from "zod";
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { log } from "@/lib/log/logger";
 import { Constants, type Database } from "@/lib/supabase/database.types";
-import { readAllPages } from "@/lib/supabase/paging";
+import { ascending, foldByIdChunks, instantMicroseconds, readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
 
 import { SNAPSHOT_READ_MAX_ROWS, type SnapshotPoint, type SourceAccount } from "./engine";
 import type { HistoryEvent, HistoryStore } from "./history";
@@ -80,6 +80,14 @@ function unassignedOrProjectFilter(projectId: string): string {
   return `project_id.is.null,project_id.eq.${projectId}`;
 }
 
+/**
+ * Events newest first, then the later id: the order of every event read here, which a merge of
+ * the reads of lists of accounts must keep (readAllByIdChunks).
+ */
+function newestEventFirst(a: Readonly<{ id: string; occurred_at: string }>, b: Readonly<{ id: string; occurred_at: string }>): number {
+  return instantMicroseconds(b.occurred_at) - instantMicroseconds(a.occurred_at) || ascending(b.id, a.id);
+}
+
 export function createSupabaseMetricStore(
   db: SupabaseClient<Database>,
   workspaceId: string,
@@ -137,29 +145,41 @@ export function createSupabaseMetricStore(
       });
     },
 
+    // The reads below narrow to `accountIds`, up to ACCOUNTS_LIMIT of them, so each reads them in
+    // lists of ID_FILTER_CHUNK_SIZE (#735): 200 ids would take about 7.8 KB of the request target
+    // and, with the other filters, outgrow the gateway's limit. Each read folds its lists into the
+    // answer one read of every account would give.
+
     async snapshots({ accountIds, metricKeys, fromDate, toDate }): Promise<SnapshotPoint[]> {
       if (accountIds.length === 0 || metricKeys.length === 0) return [];
-      const { rows, complete } = await readAllPages(async (from, to) => {
-        const { data, error } = await db
-          .from("usage_snapshots")
-          .select("external_account_id, metric_key, snapshot_date, value, period_start, period_end, resets_at, retrieved_at")
-          .eq("workspace_id", workspaceId)
-          .in("external_account_id", accountIds)
-          .in("metric_key", metricKeys)
-          .in("kind", QUANTITY_KINDS)
-          .not("value", "is", null)
-          .gte("snapshot_date", fromDate)
-          .lte("snapshot_date", toDate)
-          // Newest first, so a read stopped at the bound loses the oldest days, never today. The
-          // id makes the order total. A sync inserting today's rows between two pages shifts the
-          // later pages, so a row can come back twice; the engine keeps one reading per account and
-          // day (newestByAccount, the baseline lookup in snapshotChange), so a repeat changes no number.
-          .order("snapshot_date", { ascending: false })
-          .order("id", { ascending: true })
-          .range(from, to);
-        if (error) throw new Error("Failed to load snapshots for public metrics", { cause: error });
-        return data;
-      }, SNAPSHOT_READ_MAX_ROWS);
+      const readOf = (ids: readonly string[]) =>
+        readAllPages(async (from, to) => {
+          const { data, error } = await db
+            .from("usage_snapshots")
+            .select("id, external_account_id, metric_key, snapshot_date, value, period_start, period_end, resets_at, retrieved_at")
+            .eq("workspace_id", workspaceId)
+            .in("external_account_id", ids)
+            .in("metric_key", metricKeys)
+            .in("kind", QUANTITY_KINDS)
+            .not("value", "is", null)
+            .gte("snapshot_date", fromDate)
+            .lte("snapshot_date", toDate)
+            // Newest first, so a read stopped at the bound loses the oldest days, never today. The
+            // id makes the order total. A sync inserting today's rows between two pages shifts the
+            // later pages, so a row can come back twice; the engine keeps one reading per account and
+            // day (newestByAccount, the baseline lookup in snapshotChange), so a repeat changes no number.
+            .order("snapshot_date", { ascending: false })
+            .order("id", { ascending: true })
+            .range(from, to);
+          if (error) throw new Error("Failed to load snapshots for public metrics", { cause: error });
+          return data;
+        }, SNAPSHOT_READ_MAX_ROWS);
+      const { rows, complete } = await readAllByIdChunks(
+        accountIds,
+        readOf,
+        (a, b) => ascending(b.snapshot_date, a.snapshot_date) || ascending(a.id, b.id),
+        SNAPSHOT_READ_MAX_ROWS,
+      );
       // Callers see the cut by the row count (snapshotsWholeFrom in engine.ts), so the mapping below
       // must keep every row.
       if (!complete) {
@@ -182,93 +202,135 @@ export function createSupabaseMetricStore(
     },
 
     async earliestSnapshotDate({ accountIds, metricKey }): Promise<string | null> {
-      if (accountIds.length === 0) return null;
-      // Served by usage_snapshots_workspace_date_idx (workspace_id, snapshot_date).
-      const { data, error } = await db
-        .from("usage_snapshots")
-        .select("snapshot_date")
-        .eq("workspace_id", workspaceId)
-        .in("external_account_id", accountIds)
-        .eq("metric_key", metricKey)
-        .in("kind", QUANTITY_KINDS)
-        .not("value", "is", null)
-        .order("snapshot_date", { ascending: true })
-        .limit(1);
-      if (error) throw new Error("Failed to load the earliest snapshot for public metrics", { cause: error });
-      return data[0]?.snapshot_date ?? null;
+      // The earliest of each list's earliest day.
+      return foldByIdChunks<string | null, string | null>(
+        accountIds,
+        async (ids) => {
+          // Served by usage_snapshots_workspace_date_idx (workspace_id, snapshot_date).
+          const { data, error } = await db
+            .from("usage_snapshots")
+            .select("snapshot_date")
+            .eq("workspace_id", workspaceId)
+            .in("external_account_id", ids)
+            .eq("metric_key", metricKey)
+            .in("kind", QUANTITY_KINDS)
+            .not("value", "is", null)
+            .order("snapshot_date", { ascending: true })
+            .limit(1);
+          if (error) throw new Error("Failed to load the earliest snapshot for public metrics", { cause: error });
+          return data[0]?.snapshot_date ?? null;
+        },
+        (earliest, days) => days.reduce((min, day) => (day !== null && (min === null || day < min) ? day : min), earliest),
+        null,
+      );
     },
 
     async countEvents({ accountIds, typeIds, from, to }): Promise<number> {
-      if (accountIds.length === 0 || typeIds.length === 0) return 0;
-      // A head request: Postgres counts, no rows travel. Served by activity_events_workspace_timeline_idx.
-      const { count, error } = await db
-        .from("activity_events")
-        .select("id", { count: "exact", head: true })
-        .eq("workspace_id", workspaceId)
-        .in("external_account_id", accountIds)
-        .in("type_id", typeIds)
-        .gte("occurred_at", from.toISOString())
-        .lt("occurred_at", to.toISOString());
-      if (error) throw new Error("Failed to count events for public metrics", { cause: error });
-      if (count === null) throw new Error("Event count missing from the response");
-      return count;
+      if (typeIds.length === 0) return 0;
+      // The sum of each list's count: an event has one account, so no list counts another's.
+      return foldByIdChunks(
+        accountIds,
+        async (ids) => {
+          // A head request: Postgres counts, no rows travel. Served by activity_events_workspace_timeline_idx.
+          const { count, error } = await db
+            .from("activity_events")
+            .select("id", { count: "exact", head: true })
+            .eq("workspace_id", workspaceId)
+            .in("external_account_id", ids)
+            .in("type_id", typeIds)
+            .gte("occurred_at", from.toISOString())
+            .lt("occurred_at", to.toISOString());
+          if (error) throw new Error("Failed to count events for public metrics", { cause: error });
+          if (count === null) throw new Error("Event count missing from the response");
+          return count;
+        },
+        (total, counts) => counts.reduce((sum, count) => sum + count, total),
+        0,
+      );
     },
 
     async earliestEvent({ accountIds, typeIds }): Promise<Date | null> {
-      if (accountIds.length === 0 || typeIds.length === 0) return null;
-      const { data, error } = await db
-        .from("activity_events")
-        .select("occurred_at")
-        .eq("workspace_id", workspaceId)
-        .in("external_account_id", accountIds)
-        .in("type_id", typeIds)
-        .order("occurred_at", { ascending: true })
-        .limit(1);
-      if (error) throw new Error("Failed to load the earliest event for public metrics", { cause: error });
-      const first = data[0];
-      return first === undefined ? null : new Date(first.occurred_at);
+      if (typeIds.length === 0) return null;
+      // The earliest of each list's earliest event, compared to the microsecond.
+      const earliest = await foldByIdChunks<string | null, string | null>(
+        accountIds,
+        async (ids) => {
+          const { data, error } = await db
+            .from("activity_events")
+            .select("occurred_at")
+            .eq("workspace_id", workspaceId)
+            .in("external_account_id", ids)
+            .in("type_id", typeIds)
+            .order("occurred_at", { ascending: true })
+            .limit(1);
+          if (error) throw new Error("Failed to load the earliest event for public metrics", { cause: error });
+          return data[0]?.occurred_at ?? null;
+        },
+        (earliest, firsts) =>
+          firsts.reduce((min, at) => (at !== null && (min === null || instantMicroseconds(at) < instantMicroseconds(min)) ? at : min), earliest),
+        null,
+      );
+      return earliest === null ? null : new Date(earliest);
     },
 
     async recentEvents({ accountIds, typeIds, since, before, limit }) {
-      if (accountIds.length === 0 || typeIds.length === 0) return [];
-      let query = db
-        .from("activity_events")
-        .select("external_account_id, type_id, occurred_at")
-        .eq("workspace_id", workspaceId)
-        .in("external_account_id", accountIds)
-        .in("type_id", typeIds)
-        .lte("occurred_at", before.toISOString());
-      if (since !== undefined) query = query.gte("occurred_at", since.toISOString());
-      const { data, error } = await query
-        .order("occurred_at", { ascending: false })
-        .order("id", { ascending: false })
-        .limit(limit);
-      if (error) throw new Error("Failed to load recent events for public metrics", { cause: error });
-      return data.flatMap((row) =>
+      if (typeIds.length === 0) return [];
+      // Each list's newest `limit`, merged and cut to the newest `limit` of all.
+      const { rows } = await readAllByIdChunks(
+        accountIds,
+        async (ids) => {
+          let query = db
+            .from("activity_events")
+            .select("id, external_account_id, type_id, occurred_at")
+            .eq("workspace_id", workspaceId)
+            .in("external_account_id", ids)
+            .in("type_id", typeIds)
+            .lte("occurred_at", before.toISOString());
+          if (since !== undefined) query = query.gte("occurred_at", since.toISOString());
+          const { data, error } = await query
+            .order("occurred_at", { ascending: false })
+            .order("id", { ascending: false })
+            .limit(limit);
+          if (error) throw new Error("Failed to load recent events for public metrics", { cause: error });
+          return { rows: data, complete: data.length < limit };
+        },
+        newestEventFirst,
+        limit,
+      );
+      return rows.flatMap((row) =>
         row.external_account_id === null ? [] : [{ accountId: row.external_account_id, typeId: row.type_id, occurredAt: new Date(row.occurred_at) }],
       );
     },
 
-    // The history cache (#150) pages through a window's events. Ordered like recentEvents, with
-    // the id as the tie-break, so pages never overlap or skip a row.
-    async eventPage({ accountIds, typeIds, before, offset, limit }): Promise<HistoryEvent[]> {
-      if (accountIds.length === 0 || typeIds.length === 0) return [];
-      const { data, error } = await db
-        .from("activity_events")
-        .select("id, external_account_id, type_id, occurred_at")
-        .eq("workspace_id", workspaceId)
-        .in("external_account_id", accountIds)
-        .in("type_id", typeIds)
-        .lte("occurred_at", before.toISOString())
-        .order("occurred_at", { ascending: false })
-        .order("id", { ascending: false })
-        .range(offset, offset + limit - 1);
-      if (error) throw new Error("Failed to load events for public metric history", { cause: error });
-      return data.flatMap((row) =>
-        row.external_account_id === null
-          ? []
-          : [{ id: row.id, accountId: row.external_account_id, typeId: row.type_id, occurredAt: new Date(row.occurred_at) }],
-      );
+    // The history cache (#150) reads a window's events in one call rather than by offset pages,
+    // because an offset does not split across the lists of accounts (#735): each list is paged on
+    // its own, newest first with the id as the tie-break, so its pages never overlap or skip a row.
+    async eventsBefore({ accountIds, typeIds, before, maxRows }): Promise<PagedRows<HistoryEvent>> {
+      if (typeIds.length === 0) return { rows: [], complete: true };
+      const readOf = (ids: readonly string[]) =>
+        readAllPages(async (from, to) => {
+          const { data, error } = await db
+            .from("activity_events")
+            .select("id, external_account_id, type_id, occurred_at")
+            .eq("workspace_id", workspaceId)
+            .in("external_account_id", ids)
+            .in("type_id", typeIds)
+            .lte("occurred_at", before.toISOString())
+            .order("occurred_at", { ascending: false })
+            .order("id", { ascending: false })
+            .range(from, to);
+          if (error) throw new Error("Failed to load events for public metric history", { cause: error });
+          return data;
+        }, maxRows);
+      const { rows, complete } = await readAllByIdChunks(accountIds, readOf, newestEventFirst, maxRows);
+      return {
+        rows: rows.flatMap((row) =>
+          row.external_account_id === null
+            ? []
+            : [{ id: row.id, accountId: row.external_account_id, typeId: row.type_id, occurredAt: new Date(row.occurred_at) }],
+        ),
+        complete,
+      };
     },
 
     // The year in review (#262): counted in the database, so a year of events never travels. The

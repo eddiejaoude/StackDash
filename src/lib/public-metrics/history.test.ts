@@ -73,7 +73,7 @@ function counted(base: HistoryStore): { store: HistoryStore; reads: () => number
       countEvents: (query) => count(base.countEvents(query)),
       earliestEvent: (query) => count(base.earliestEvent(query)),
       recentEvents: (query) => count(base.recentEvents(query)),
-      eventPage: (query) => count(base.eventPage(query)),
+      eventsBefore: (query) => count(base.eventsBefore(query)),
     },
   };
 }
@@ -88,7 +88,7 @@ function capped(base: HistoryStore): HistoryStore {
     countEvents: (query) => base.countEvents(query),
     earliestEvent: (query) => base.earliestEvent(query),
     recentEvents: (query) => base.recentEvents(query),
-    eventPage: (query) => base.eventPage(query),
+    eventsBefore: (query) => base.eventsBefore(query),
   };
 }
 
