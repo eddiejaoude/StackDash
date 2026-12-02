@@ -268,8 +268,21 @@ Each check reads one row, so the route has no rate limit. Give the monitor a tim
 ## Where to look when syncs stop
 
 - The **Scheduler** row of the instance overview (`/app/admin`), or `GET /api/health`, for whether ticks arrive and finish. `scheduler_heartbeat` holds when the last tick started and when the last one finished. **Failing** means ticks start and none finished in the 5 minutes before the last one started: search the server logs for `jobs.tick.failed`, and the host's logs for tick requests stopped at 120 seconds.
-- `connections.status`, `last_error_code`, `last_error_reference` for one connection; search the server logs for the reference id.
+- `connections.status`, `last_error_code`, `last_error_reference` for one connection; search the server logs for the reference id, as [Find a reference id in the server logs](#find-a-reference-id-in-the-server-logs) shows.
 - `sync_jobs` for the queue: `status`, `attempts`, `run_after`, `started_at`, `error_code`. A `running` job whose `locked_until` passed belongs to a tick that died or was cut off: the next tick settles a sync it had started (`started_at` set) as a `lease_expired` attempt, re-queues one it had not started (`started_at` null) without spending an attempt, and reclaims any other kind.
 - `external_accounts.last_sync_started_at` and `last_synced_at` for a connection's accounts: one whose read keeps starting and never completes is the one failing or running out of time, and the oldest `last_synced_at` is how far behind the connection is.
 - `webhook_deliveries` (`status`, `received_at`, `processed_at`) and the `webhook` jobs in `sync_jobs` for pushed events; `webhook.rejected` and `webhook.secret_missing` in the server logs for deliveries the route refused.
 - `cron.job_run_details` and `net._http_response` for whether ticks reach the app at all.
+
+## Find a reference id in the server logs
+
+The server log is one JSON object per line, each with `ts`, `level`, and `event`; `warn` and `error` records go to stderr (`src/lib/log/logger.ts`). A reference id a user quotes comes in one of two forms, and each one is a field of its own to search:
+
+| What the user quotes | Example | Search the field | Record |
+|---|---|---|---|
+| `REF-` and 8 letters or digits, from an error message, an API response (`referenceId`), or a connection (`last_error_reference`) | `REF-7K2M9QXA` | `referenceId` | The event that failed, with its error (`logError` in `src/lib/log/logger.ts`) |
+| A number, from a page that could not be loaded ("contact support and quote reference") | `1904581764` | `digest` | `request.failed` (`onRequestError` in `src/instrumentation.ts`) |
+
+A `request.failed` record is written once for each error Next.js captures while serving a request. It names the route by its file (`routePath`, such as `/account/page`), says what failed (`routeType`: `render`, `route` for a route handler, `action` for a Server Action, or `proxy`) and, for a render or a Server Action, where (`renderSource`), and carries the redacted `error` with its stack. A route handler or proxy error has no `digest`: no error page shows it one. The record never holds the address the user asked for, its query string, or the request headers, because those can carry a signed token or a session cookie.
+
+A digest names the failure, not one occurrence of it: Next.js computes it from the error's message and stack, so the same error in the same code gives every user the same number. Search the `digest`, then narrow by the time the user gives (`ts`). Many records under one digest are one problem met many times. Next.js also writes its own copy of the error to stderr, a stack over several lines that ends in `digest: '...'`; search the `request.failed` record instead, because it is structured and redacted.
