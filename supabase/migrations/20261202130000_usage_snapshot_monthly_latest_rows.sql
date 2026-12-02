@@ -20,10 +20,10 @@
 --   to 106 ms for the array alone, 76 to 85 ms for one row holding it.
 -- * Whole rows, not the 17 columns the dashboard reads: the generated types then describe the
 --   array, so nothing parses it at run time and no second list of the columns has to follow
---   SnapshotInput (src/lib/dashboard/aggregate.ts). They carry workspace_id, created_at, and
---   provenance_endpoint as well: 7.0 MB for 10,000 rows against 5.3 MB for the ten pages, which
---   selected their columns. A json array of only those 17 columns was 4.8 MB in 75 to 92 ms,
---   and would need that column list here and a schema to parse it.
+--   SnapshotInput (src/lib/dashboard/aggregate.ts). They carry workspace_id, created_at,
+--   updated_at, and provenance_endpoint as well: 7.0 MB for 10,000 rows against 5.3 MB for the
+--   ten pages, which selected their columns. A json array of only those 17 columns was 4.8 MB in
+--   75 to 92 ms, and would need that column list here and a schema to parse it.
 -- * security invoker: the membership check is usage_snapshot_monthly_latest's own, so a
 --   non-member gets an empty array, complete, as from the pages.
 -- * usage_snapshot_monthly_latest itself is unchanged and stays executable by authenticated, so
