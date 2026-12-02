@@ -23,6 +23,24 @@ Settle the production address, and check that it answers `200` itself, before re
 - **Resend**: a registered client cannot be updated. A new address means registering a new client and setting its id and secret.
 - **PostHog**: the client id is the address of the document, so a new address is a new client to PostHog.
 
+## Lead times and what to prepare
+
+Most registrations take minutes. Two need the provider's review before people outside your own account can connect, so start them first; Vercel's needs one only to be listed:
+
+| App | Review | Lead time | Until it passes |
+|---|---|---|---|
+| Sentry integration | Sentry's publication review, after **Publish** and the publication request form | 4 to 5 weeks ([Sentry Help Center](https://www.sentry.help/en/articles/13964035-how-to-submit-a-public-integration-publication-request-in-sentry), 2026-08-03) | Only the organization that created the integration can install it ([Sentry](../providers/sentry.md#self-hosted-registration)) |
+| Stripe App | Stripe's app review, to publish | About 4 business days, again after any change ([Stripe, External testers and review](../providers/stripe.md#external-testers-and-review)) | Up to 25 external testers through the test link |
+| Vercel Integration | Only for listing on the public marketplace, which needs 500 active installations | Not needed to install through the `/new` link ([Vercel](../providers/vercel.md#self-hosted-registration-steps)). Whether a new integration needs a review before other teams can install it is unconfirmed ([Vercel, Unverified](../providers/vercel.md#unverified)) | Unlisted, with a **Community** badge |
+
+The GitHub OAuth app, the GitHub App, and the Supabase, DigitalOcean, Polar, Railway, and GitLab apps need no review that their provider pages record. Resend has no self-service verification, so an unverified client sees authorize errors on a Resend JSON page instead of StackDash's callback ([Resend](../providers/resend.md)). PostHog has nothing to register.
+
+Have these ready before you start, because the registration forms ask for them:
+
+- **Public legal pages.** `<SITE_URL>/privacy` and `<SITE_URL>/terms` answer only once the three operator variables are set ([Deploy, environment variables](deploy.md#environment-variables)), and the Vercel profile requires a Privacy Policy URL and a EULA URL. Deploy with the operator variables first.
+- **PNG images.** `public/brand/stackdash-mark.png` (`<SITE_URL>/brand/stackdash-mark.png`) is the brand mark at 512 by 512 pixels with transparent rounded corners, the logo for Resend's `logo_uri` and for the Sentry integration. Vercel wants a square PNG of at least 256 pixels with no transparency, and at least one 1920 by 1080 PNG of feature media; a Stripe App needs a 300 by 300 PNG icon. None of those three is in the repository: export them from the brand files in `public/brand/` before registering.
+- **Support and contact addresses**, for the Vercel profile and Sentry's publication request.
+
 ## Summary
 
 | App | Register at | Callback | Permissions (all read-only except where noted) | Variables |
