@@ -27,7 +27,7 @@ const store = new MemoryMetricStore(
       accountId: "acct-1",
       provider: "github",
       connectionCreatedAt: new Date("2026-01-01T00:00:00Z"),
-      firstSyncedAt: new Date("2026-01-01T00:00:00Z"),
+      eventsHistoryLegacy: true,
       eventsCoveredFrom: null,
       lastSyncedAt: AS_OF,
       simulated: false,

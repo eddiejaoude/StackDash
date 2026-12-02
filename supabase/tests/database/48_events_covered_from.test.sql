@@ -1,5 +1,7 @@
 -- Events covered from (20261202120000_events_covered_from.sql, #724): external_accounts gains a
 -- nullable events_covered_from date that members read and nobody writes through the Data API, and
+-- an events_history_legacy flag, read and protected the same way, that the migration sets for every
+-- account already first synced when it runs and leaves false for every other and every later one.
 -- headline_first_readings returns each connection's events_from: once every account passed in is
 -- covered on or before the day, the latest of their events_covered_from, or the first live reading
 -- when that is earlier; otherwise the first live reading. A connection covered by then has a row
@@ -9,7 +11,7 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(18);
+select plan(25);
 
 -- Fixtures as postgres: a viewer of workspace W and an outsider who owns W2.
 -- W: C1 with X1 (covered from 2026-09-08, read live from 2026-11-09) and X2 (not covered, read live
@@ -70,6 +72,38 @@ from (values
   ('e72400b0-0000-4000-8000-000000000000', 'e72400c6-0000-4000-8000-000000000000', 'e72400e7-0000-4000-8000-000000000000', '2026-11-09')
 ) as v (workspace_id, connection_id, account_id, day);
 
+-- X1 and X5 had completed a first sync; the rest had not.
+update public.external_accounts set first_synced_at = '2026-09-01T10:00:00Z'
+where id in ('e72400e1-0000-4000-8000-000000000000', 'e72400e5-0000-4000-8000-000000000000');
+
+-- The migration ran before these fixtures existed, so its events_history_legacy statements run
+-- again on them, as postgres, as if they stood before it: the column is dropped in this
+-- transaction, and the statements the Supabase CLI recorded for the migration that name it run in
+-- their order. This breaks if a later migration makes something depend on the column; replay that
+-- migration's statements too then.
+alter table public.external_accounts drop column events_history_legacy;
+do $$
+declare
+  v_statement text;
+begin
+  for v_statement in
+    select u.statement
+    from supabase_migrations.schema_migrations m
+    cross join lateral unnest(m.statements) with ordinality as u (statement, position)
+    where m.version = '20261202120000'
+      and u.statement like '%events_history_legacy%'
+    order by u.position
+  loop
+    execute v_statement;
+  end loop;
+end;
+$$;
+
+-- X10 on C5, added after the migration and first synced since.
+insert into public.external_accounts (id, workspace_id, connection_id, external_id, display_name, kind, first_synced_at)
+values ('e72400ea-0000-4000-8000-000000000000', 'e72400a0-0000-4000-8000-000000000000', 'e72400c5-0000-4000-8000-000000000000',
+  'x10', 'X10', 'team', '2026-12-03T10:00:00Z');
+
 -- ---------------------------------------------------------------------------
 -- The column and who may touch it; the function's shape after it was created again.
 -- ---------------------------------------------------------------------------
@@ -81,6 +115,37 @@ select ok(
   and not has_column_privilege('authenticated', 'public.external_accounts', 'events_covered_from', 'insert')
   and not has_column_privilege('anon', 'public.external_accounts', 'events_covered_from', 'select'),
   'external_accounts.events_covered_from: members read it; the Data API cannot write it, and anon cannot read it');
+
+select col_type_is('public', 'external_accounts', 'events_history_legacy', 'boolean', 'external_accounts.events_history_legacy: a boolean');
+select col_not_null('public', 'external_accounts', 'events_history_legacy', 'external_accounts.events_history_legacy: never null');
+select col_default_is('public', 'external_accounts', 'events_history_legacy', 'false', 'external_accounts.events_history_legacy: false unless the migration set it');
+select ok(
+  has_column_privilege('authenticated', 'public.external_accounts', 'events_history_legacy', 'select')
+  and not has_column_privilege('authenticated', 'public.external_accounts', 'events_history_legacy', 'update')
+  and not has_column_privilege('authenticated', 'public.external_accounts', 'events_history_legacy', 'insert')
+  and not has_column_privilege('anon', 'public.external_accounts', 'events_history_legacy', 'select'),
+  'external_accounts.events_history_legacy: members read it; the Data API cannot write it, and anon cannot read it');
+
+select results_eq(
+  $$
+    select id, events_history_legacy from public.external_accounts
+    where id in ('e72400e1-0000-4000-8000-000000000000', 'e72400e2-0000-4000-8000-000000000000',
+      'e72400e5-0000-4000-8000-000000000000', 'e72400e6-0000-4000-8000-000000000000')
+    order by id
+  $$,
+  $$
+    values
+      ('e72400e1-0000-4000-8000-000000000000'::uuid, true),
+      ('e72400e2-0000-4000-8000-000000000000'::uuid, false),
+      ('e72400e5-0000-4000-8000-000000000000'::uuid, true),
+      ('e72400e6-0000-4000-8000-000000000000'::uuid, false)
+  $$,
+  'events_history_legacy: the migration sets it for every account first synced by then, and leaves one never synced false');
+
+select is(
+  (select events_history_legacy from public.external_accounts where id = 'e72400ea-0000-4000-8000-000000000000'),
+  false,
+  'events_history_legacy: an account added after the migration stays false once first synced');
 
 select is_empty(
   $$
@@ -224,6 +289,11 @@ select results_eq(
   $$,
   $$ values ('e72400c6-0000-4000-8000-000000000000'::uuid, '2026-11-09'::date, '2026-09-08'::date) $$,
   'headline_first_readings: the outsider reads its own workspace''s coverage');
+
+select throws_ok(
+  $$ update public.external_accounts set events_history_legacy = true where id = 'e72400e7-0000-4000-8000-000000000000' $$,
+  '42501'::char(5), null::text,
+  'events_history_legacy: even an owner cannot write it through the Data API');
 
 reset role;
 reset request.jwt.claims;

@@ -97,7 +97,7 @@ export function createSupabaseMetricStore(
     async accounts(): Promise<SourceAccount[]> {
       const included = db
         .from("external_accounts")
-        .select("id, connection_id, events_covered_from, first_synced_at")
+        .select("id, connection_id, events_covered_from, events_history_legacy")
         .eq("workspace_id", workspaceId)
         .eq("included", true);
       const scoped =
@@ -142,7 +142,7 @@ export function createSupabaseMetricStore(
             accountId: account.id,
             provider: connection.provider,
             connectionCreatedAt: new Date(connection.created_at),
-            firstSyncedAt: account.first_synced_at === null ? null : new Date(account.first_synced_at),
+            eventsHistoryLegacy: account.events_history_legacy,
             eventsCoveredFrom: account.events_covered_from === null ? null : new Date(`${account.events_covered_from}T00:00:00Z`),
             lastSyncedAt: connection.last_synced_at === null ? null : new Date(connection.last_synced_at),
             simulated: isSimulatedConnection(connection),

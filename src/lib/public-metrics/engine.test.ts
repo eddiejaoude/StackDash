@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import type { PublicMetricId } from "./definitions";
 import {
   computePublicMetrics,
-  EVENTS_COVERAGE_RECORDED_FROM,
   historyStart,
   STALE_AFTER_MS,
   STREAK_EVENT_LIMIT,
@@ -19,13 +18,11 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 function account(overrides: Partial<SourceAccount> = {}): SourceAccount {
-  const connectionCreatedAt = overrides.connectionCreatedAt ?? new Date(AS_OF.getTime() - 60 * DAY_MS);
   return {
     accountId: "acct-1",
     provider: "github",
-    connectionCreatedAt,
-    // First synced as it connected, so before EVENTS_COVERAGE_RECORDED_FROM when that is before it.
-    firstSyncedAt: connectionCreatedAt,
+    connectionCreatedAt: new Date(AS_OF.getTime() - 60 * DAY_MS),
+    eventsHistoryLegacy: false,
     eventsCoveredFrom: null,
     lastSyncedAt: new Date(AS_OF.getTime() - 10 * 60_000),
     simulated: false,
@@ -282,20 +279,19 @@ describe("computePublicMetrics: event counts (deployments, signups, customers, p
   });
 
   it.each([
-    { name: "1 ms before it", offset: -1, expected: 1 },
-    { name: "at it", offset: 0, expected: "not_enough_history" },
-  ])("counts from the oldest stored event only for an account first synced before coverage was recorded (boundary: first synced $name)", async ({ offset, expected }) => {
-    // A Stripe account whose first sync, on connecting, read 30 days back and stored a payment from
-    // 29 days before: before the 30 day window three days later starts.
-    const connected = new Date(EVENTS_COVERAGE_RECORDED_FROM.getTime() + offset);
-    const asOf = new Date(connected.getTime() + 3 * DAY_MS);
-    const stripe = account({ provider: "stripe", connectionCreatedAt: connected, lastSyncedAt: new Date(asOf.getTime() - 10 * 60_000) });
-    const events = [event("stripe.charge.succeeded", new Date(connected.getTime() - 29 * DAY_MS)), event("stripe.charge.succeeded", new Date(asOf.getTime() - DAY_MS))];
-    expect(valueOf(await compute("stripe-payments-30d", { accounts: [stripe], events }, asOf))).toBe(expected);
+    { name: "before coverage was recorded", eventsHistoryLegacy: true, expected: 1 },
+    { name: "once it was recorded", eventsHistoryLegacy: false, expected: "not_enough_history" },
+  ])("counts from the oldest stored event only for an account first synced before coverage was recorded (boundary: first synced $name)", async ({ eventsHistoryLegacy, expected }) => {
+    // A Stripe account whose first sync, on connecting three days ago, read 30 days back and stored
+    // a payment from 29 days before: before the 30 day window starts.
+    const connected = new Date(AS_OF.getTime() - 3 * DAY_MS);
+    const stripe = account({ provider: "stripe", connectionCreatedAt: connected, eventsHistoryLegacy });
+    const events = [event("stripe.charge.succeeded", new Date(connected.getTime() - 29 * DAY_MS)), event("stripe.charge.succeeded", new Date(AS_OF.getTime() - DAY_MS))];
+    expect(valueOf(await compute("stripe-payments-30d", { accounts: [stripe], events }))).toBe(expected);
   });
 
   describe("of accounts first synced once coverage was recorded (#724)", () => {
-    // A month after EVENTS_COVERAGE_RECORDED_FROM; each account connected and first synced an hour before it.
+    // Each account connected and first synced, once coverage was recorded, an hour before LATER.
     const LATER = new Date("2027-01-05T12:00:00Z");
     const later = (overrides: Partial<SourceAccount> = {}) =>
       account({ provider: "vercel", connectionCreatedAt: new Date(LATER.getTime() - HOUR_MS), lastSyncedAt: new Date(LATER.getTime() - 10 * 60_000), ...overrides });
@@ -431,8 +427,9 @@ describe("computePublicMetrics: a request's own window start (the yearly card)",
 });
 
 describe("historyStart (#151)", () => {
-  const vercel = account({ provider: "vercel", connectionCreatedAt: new Date("2026-08-07T10:00:00Z") });
-  // Connected and first synced after coverage was recorded (EVENTS_COVERAGE_RECORDED_FROM).
+  // First synced before coverage was recorded.
+  const vercel = account({ provider: "vercel", connectionCreatedAt: new Date("2026-08-07T10:00:00Z"), eventsHistoryLegacy: true });
+  // Connected and first synced once coverage was recorded.
   const newer = account({ provider: "vercel", connectionCreatedAt: new Date("2026-12-07T10:00:00Z"), lastSyncedAt: new Date("2026-12-07T10:00:00Z") });
 
   it("starts an event count at the oldest stored event when it is older than the connection (backfill)", async () => {
@@ -452,7 +449,7 @@ describe("historyStart (#151)", () => {
   });
 
   it("reads the oldest stored event of accounts first synced before coverage was recorded only (boundary: one account on each side)", async () => {
-    const older = account({ provider: "vercel", accountId: "acct-older", connectionCreatedAt: new Date("2026-11-01T10:00:00Z") });
+    const older = account({ provider: "vercel", accountId: "acct-older", connectionCreatedAt: new Date("2026-11-01T10:00:00Z"), eventsHistoryLegacy: true });
     const accounts = [older, { ...newer, accountId: "acct-newer" }];
     // The later account's stored event, which a read cut at a page cap can store without the days after it, moves nothing.
     const newerEvent = event("vercel.deployment.succeeded", new Date("2026-10-20T09:00:00Z"), "acct-newer");

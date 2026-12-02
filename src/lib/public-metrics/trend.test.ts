@@ -13,7 +13,7 @@ const DAY_MS = 24 * HOUR_MS;
 
 function account(provider: SourceAccount["provider"], accountId: string): SourceAccount {
   const connected = new Date("2026-01-01T00:00:00Z");
-  return { accountId, provider, connectionCreatedAt: connected, firstSyncedAt: connected, eventsCoveredFrom: null, lastSyncedAt: AS_OF, simulated: false };
+  return { accountId, provider, connectionCreatedAt: connected, eventsHistoryLegacy: true, eventsCoveredFrom: null, lastSyncedAt: AS_OF, simulated: false };
 }
 
 const ACCOUNTS = [account("github", "gh-1"), account("github", "gh-2"), account("vercel", "vc-1")];
@@ -119,9 +119,9 @@ describe("computeTrend (#149)", () => {
   });
 
   it("takes where history starts from the database's oldest event, not the oldest event read (boundary: a backfilled event older than every window)", async () => {
-    // Connected 20 days ago, before coverage was recorded, with one deployment backfilled from 100 days ago, which no window reaches.
+    // First synced before coverage was recorded, 20 days ago, with one deployment backfilled from 100 days ago, which no window reaches.
     const connected = new Date(AS_OF.getTime() - 20 * DAY_MS);
-    const vercel = { ...account("vercel", "vc-1"), connectionCreatedAt: connected, firstSyncedAt: connected };
+    const vercel = { ...account("vercel", "vc-1"), connectionCreatedAt: connected };
     const backfilled = new MemoryMetricStore([vercel], [], [deployment(AS_OF.getTime() - 100 * DAY_MS), ...deployments().slice(0, 60)]);
     const moments = days(30);
     const trend = await computeTrend(backfilled, "vercel-deployments-30d", moments);
@@ -130,14 +130,14 @@ describe("computeTrend (#149)", () => {
   });
 
   it("takes where history starts from the coverage of an account first synced once it was recorded, not the oldest event read (boundary: covered from before every event read)", async () => {
-    // Connected 20 days before LATER, after EVENTS_COVERAGE_RECORDED_FROM (engine.ts): its first sync
+    // Connected 20 days before LATER and first synced once coverage was recorded: its first sync
     // read back to 00:00 UTC 62 days before (#724), and the read holds the last 60 deployments only.
     const LATER = new Date("2027-01-05T12:00:00Z");
     const connected = new Date(LATER.getTime() - 20 * DAY_MS);
     const vercel = {
       ...account("vercel", "vc-1"),
       connectionCreatedAt: connected,
-      firstSyncedAt: connected,
+      eventsHistoryLegacy: false,
       eventsCoveredFrom: new Date("2026-10-15T00:00:00Z"),
       lastSyncedAt: LATER,
     };

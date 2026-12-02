@@ -12,14 +12,31 @@
 --   allows on Pro and above, and Stripe from the first whole day its
 --   30 days of events reach back to. Null until then, and for an account first synced before this
 --   change, which counts as before: from its first live day on the dashboard, and in public metrics
---   from the earlier of its connection's creation and its oldest stored event
---   (EVENTS_COVERAGE_RECORDED_FROM in src/lib/public-metrics/engine.ts, this migration's
---   timestamp). Never the oldest stored event for a later account: a quiet project has no early
---   events, and a read cut at a page cap stores the newest events of each list it reads, not every
---   list's oldest ones.
+--   as events_history_legacy below says. Never the oldest stored event for a later account: a quiet
+--   project has no early events, and a read cut at a page cap stores the newest events of each list
+--   it reads, not every list's oldest ones.
 --   Expand step only. Members read it with the rest of the account row (table-wide select,
 --   20261031090100_integrations.sql); nobody writes it through the Data API: authenticated keeps
 --   update (included, project_id) and nothing else.
+-- * external_accounts.events_history_legacy: true for every account whose first sync had completed
+--   (first_synced_at set) when this migration ran, false for every other and for every account
+--   added after it. Such an account was read by adapters that report no coverage, 7 or 30 days
+--   back, and its later syncs read on from its cursor, so it has no coverage day unless a lost
+--   cursor makes one read back again. Its public metrics' event counts keep the history start they
+--   had, the earlier of its connection's creation and its oldest stored event (eventHistoryStart in
+--   src/lib/public-metrics/engine.ts), so the 30 day counts it shows stay (decided on #724). That
+--   event can make a read cut at a page cap look complete, a risk these accounts already carried.
+--   A marker set here rather than a time in code, because no time written in the code can know
+--   when this runs in production: one before the deploy gives every account first synced in
+--   between the stricter rule and takes its counts away, one after it gives accounts the new
+--   adapters read the old rule. This runs in the release that brings those adapters, before its
+--   deployment is promoted (docs/operations/deploy.md), so the only account it misses is one the
+--   previous deployment first syncs in between, or while this update runs: it keeps false, and its
+--   counts wait for its connection's creation, which understates, never overstates.
+--   Nothing writes it after this migration; nobody can through the Data API (authenticated keeps
+--   update (included, project_id) and nothing else), and members read it with the rest of the row.
+--   Setting it moves the set rows' updated_at (external_accounts_set_updated_at), which nothing
+--   reads, and the table sends no live refresh (20261122210934_live_refresh_broadcast.sql).
 -- * headline_first_readings (last 20261201200000_backfilled_past_days.sql) also returns
 --   events_from, the first UTC day a connection's deploy and signup counts start
 --   (src/lib/dashboard/headline.ts, `eventsOf`): once every one of its accounts passed in is
@@ -41,6 +58,13 @@ alter table public.external_accounts add column events_covered_from date;
 
 comment on column public.external_accounts.events_covered_from is
   'First UTC day from which every event the account''s adapter polls is stored (#724). Written once by the sync job when the adapter reports its event read reached its start without stopping at a page cap; null until then.';
+
+alter table public.external_accounts add column events_history_legacy boolean not null default false;
+
+comment on column public.external_accounts.events_history_legacy is
+  'True for an account first synced before events_covered_from was recorded (#724): its public event counts keep the earlier of its connection''s creation and its oldest stored event as their history start. Set once by the migration that adds it; false for every later account.';
+
+update public.external_accounts set events_history_legacy = true where first_synced_at is not null;
 
 drop function public.headline_first_readings(uuid, uuid[], date);
 

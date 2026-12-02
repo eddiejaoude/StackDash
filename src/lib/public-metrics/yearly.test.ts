@@ -41,7 +41,7 @@ function account(provider: SourceAccount["provider"], connectedAt: string, overr
     accountId: `${provider}-acct`,
     provider,
     connectionCreatedAt: new Date(connectedAt),
-    firstSyncedAt: new Date(connectedAt),
+    eventsHistoryLegacy: true,
     eventsCoveredFrom: null,
     lastSyncedAt: SYNCED,
     simulated: false,

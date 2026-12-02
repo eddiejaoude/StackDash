@@ -166,7 +166,7 @@ describe("YearSlideCard", () => {
             accountId: "vercel-acct",
             provider: "vercel",
             connectionCreatedAt: new Date("2025-12-01T00:00:00Z"),
-            firstSyncedAt: new Date("2025-12-01T00:00:00Z"),
+            eventsHistoryLegacy: true,
             eventsCoveredFrom: null,
             lastSyncedAt: AT,
             simulated: true,

@@ -32,20 +32,6 @@ export const STREAK_EVENT_LIMIT = 1000;
  * loaded (history.ts, trend.ts).
  */
 export const SNAPSHOT_READ_MAX_ROWS = 10_000;
-/**
- * When StackDash began recording `external_accounts.events_covered_from`: the timestamp of the
- * migration that adds it (20261202120000_events_covered_from.sql). An account first synced before
- * then was read by adapters that report no coverage, 7 or 30 days back, and its later syncs read on
- * from its cursor, so it has no coverage day unless a lost cursor makes one read back again. Its
- * event counts keep the history start they had: the earlier of its connection's creation and its
- * oldest stored event. That event can make a read cut at a page cap look complete, a risk these
- * accounts already carried, and the stricter rule would take away 30 day counts they show. Decided
- * by Eddie on #724, 2026-12-02. An account first synced at or after this time counts from its
- * coverage day or its connection's creation only. One first synced between it and the deploy that
- * brings the change was read the old way but counts as new: its counts wait for its connection,
- * which understates, never overstates.
- */
-export const EVENTS_COVERAGE_RECORDED_FROM = new Date("2026-12-02T12:00:00Z");
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One included external account of the project, with what the engine needs from its connection. */
@@ -54,10 +40,16 @@ export type SourceAccount = Readonly<{
   provider: ProviderId;
   connectionCreatedAt: Date;
   /**
-   * When the account's first sync finished (`external_accounts.first_synced_at`), null until it
-   * has. One before EVENTS_COVERAGE_RECORDED_FROM keeps its oldest stored event as a history start.
+   * The account's first sync had completed when StackDash began recording `eventsCoveredFrom`
+   * (`external_accounts.events_history_legacy`, set by 20261202120000_events_covered_from.sql as it
+   * ran, false for every later account). Such an account was read by adapters that report no
+   * coverage, 7 or 30 days back, and its later syncs read on from its cursor, so it has no coverage
+   * day unless a lost cursor makes one read back again. Its event counts keep the history start
+   * they had: the earlier of its connection's creation and its oldest stored event. That event can
+   * make a read cut at a page cap look complete, a risk these accounts already carried, and the
+   * stricter rule would take away 30 day counts they show. Decided by Eddie on #724, 2026-12-02.
    */
-  firstSyncedAt: Date | null;
+  eventsHistoryLegacy: boolean;
   /**
    * 00:00 UTC on the first day from which every event of the account is stored
    * (`external_accounts.events_covered_from`, #724): set once the 62 days its first sync reads have
@@ -338,15 +330,15 @@ function accountSyncTimes(accounts: readonly SourceAccount[], asOf: Date): Date[
  * For one account that is its connection's creation, from which every poll stores what comes, or
  * the day its events were all read back to (`eventsCoveredFrom`, #724) when earlier: an account
  * whose cursor was lost later reads back again and may report a day after its connection. An
- * account first synced before EVENTS_COVERAGE_RECORDED_FROM also starts at its oldest stored event
- * when that is earlier, as every account did before coverage was recorded. Any other account never
+ * account first synced before coverage was recorded (`eventsHistoryLegacy`) also starts at its
+ * oldest stored event when that is earlier, as every account did then. Any other account never
  * does: a quiet account has none, and a first sync cut at a page cap stores its newest events
  * without every list's oldest ones, which would make a 30 day count look complete. So the oldest
- * stored event is read only for the older accounts, and not at all when there are none.
+ * stored event is read only for the legacy accounts, and not at all when there are none.
  */
 async function eventHistoryStart(store: PublicMetricStore, accounts: readonly SourceAccount[], typeIds: readonly string[]): Promise<Date> {
-  const older = accounts.filter((account) => account.firstSyncedAt !== null && account.firstSyncedAt.getTime() < EVENTS_COVERAGE_RECORDED_FROM.getTime());
-  const oldestStored = older.length === 0 ? null : await store.earliestEvent({ accountIds: older.map((account) => account.accountId), typeIds });
+  const legacy = accounts.filter((account) => account.eventsHistoryLegacy);
+  const oldestStored = legacy.length === 0 ? null : await store.earliestEvent({ accountIds: legacy.map((account) => account.accountId), typeIds });
   return minDate([
     ...accounts.flatMap((account) => (account.eventsCoveredFrom === null ? [account.connectionCreatedAt] : [account.connectionCreatedAt, account.eventsCoveredFrom])),
     ...(oldestStored === null ? [] : [oldestStored]),
