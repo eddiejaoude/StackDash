@@ -10,6 +10,7 @@ import {
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
 import {
+  AccountNotCoveredError,
   AuthRevokedError,
   fetchJson,
   InvalidResponseError,
@@ -640,6 +641,12 @@ async function graphql<T>(
   return parsed.data;
 }
 
+/** The workspaces the grant covers: only those picked on the consent screen. */
+async function grantedWorkspaces(ctx: OAuthContext, credential: OAuthCredential): Promise<z.infer<typeof WorkspacesDataSchema>["me"]["workspaces"]> {
+  const data = await graphql(ctx, credential, "workspaces", WORKSPACES_QUERY, {}, WorkspacesDataSchema);
+  return data.me.workspaces;
+}
+
 async function listProjects(ctx: OAuthContext, input: SyncInput): Promise<RailwayProject[]> {
   const data = await graphql(
     ctx,
@@ -885,7 +892,8 @@ export const railwayAdapter: ProviderAdapter = {
     clientIdEnv: "RAILWAY_CLIENT_ID",
     clientSecretEnv: "RAILWAY_CLIENT_SECRET",
   },
-  // Hourly: Free plans allow 100 API requests per hour, and a sync costs about four per workspace.
+  // Hourly: Free plans allow 100 API requests per hour, and a sync costs about five per workspace:
+  // the sync job reads each workspace on its own, and each read starts with the granted workspaces.
   pollIntervalSeconds: 3600,
   // No `webhooks`: Railway notification webhooks are not signed, so they are never used (#113).
 
@@ -944,8 +952,8 @@ export const railwayAdapter: ProviderAdapter = {
   },
 
   async listAccounts(credential, ctx): Promise<ExternalAccount[]> {
-    const data = await graphql(ctx, credential, "workspaces", WORKSPACES_QUERY, {}, WorkspacesDataSchema);
-    return data.me.workspaces.map((workspace) => {
+    const workspaces = await grantedWorkspaces(ctx, credential);
+    return workspaces.map((workspace) => {
       const name = workspace.name.trim();
       return { externalId: workspace.id, displayName: name.length > 0 ? name : "Railway workspace", kind: "workspace" };
     });
@@ -956,8 +964,17 @@ export const railwayAdapter: ProviderAdapter = {
   },
 
   async sync(input, ctx): Promise<SyncResult> {
-    // Deployments first, Eddie's priority for the timeline: a workspace the grant no longer covers
-    // fails here, as a permission gap, instead of being read as billing being unavailable.
+    // The grant covers the workspaces picked on the consent screen, and the credential records none
+    // of them, so they are read first, on every sync of every workspace. After a reconnect that
+    // picked others, the workspace the old grant listed is refused before any request about it, and
+    // the sync job marks it not covered (#820), where Railway would refuse its projects as a
+    // permission gap and stop the whole connection.
+    const workspaces = await grantedWorkspaces(ctx, input.credential);
+    if (!workspaces.some((workspace) => workspace.id === input.externalAccountId)) {
+      throw new AccountNotCoveredError("Railway sync was handed a workspace the grant does not cover");
+    }
+    // Deployments first, Eddie's priority for the timeline: a workspace the grant lists that Railway
+    // still refuses fails here, as a permission gap, instead of being read as billing being unavailable.
     const projects = await listProjects(ctx, input);
     const { events, cursor, coveredFrom } = await syncDeployments(ctx, input, projects);
     const billing = await syncBilling(ctx, input);
