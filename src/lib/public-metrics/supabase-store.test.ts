@@ -119,15 +119,30 @@ describe("createSupabaseMetricStore snapshots", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it("stops at SNAPSHOT_READ_MAX_ROWS, keeps the newest days, and logs the cut (boundary: more rows than the bound)", async () => {
-    // 150 accounts over 70 days: 10,500 rows, in two lists of accounts (#735).
-    const { store, points, accountIds, requests } = starWorkspace(150, 70);
+  it.each([
+    {
+      // 100 accounts over 105 days: 10,500 rows in one list, whose paged read stops at the bound.
+      name: "one list past the bound",
+      accounts: ID_FILTER_CHUNK_SIZE,
+      days: 105,
+      requests: SNAPSHOT_READ_MAX_ROWS / MAX_ROWS,
+    },
+    {
+      // 150 accounts over 70 days: 10,500 rows in two lists of accounts (#735). Neither reaches the
+      // bound on its own, so each is read whole: 7,000 rows (seven full pages and the empty one that
+      // proves the end) and 3,500 rows (four pages); the merge makes the cut.
+      name: "two lists cut by their merge",
+      accounts: 150,
+      days: 70,
+      requests: 8 + 4,
+    },
+  ])("stops at SNAPSHOT_READ_MAX_ROWS, keeps the newest days, and logs the cut (boundary: $name)", async ({ accounts, days: dayCount, requests: expected }) => {
+    const { store, points, accountIds, requests } = starWorkspace(accounts, dayCount);
+    expect(points.length).toBeGreaterThan(SNAPSHOT_READ_MAX_ROWS);
     const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
     const rows = await store.snapshots({ accountIds, metricKeys: [STARS], fromDate: "2026-01-01", toDate: "2026-11-05" });
     expect(rows).toEqual(newestFirst(points).slice(0, SNAPSHOT_READ_MAX_ROWS));
-    // Neither list reaches the bound on its own, so each is read whole: 7,000 rows (seven full pages
-    // and the empty one that proves the end) and 3,500 rows (four pages); the merge makes the cut.
-    expect(requests.filter((request) => request.table === "usage_snapshots")).toHaveLength(8 + 4);
+    expect(requests.filter((request) => request.table === "usage_snapshots")).toHaveLength(expected);
     expect(warn).toHaveBeenCalledExactlyOnceWith(
       "public_metrics.snapshots_truncated",
       expect.objectContaining({ workspaceId: WORKSPACE_ID, projectId: PROJECT_ID, rows: SNAPSHOT_READ_MAX_ROWS }),
