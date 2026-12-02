@@ -181,6 +181,11 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
 
    The body is ignored; the route reads nothing from it. `timeout_milliseconds` matches the route's `maxDuration`, so pg_net does not give up on a long tick.
 
+   The secret is in plain text for a moment on each tick. `net.http_post` only queues the request: it writes the URL and the headers, the decrypted `Authorization` value included, to `net.http_request_queue`, and pg_net's background worker deletes the row when it sends the request, normally within a second, later if the worker is behind or stopped. pg_net grants every database role access to that table and to `net._http_response` (seen on pg_net 0.20.4 in the local stack, whose `relacl` grants them to `PUBLIC`). Two things follow:
+
+   - Keep `net` out of **Exposed schemas** in the project's [Data API settings](https://supabase.com/dashboard/project/_/integrations/data_api/settings), where it is not by default, so no API key can read the queue.
+   - Treat anyone who can run SQL on the project as holding `CRON_SECRET`, and rotate it ([Change or remove the job](#change-or-remove-the-job)) when such access ends.
+
 3. Check it runs (a minute later):
 
    ```sql
@@ -201,6 +206,18 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
    - **401** means the tick reached the app without the right bearer. Either the Vault secret does not match the deployment's `CRON_SECRET`, or `stackdash_app_url` redirects: check the second before rotating anything. `curl -sI <stackdash_app_url>/` must print `HTTP/2 200` and no `location` header.
    - **301, 302, 307, or 308** means `stackdash_app_url` redirects and the request stopped there. Set it to the address in the `location` header (see [Change or remove the job](#change-or-remove-the-job)).
 
+4. Clear old run history once a day. pg_cron writes a row to `cron.job_run_details` for every run, 1,440 a day for the tick, and never deletes one. Supabase recommends a retention job ([Cannot create indexes on cron.job_run_details](https://supabase.com/kb/troubleshooting/supabase_troubleshooting_cron)): the table otherwise grows without end, and a Postgres upgrade copies it, taking longer and using more disk the larger it is.
+
+   ```sql
+   select cron.schedule(
+     'stackdash-cron-history-cleanup',
+     '30 3 * * *',
+     $$ delete from cron.job_run_details where end_time < now() - interval '7 days' $$
+   );
+   ```
+
+   It runs at 03:30 UTC and keeps 7 days, which covers the queries in step 3 and [Where to look when syncs stop](#where-to-look-when-syncs-stop).
+
 ### Change or remove the job
 
 - New secret (rotation): set it in the deployment first, then update Vault. Ticks answer `401` in between, and the next tick after the update catches up.
@@ -213,7 +230,7 @@ The `pg_cron` and `pg_net` extensions are installed by migration. The cron job i
   ```
 
 - New URL: the same with `stackdash_app_url`.
-- Pause or remove: `select cron.unschedule('stackdash-jobs-tick');` Run step 2 again to restore it.
+- Pause or remove: `select cron.unschedule('stackdash-jobs-tick');` Run step 2 again to restore it. Remove the history cleanup the same way, `select cron.unschedule('stackdash-cron-history-cleanup');`, only together with the tick.
 
 ### Self-hosted and local Supabase
 

@@ -111,9 +111,30 @@ The app itself never connects to Postgres with a connection string: it talks to 
 The migrations create everything the deployment relies on, including:
 
 - `public.hook_before_user_created(jsonb)`, the invite gate, with execute granted only to `supabase_auth_admin` (`20261031090300_jobs_and_invites.sql`).
-- The `pg_cron` extension (schema `pg_catalog`) and the `pg_net` extension (schema `extensions`). The cron job itself is not a migration because it carries the deployment URL and `CRON_SECRET`; see step 7.
+- The `pg_cron` extension (schema `pg_catalog`) and the `pg_net` extension (schema `extensions`). The cron job itself is not a migration because it carries the production address and `CRON_SECRET`; see step 7.
+
+One thing they assume rather than create: `pgcrypto`. The first migration calls `extensions.gen_random_bytes` (`20261031090000_tenancy.sql`), and no migration creates the extension, because a project on supabase.com has it in the `extensions` schema from the start. Before the first `migration up` on a new project, check it in the SQL editor:
+
+```sql
+select extnamespace::regnamespace as schema from pg_extension where extname = 'pgcrypto';
+```
+
+It must print `extensions`. No row: enable **pgcrypto** under **Database, Extensions**, in the schema `extensions`, then apply the migrations.
 
 Every later release repeats `supabase migration list --remote` and `supabase migration up --remote` **before** promoting the matching deployment. Migrations follow expand then contract, so the previous deployment keeps working against the new schema.
+
+### Check who owns the functions
+
+After every `migration up`, check that `postgres` owns every function in `public`:
+
+```sql
+select p.oid::regprocedure as function, pg_get_userbyid(p.proowner) as owner
+from pg_proc p
+where p.pronamespace = 'public'::regnamespace
+  and pg_get_userbyid(p.proowner) <> 'postgres';
+```
+
+It must return no rows. Most of StackDash's functions are `security definer`, so they run with their owner's rights, and later migrations replace them as `postgres`. A function owned by another role, such as one created by a session that did not run as `postgres`, or by hand, runs with that role's rights instead, and the next migration that replaces it fails. If a row comes back, do not promote the deployment: find out how that function was created, and fix it with a new migration.
 
 ## 3. Configure Supabase Auth
 
