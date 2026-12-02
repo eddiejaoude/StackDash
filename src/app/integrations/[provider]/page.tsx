@@ -25,7 +25,10 @@ export const ensureStatic = "navigation";
 
 // As on a docs page (src/app/docs/[...slug]/page.tsx): the page awaits params outside any Suspense
 // boundary, which keeps notFound() ahead of the first byte, so an unknown provider answers 404, and
-// exempts the route from the non-empty static shell check that a top-level await would fail.
+// exempts the route from the non-empty static shell check that a top-level await would fail. A
+// mis-cased id never reaches the route: on a case-insensitive file system the prerender cache
+// would serve the lowercase page with a 200, so src/proxy.ts answers it first
+// (MIS_CASED_INTEGRATION_PATH), as it does for docs.
 export const instant = false;
 
 export function generateStaticParams() {
