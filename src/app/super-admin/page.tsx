@@ -195,6 +195,7 @@ async function AdminContent({ userId, searchParams }: { userId: string } & Pick<
 
   const attention = [
     ...configuration.flatMap((group) => group.checks),
+    ...providers.map(({ check }) => check),
     scheduler,
     { name: "Database migrations", status: migration.status },
   ].filter((check) => check.status === "attention");
