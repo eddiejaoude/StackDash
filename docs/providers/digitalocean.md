@@ -90,11 +90,14 @@ Invoices are generated on the 1st of each month. The list has `invoice_uuid`, `a
 
 ### Daily spend by SKU: `GET /v2/billing/{account_urn}/insights/{start_date}/{end_date}`
 
-`account_urn` is `do:team:<team uuid>`. Dates are `YYYY-MM-DD`, and `end_date` must be within 31 days of `start_date`, so StackDash asks for at most 31 days, both ends included. Each data point has `usage_team_urn`, `start_date`, `total_amount`, `region`, `sku`, `description`, and `group_description`. DigitalOcean builds them from nightly invoice item estimates and says they may not add up to the month's invoice.
+`account_urn` is `do:team:<team uuid>`. Dates are `YYYY-MM-DD`, and `end_date` must be within 31 days of `start_date`, so StackDash asks for at most 31 days, both ends included. Each data point has `usage_team_urn`, `start_date`, `total_amount`, `region`, `sku`, `description`, and `group_description`; StackDash reads all but `region`. `description` is the billed resource as an invoice item shows it, such as `droplet name (c-2-4GiB)`, and `group_description` the invoice item group it belongs to, such as a Kubernetes cluster's name, blank outside a group. The documented example has one data point per resource, so a SKU billed for several resources has several a day. DigitalOcean builds them from nightly invoice item estimates and says they may not add up to the month's invoice.
 
 Each sync reads the last three whole UTC days and keeps the latest day present. Points for another team are skipped.
 
 - `digitalocean.daily_spend.sku_<sku>`: **estimated** spend per SKU for that day (the SKU lowercased, other characters as `_`). The provenance names Billing Insights as the source of the estimate. At most 50 SKUs per day, largest first; a SKU that nets below zero (a credit) has no metric. A SKU's day is read after it ends, so it never counts as current spend: the card, alerts, and the daily summary leave it out (`isCurrentPeriod` in `src/lib/dashboard/aggregate.ts`). It feeds the trend charts and the unusual spend and usage checks, which check a SKU's day on the day before (`docs/operations/jobs.md`).
+- Each SKU is named after what it billed that day: a resource's description, with its group and a colon before it when it has one. The label reads `Daily spend on web-1 (s-1vcpu-1gb), SKU 1-DO-DROP-0109`. A SKU billed for several resources is named after the one that cost the most that day, the first by name when they cost the same, and counts the others: `Daily spend on web-1 (s-1vcpu-1gb) and 2 more, SKU 1-DO-DROP-0109`. Blank descriptions are left out, and a SKU with none keeps its id as its name: `Daily spend on SKU 1-DO-DROP-0109`. A name too long for the 120 character label is cut with an ellipsis, and so is a SKU id over 40 characters.
+- The trend chart shows the name as its title and the SKU id under it, and both name the chart for screen readers, so two SKUs billed for resources with the same name still have different chart names.
+- A stored day keeps the label it was stored with, and a chart takes its title from its latest day. So a chart stored before SKUs were named keeps the SKU id as its title until the next sync stores a new day.
 
 A team's first sync also reads the 62 whole UTC days before today (see [Past days on the first sync](../adapters.md#past-days-on-the-first-sync)), so the SKU trend charts and the unusual spend checks have history from the day the team connects:
 
@@ -355,6 +358,7 @@ Confirm with a test team before the adapter is offered to users:
 15. Which team roles can read billing (a `403` is recorded as a `billing:read` gap either way).
 16. How many Billing Insights data points a team has per day. One per resource is read from the documented example; it decides how often a first sync's 31 day range stops at the page cap and stores none of its days.
 17. Whether a Billing Insights range answers `404` for days before a team existed, or an empty page. Either way that range stores nothing and the rest of the first sync is kept, the live reading included.
+18. What `description` and `group_description` hold beyond the documented Droplet and Kubernetes examples, and that they stay the same from one day to the next, since they name each SKU's trend chart.
 
 ## Sources
 
@@ -363,7 +367,7 @@ All checked 2026-11-05.
 - [DigitalOcean OAuth API](https://docs.digitalocean.com/reference/api/oauth/)
 - [I'm getting an error when using the DigitalOcean OAuth API](https://docs.digitalocean.com/support/im-getting-an-error-when-using-the-digitalocean-oauth-api./) (token error bodies)
 - [Scopes for API tokens](https://docs.digitalocean.com/reference/api/scopes/)
-- [DigitalOcean OpenAPI specification](https://github.com/digitalocean/openapi), commit `ace42c4`: `specification/resources/billing`, `actions`, `apps`, `droplets`, `account`, and `specification/description.yml` (rate limits, pagination). `specification/resources/billing/parameters.yml` on `main`, checked 2026-12-01, for Billing Insights' `end_date` "must be within 31 days of start_date"
+- [DigitalOcean OpenAPI specification](https://github.com/digitalocean/openapi), commit `ace42c4`: `specification/resources/billing`, `actions`, `apps`, `droplets`, `account`, and `specification/description.yml` (rate limits, pagination). `specification/resources/billing/parameters.yml` on `main`, checked 2026-12-01, for Billing Insights' `end_date` "must be within 31 days of start_date", and `specification/resources/billing/models/billing_data_point.yml` on `main`, checked 2026-12-02, for a data point's `description` and `group_description`
 - [Billing API reference](https://docs.digitalocean.com/reference/api/reference/billing/)
 - [Billing Insights](https://docs.digitalocean.com/platform/billing/insights/)
 - [Invoices](https://docs.digitalocean.com/platform/billing/invoices/)
