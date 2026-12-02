@@ -174,7 +174,11 @@ describe("with an operator configured", () => {
     expect(html).toContain('id="support"');
     expect(html).toContain("are kept until you delete your account, and deleting it removes them, the images first.");
     expect(html).toContain("Your support chat conversations, their messages, and their images: until you delete your account.");
-    const emailed = ["the reply is emailed to the address on your account", "and the record of the emails sent about them"];
+    const emailed = [
+      "each person who answers support and is not online gets an email",
+      "the reply is emailed to the address on your account",
+      "and the record of the emails sent about them",
+    ];
     for (const statement of emailed) expect(html.includes(statement)).toBe(sender !== null);
     if (sender !== null) expect(html).toContain(sender);
   });

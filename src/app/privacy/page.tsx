@@ -185,7 +185,8 @@ export default function PrivacyPage() {
           </li>
           <li>
             Images you attach are kept in private storage with their file name, type, and size, and are shown through
-            links that stop working after 10 minutes. An image you attach and never send is deleted after 24 hours.
+            links that stop working after 10 minutes. An image you attach and never send is deleted by the daily
+            cleanup once it is 24 hours old.
           </li>
           <li>
             {site.name} keeps whether each conversation is open, answered, or closed, and when you last read it.
@@ -202,19 +203,20 @@ export default function PrivacyPage() {
         </ul>
         {email !== null && (
           <p>
-            When you write and the people who answer support are not online, each of them gets an email with your
-            message, your name and email address, the page and workspace you wrote from, your role there, and how
-            many images you attached. When we reply and you are not online, the reply is emailed to the address on
-            your account. Images are never attached to these emails.{" "}
+            When you write, each person who answers support and is not online gets an email with your message, your
+            name and email address, how many images you attached, and the page, workspace, and role recorded when the
+            conversation started. When we reply and you are not online, the reply is emailed to the address on your
+            account. Images are never attached to these emails.{" "}
             {email === "resend" ? "Resend, our email provider, sends them" : "Our email service sends them"}, and{" "}
-            {site.name} records the address each one went to, so the next email about the same conversation follows
-            on from it.
+            {site.name} records the address each one went to, so the next email about the same conversation joins the
+            same email thread.
           </p>
         )}
         <p>
           Conversations, their messages and images
           {email !== null && ", and the record of the emails sent about them,"} are kept until you delete your
-          account, and deleting it removes them, the images first.
+          account, and deleting it removes them, the images first. If an image cannot be deleted at that moment, the
+          daily cleanup deletes it within two days.
           {email !== null &&
             " Emails already sent are not removed: they stay in the inboxes they reached, and with the email service for the period its service sets."}{" "}
           To have a conversation deleted without deleting your account, email {contact}.
@@ -337,7 +339,7 @@ export default function PrivacyPage() {
           <li>Counts of served badge and card images: 13 months.</li>
           {onVercel() && <li>Page view counts: Vercel keeps them for the period its service sets.</li>}
           <li>Hashed visitor addresses and account ids for rate limits: one day.</li>
-          <li>A support chat image you attached and never sent: 24 hours.</li>
+          <li>A support chat image you attached and never sent: 24 hours, then the next daily cleanup deletes it.</li>
           <li>A connect attempt you did not finish: until it expires, then the next daily cleanup deletes it.</li>
           <li>Triggered alerts: for as long as the alert rule that raised them exists.</li>
           <li>Your account, workspaces, connections, and settings: until you delete them.</li>
