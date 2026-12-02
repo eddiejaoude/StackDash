@@ -21,11 +21,13 @@ import {
   Secret,
   type AdapterCapabilities,
   type AdapterContext,
+  type FullAccessPermission,
   type LiveProviderId,
   type OAuthClient,
   type OAuthContext,
   type ProviderAdapter,
   type ProviderId,
+  type WebhookDescriptor,
 } from "./types";
 import { vercelAdapter } from "./vercel";
 
@@ -152,6 +154,67 @@ export function declaredCapabilities(provider: ProviderId): AdapterCapabilities 
 /** The fixed currency `provider`'s spend is reported in (`spendCurrency`), whatever the flags say; null when it has none. */
 export function declaredSpendCurrency(provider: ProviderId): string | null {
   return (provider === "fake" ? fakeAdapter.spendCurrency : liveAdapters[provider].spendCurrency) ?? null;
+}
+
+/**
+ * How a provider's events reach StackDash as they happen, besides the scheduled sync, for its
+ * public integration page: `app` when the provider sends them to StackDash's own registration with
+ * nothing for a member to set up; `connection` when a member sets up webhooks from the connection's
+ * page, which StackDash can do for them when `automatic` is set, asking first for
+ * `extraPermissions` when there are any; `none` when the sync is the only way in.
+ */
+export type IntegrationWebhooks =
+  | Readonly<{ kind: "none" }>
+  | Readonly<{ kind: "app" }>
+  | Readonly<{ kind: "connection"; automatic: Readonly<{ extraPermissions: readonly FullAccessPermission[] }> | null }>;
+
+/**
+ * What a public integration page (#542) says about a live provider: its live adapter's own
+ * declarations, whatever the flags say, so simulation never changes a public page and the
+ * test-only fake provider never has one. Declarations only: no OAuth settings, environment
+ * variable names, or functions.
+ */
+export type IntegrationSummary = Pick<
+  ProviderAdapter,
+  "displayName" | "dataCollected" | "eventTypes" | "capabilities" | "permissions" | "pollIntervalSeconds" | "beta"
+> &
+  Readonly<{ id: LiveProviderId; webhooks: IntegrationWebhooks }>;
+
+function integrationWebhooks(webhooks: WebhookDescriptor | undefined): IntegrationWebhooks {
+  if (webhooks === undefined) return { kind: "none" };
+  const { registration } = webhooks;
+  if (registration.kind === "app") return { kind: "app" };
+  const { automatic } = registration.setup;
+  return { kind: "connection", automatic: automatic === undefined ? null : { extraPermissions: automatic.extraPermissions } };
+}
+
+function summarize(id: LiveProviderId): IntegrationSummary {
+  const adapter = liveAdapters[id];
+  return {
+    id,
+    displayName: adapter.displayName,
+    dataCollected: adapter.dataCollected,
+    eventTypes: adapter.eventTypes,
+    capabilities: adapter.capabilities,
+    permissions: adapter.permissions,
+    pollIntervalSeconds: adapter.pollIntervalSeconds,
+    ...(adapter.beta === undefined ? {} : { beta: adapter.beta }),
+    webhooks: integrationWebhooks(adapter.webhooks),
+  };
+}
+
+/** Every live provider's integration page summary, in catalog order. */
+export function integrationSummaries(): IntegrationSummary[] {
+  return liveProviderIds.map(summarize);
+}
+
+/**
+ * The integration page summary for a URL segment, or null for anything that is not a live
+ * provider id: the fake provider, a mis-cased id, or an Object prototype key such as `constructor`.
+ */
+export function integrationSummary(provider: string): IntegrationSummary | null {
+  const id = liveProviderIds.find((candidate) => candidate === provider);
+  return id === undefined ? null : summarize(id);
 }
 
 function readEnv(name: string): string | undefined {

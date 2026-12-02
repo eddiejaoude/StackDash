@@ -3,9 +3,9 @@ import type { Permission } from "@/lib/adapters/types";
 /**
  * One permission a provider grant asks for or holds (#40): its scope, "Read" or "Full access" in
  * words as well as color, what it allows, and for full access why StackDash needs it. The connect
- * screen and the connection page's list of write access both render it, so they describe a
- * permission in the same words. The caller renders the list item around it; `compact` is the
- * tighter spacing of a list nested inside a panel section.
+ * screen, the connection page's list of write access, and the public integration pages all render
+ * it, so they describe a permission in the same words. The caller renders the list item around it;
+ * `compact` is the tighter spacing of a list nested inside a panel section.
  */
 export function PermissionDetails({ permission, compact = false }: { permission: Permission; compact?: boolean }) {
   const gap = compact ? "mt-1" : "mt-2";
