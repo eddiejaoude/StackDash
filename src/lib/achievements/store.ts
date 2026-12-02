@@ -7,7 +7,7 @@ import { afterCursorFilter } from "@/lib/data/cursor";
 import { utcDate } from "@/lib/jobs/ingest";
 import { log } from "@/lib/log/logger";
 import type { Database, Tables } from "@/lib/supabase/database.types";
-import { MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
+import { ascending, instantMicroseconds, MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
 
 import type { AchievementEvent, EarnedAchievement, MetricReading } from "./evaluate";
 
@@ -96,26 +96,31 @@ export type ProjectAccounts = Readonly<{
 /**
  * The project's accounts on `connections` (one provider's, from loadProviderConnections). Only
  * included accounts count, as on the dashboard and in alerts: an account the member stopped
- * syncing no longer speaks for the project.
+ * syncing no longer speaks for the project. The connections are read in lists of
+ * ID_FILTER_CHUNK_SIZE (`readAllByIdChunks`, #735), so a provider with hundreds of connections
+ * cannot outgrow the gateway's request limit; an account has one connection, so no list repeats
+ * another's rows.
  */
 export async function loadProjectAccounts(
   db: Db,
   input: Readonly<{ workspaceId: string; projectId: string; connections: ReadonlyMap<string, boolean> }>,
 ): Promise<ProjectAccounts> {
-  if (input.connections.size === 0) return { accountIds: [], simulated: false };
-  const { rows, complete } = await readAllPages(async (from, to) => {
-    const { data, error } = await db
-      .from("external_accounts")
-      .select("id, connection_id")
-      .eq("workspace_id", input.workspaceId)
-      .eq("project_id", input.projectId)
-      .eq("included", true)
-      .in("connection_id", [...input.connections.keys()])
-      .order("id", { ascending: true })
-      .range(from, to);
-    if (error) throw new Error("Failed to load the project's accounts for achievements", { cause: error });
-    return data;
-  }, ACCOUNTS_MAX_ROWS);
+  type AccountRow = Pick<Tables<"external_accounts">, "id" | "connection_id">;
+  const readOf = (connectionIds: readonly string[]) =>
+    readAllPages<AccountRow>(async (from, to) => {
+      const { data, error } = await db
+        .from("external_accounts")
+        .select("id, connection_id")
+        .eq("workspace_id", input.workspaceId)
+        .eq("project_id", input.projectId)
+        .eq("included", true)
+        .in("connection_id", connectionIds)
+        .order("id", { ascending: true })
+        .range(from, to);
+      if (error) throw new Error("Failed to load the project's accounts for achievements", { cause: error });
+      return data;
+    }, ACCOUNTS_MAX_ROWS);
+  const { rows, complete } = await readAllByIdChunks([...input.connections.keys()], readOf, (a, b) => ascending(a.id, b.id), ACCOUNTS_MAX_ROWS);
   if (!complete) log.warn("achievements.accounts_truncated", { workspaceId: input.workspaceId, projectId: input.projectId, rows: rows.length });
   return {
     accountIds: rows.map((row) => row.id),
@@ -166,7 +171,7 @@ function keysetOrder<Row extends Readonly<{ id: string }>>(key: (row: Row) => st
     const left = key(a);
     const right = key(b);
     if (left !== right) return left < right ? -1 : 1;
-    return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+    return ascending(a.id, b.id);
   };
 }
 
@@ -203,8 +208,8 @@ export async function loadEvents(
       if (error) throw new Error("Failed to load events for achievements", { cause: error });
       return data;
     }, EVENTS_MAX_ROWS);
-  // Instants compared as instants, not as text, whatever offset or fraction digits they are written with.
-  const oldestFirst = keysetOrder<EventRow>((row) => Date.parse(row.occurred_at));
+  // Instants compared as instants, to the microsecond, not as text, whatever offset or fraction digits they are written with.
+  const oldestFirst = keysetOrder<EventRow>((row) => instantMicroseconds(row.occurred_at));
   const { rows, complete } = await readAllByIdChunks(input.accountIds, readOf, oldestFirst, EVENTS_MAX_ROWS);
   if (!complete) log.warn("achievements.events_truncated", { workspaceId: input.workspaceId, rows: rows.length });
   return rows.map((row) => ({ typeId: row.type_id, occurredAt: new Date(row.occurred_at) }));
