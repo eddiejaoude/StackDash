@@ -26,8 +26,10 @@ import type { Database } from "@/lib/supabase/database.types";
  * filter of its own. A function call (`.rpc(name, args)`) is answered by the test's handler for
  * `name`, and its rows are then filtered, ordered, paged, and selected like a table's, as PostgREST
  * does with a set returning function; a handler that returns scalars (a `setof text` function) is
- * answered as the JSON array of them. Each answered request is recorded with its filters (and a
- * call's arguments), so a test can check what a read or an update asked for, not only how many rows.
+ * answered as the JSON array of them. A function's row may hold rows in a cell, as a column whose
+ * type is an array of a table's rows does (`returns table (rows public.usage_snapshots[], ...)`).
+ * Each answered request is recorded with its filters (and a call's arguments), so a test can check
+ * what a read or an update asked for, not only how many rows.
  *
  * An update (`.update(values)` with the same filters) changes the matching rows of the live
  * `tables` the fake returns, and answers them when `.select(columns)` asks for them; a test may
@@ -39,7 +41,7 @@ import type { Database } from "@/lib/supabase/database.types";
 
 export const MAX_ROWS = 1000;
 
-export type Cell = string | number | boolean | null | readonly string[];
+export type Cell = string | number | boolean | null | readonly string[] | readonly Row[];
 export type Row = Readonly<Record<string, Cell>>;
 /** One filter as sent: the column and its PostgREST operator and operand, such as `["snapshot_date", "gte.2026-09-27"]`. */
 export type Filter = readonly [column: string, filter: string];

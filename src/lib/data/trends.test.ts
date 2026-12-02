@@ -7,7 +7,7 @@ import { trendWindowStart, type TrendGranularity } from "@/lib/dashboard/trends"
 import { EMPTY_SCOPE } from "@/lib/filters/scope";
 import { log } from "@/lib/log/logger";
 import { fakeSupabase, type PageRequest, type Row } from "@/lib/supabase/fake-postgrest";
-import { ID_FILTER_CHUNK_SIZE, MAX_REQUEST_TARGET_BYTES } from "@/lib/supabase/paging";
+import { ascending, ID_FILTER_CHUNK_SIZE, MAX_REQUEST_TARGET_BYTES } from "@/lib/supabase/paging";
 
 import { getDashboardData } from "./dashboard";
 import { getHeadlineSnapshots } from "./headline";
@@ -86,7 +86,7 @@ const SNAPSHOT_DATES = ["2026-11-11", WINDOW_START, "2026-09-26", "2026-01-15", 
 
 let requests: readonly PageRequest[] = [];
 
-const MONTHLY_FUNCTION = "usage_snapshot_monthly_latest";
+const MONTHLY_FUNCTION = "usage_snapshot_monthly_latest_rows";
 
 /**
  * What `usage_snapshot_monthly_latest` returns for `rows`: those of `workspaceId` dated `since` or
@@ -106,8 +106,21 @@ function monthlyLatest(rows: readonly Row[], workspaceId: unknown, since: unknow
 }
 
 /**
+ * What `usage_snapshot_monthly_latest_rows` returns for `rows`, the monthly rollup: one row holding
+ * the newest `limit` of them, by day and then id, and whether that is all of them. The database test
+ * (supabase/tests/database/49_usage_snapshot_monthly_latest_rows.test.sql) checks the function itself.
+ */
+function monthlyRead(rows: readonly Row[], limit: unknown): Row[] {
+  if (typeof limit !== "number") throw new Error(`${MONTHLY_FUNCTION} needs p_limit`);
+  const newest = rows.toSorted(
+    (a, b) => -ascending(String(a.snapshot_date), String(b.snapshot_date)) || ascending(String(a.id), String(b.id)),
+  );
+  return [{ rows: newest.slice(0, limit), complete: newest.length <= limit }];
+}
+
+/**
  * The workspace's connection and account, and `usageSnapshots`, behind the fake PostgREST.
- * `usage_snapshot_monthly_latest` answers from `monthlyRows` as the database would.
+ * `usage_snapshot_monthly_latest_rows` answers from `monthlyRows` as the database would.
  */
 function seed(usageSnapshots: readonly Row[], monthlyRows: readonly Row[] = usageSnapshots) {
   const fake = fakeSupabase(
@@ -117,7 +130,7 @@ function seed(usageSnapshots: readonly Row[], monthlyRows: readonly Row[] = usag
       projects: [],
       usage_snapshots: usageSnapshots,
     },
-    { [MONTHLY_FUNCTION]: ({ p_workspace_id, p_since }) => monthlyLatest(monthlyRows, p_workspace_id, p_since) },
+    { [MONTHLY_FUNCTION]: ({ p_workspace_id, p_since, p_limit }) => monthlyRead(monthlyLatest(monthlyRows, p_workspace_id, p_since), p_limit) },
   );
   state.db = fake.db;
   requests = fake.requests;
@@ -130,7 +143,7 @@ function snapshotDateFilters(): string[][] {
     .map((request) => request.filters.flatMap(([column, filter]) => (column === "snapshot_date" ? [filter] : [])));
 }
 
-/** The arguments of each `usage_snapshot_monthly_latest` request, one per page. */
+/** The arguments of each `usage_snapshot_monthly_latest_rows` request. */
 function monthlyCalls(): PageRequest["args"][] {
   return requests.filter((request) => request.table === `rpc/${MONTHLY_FUNCTION}`).map((request) => request.args);
 }
@@ -171,7 +184,7 @@ describe("getTrendData", () => {
     const { dashboard, trends } = await dashboardRequest("monthly");
     // The cards still read their 45 days; the trend reads only the rollup, once.
     expect(snapshotDateFilters()).toEqual([[`gte.${WINDOW_START}`]]);
-    expect(monthlyCalls()).toEqual([{ p_workspace_id: WORKSPACE, p_since: TREND_START }]);
+    expect(monthlyCalls()).toEqual([{ p_workspace_id: WORKSPACE, p_since: TREND_START, p_limit: 10_000 }]);
     // One row per month, newest first: 2026-09-26 shares September with the newer window start, and
     // the day before the trend window is not read.
     expect(dates(trends.snapshots)).toEqual(["2026-11-11", WINDOW_START, "2026-01-15", TREND_START]);
@@ -188,7 +201,7 @@ describe("getTrendData", () => {
   });
 });
 
-describe("getTrendData monthly rollup paging (#317)", () => {
+describe("getTrendData monthly rollup in one call (#317, #673)", () => {
   /** `count` rollup rows of one month in the trend window: one metric each, so each is its own row. */
   function rollupRows(count: number): Row[] {
     return Array.from({ length: count }, (_, index) => {
@@ -206,28 +219,21 @@ describe("getTrendData monthly rollup paging (#317)", () => {
   });
 
   it.each([
+    { case: "one row", rows: 1, read: 1, warned: false },
     { case: "just under the cap", rows: 9_999, read: 9_999, warned: false },
-    // A full last page cannot say whether more rows follow, so the read at the cap is called cut.
-    { case: "at the cap", rows: 10_000, read: 10_000, warned: true },
+    // The call says whether it left a row out, so a read that ends exactly at the cap is whole.
+    { case: "at the cap", rows: 10_000, read: 10_000, warned: false },
     { case: "over the cap", rows: 10_001, read: 10_000, warned: true },
-  ])("$case ($rows rollup rows): reads $read in pages of 1,000", async ({ rows, read, warned }) => {
+  ])("$case ($rows rollup rows): reads $read in one call", async ({ rows, read, warned }) => {
     seed([], rollupRows(rows));
     const trends = await getTrendData(WORKSPACE, "monthly", NOW, EMPTY_SCOPE);
     expect(trends.snapshots).toHaveLength(read);
     expect(new Set(trends.snapshots.map((row) => row.snapshot_date))).toEqual(new Set(["2026-10-31"]));
-    expect(monthlyCalls()).toHaveLength(10);
+    expect(monthlyCalls()).toEqual([{ p_workspace_id: WORKSPACE, p_since: TREND_START, p_limit: 10_000 }]);
     expect(warn).toHaveBeenCalledTimes(warned ? 1 : 0);
     if (warned) {
       expect(warn).toHaveBeenCalledWith("dashboard.snapshots_truncated", { workspaceId: WORKSPACE, purpose: "monthly trend", rows: 10_000 });
     }
-  });
-
-  it("one row reads one page and does not warn", async () => {
-    seed([], rollupRows(1));
-    const trends = await getTrendData(WORKSPACE, "monthly", NOW, EMPTY_SCOPE);
-    expect(trends.snapshots).toHaveLength(1);
-    expect(monthlyCalls()).toHaveLength(1);
-    expect(warn).not.toHaveBeenCalled();
   });
 });
 
@@ -312,12 +318,17 @@ describe("the first whole day of each capped dashboard read (#336)", () => {
     expect(trends.completeFrom).toBeNull();
   });
 
-  it.each(CAP_CASES)("monthly trend, $case ($rows rollup rows): whole from the month after the oldest month read", async ({ rows, cut }) => {
+  // The monthly read says whether it left a row out (#673), so a read that ends exactly at the cap
+  // is whole; one over it read February only in part, so March is the first whole month.
+  it.each([
+    { case: "just under the cap", rows: 9_999, completeFrom: null },
+    { case: "at the cap", rows: 10_000, completeFrom: null },
+    { case: "over the cap", rows: 10_001, completeFrom: "2026-03-01" },
+  ])("monthly trend, $case ($rows rollup rows): whole from the month after the oldest month read", async ({ rows, completeFrom }) => {
     seed([], spread(rows, ["2026-10-31", "2026-02-14", "2025-12-15"], metricRow));
     const trends = await getTrendData(WORKSPACE, "monthly", NOW, EMPTY_SCOPE);
     expect(trends.snapshots).toHaveLength(Math.min(rows, 10_000));
-    // February was read only in part, so March is the first whole month.
-    expect(trends.completeFrom).toBe(cut ? "2026-03-01" : null);
+    expect(trends.completeFrom).toBe(completeFrom);
   });
 
   it.each(CAP_CASES)("headline, $case ($rows money rows): whole from the day after the oldest day read", async ({ rows, cut }) => {

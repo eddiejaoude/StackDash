@@ -28,10 +28,12 @@ export type DashboardData = WorkspaceScope & Readonly<{ snapshots: SnapshotInput
 
 // Snapshots are read in pages of PostgREST's row cap (readAllPages), up to a hard cap. The monthly
 // trend's rollup (`loadMonthlySnapshots`) has the same cap, but counts one row per account, metric,
-// and month, so it is reached only past about 770 account and metric pairs.
+// and month, so it is reached only past about 770 account and metric pairs. Its function refuses a
+// limit over 10,000 (supabase/migrations/20261202130000_usage_snapshot_monthly_latest_rows.sql), so
+// a higher cap needs a migration as well.
 const SNAPSHOT_MAX_ROWS = 10_000;
 
-/** A paged read, newest first, as a `SnapshotRead`. A stopped read holds SNAPSHOT_MAX_ROWS rows, so it has an oldest row. */
+/** A capped read, newest first, as a `SnapshotRead`. A stopped read holds SNAPSHOT_MAX_ROWS rows, so it has an oldest row. */
 function snapshotRead({ rows, complete }: PagedRows<SnapshotInput>): SnapshotRead {
   const oldest = rows.at(-1);
   return { rows, completeFrom: complete || oldest === undefined ? null : addUtcDays(oldest.snapshot_date, 1) };
@@ -115,25 +117,23 @@ export async function loadSnapshots(
  * Each account's latest snapshot per metric, currency or unit, and UTC month from `sinceDate`, newest
  * first: everything the monthly trend sums (#317), and the first day the read holds in full (#336).
  * Grouped in the database (`usage_snapshot_monthly_latest`), so the read grows with months, not
- * days, and a long history no longer pushes the oldest months past the cap. The function reads
- * nothing for a non-member. Every page runs the grouping again: the cost per page and for the
- * whole read is measured in the header of the function's last migration
- * (supabase/migrations/20261201200000_backfilled_past_days.sql), and grouping once per read is
- * #673.
+ * days, and a long history no longer pushes the oldest months past the cap. One call groups once
+ * and returns the newest SNAPSHOT_MAX_ROWS rows in one response (`usage_snapshot_monthly_latest_rows`,
+ * #673), with whether it left any out, so a read of exactly SNAPSHOT_MAX_ROWS rows is complete. The
+ * function reads nothing for a non-member.
  */
 export async function loadMonthlySnapshots(workspaceId: string, sinceDate: string): Promise<SnapshotRead> {
   const supabase = await createClient();
-  const read = await readAllPages(async (from, to) => {
-    const { data, error } = await supabase
-      .rpc("usage_snapshot_monthly_latest", { p_workspace_id: workspaceId, p_since: sinceDate })
-      // PostgREST orders a function's rows only by selected columns, so the tiebreak needs `id`.
-      .select(`${SNAPSHOT_COLUMNS}, id`)
-      .order("snapshot_date", { ascending: false })
-      .order("id", { ascending: true })
-      .range(from, to);
-    if (error) throw new Error("Failed to load the monthly snapshots", { cause: error });
-    return data;
-  }, SNAPSHOT_MAX_ROWS);
+  const { data, error } = await supabase.rpc("usage_snapshot_monthly_latest_rows", {
+    p_workspace_id: workspaceId,
+    p_since: sinceDate,
+    p_limit: SNAPSHOT_MAX_ROWS,
+  });
+  if (error) throw new Error("Failed to load the monthly snapshots", { cause: error });
+  // The function returns one row whatever the workspace holds. Not `.single()`: PostgREST answers
+  // that by parsing the whole body again to take its first element.
+  const [read] = data;
+  if (read === undefined) throw new Error("The monthly snapshots read returned no row");
   // Newest first, so what was left out is the oldest months.
   if (!read.complete) log.warn("dashboard.snapshots_truncated", { workspaceId, purpose: "monthly trend", rows: read.rows.length });
   return snapshotRead(read);
