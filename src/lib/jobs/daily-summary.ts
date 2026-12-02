@@ -32,12 +32,10 @@ import type { JobOutcome, SyncDeps } from "./sync-connection";
  *   invoice, #215, and a SKU's day read the day after), and a rolling window repeats the month
  *   inside it (Stripe's last 30 days, #176).
  * - A daily amount (`isDailyAmount`: a past day an account's first sync stated, #706) is never
- *   read, for the day or its projections: it is what a running total gained on its day, never its
- *   month to date, and a first sync shortly after midnight stores the summarized day's before its
- *   summary runs (#727). That day then has no live reading, so it reads unavailable. The daily
- *   amount of the month's first day shares the live readings' period, so a projection would read
- *   it as a point of the month to date: after a first sync later than the 1st, it would set the
- *   rate from one day's gain.
+ *   read for the day: it is what a running total gained on its day, never its month to date, and
+ *   a first sync shortly after midnight stores the summarized day's before its summary runs
+ *   (#727). That day then has no live reading, so it reads unavailable. The projections leave
+ *   daily amounts out themselves, here as on the dashboard and budgets (#743).
  * - A finished month (`isFinishedMonth`: a running total's final reading, stated on its month's
  *   last day once the month ended, #732) that a sync shortly after midnight stored on the
  *   summarized day is read as the day's month to date (`isCurrentPeriod`), for the day and its
@@ -159,23 +157,24 @@ export function buildDailySummary(input: {
   const providerOf = new Map(input.connections.map((connection) => [connection.id, connection.provider]));
   const byProvider = new Map<ProviderId, { day: SummarySnapshot[]; history: SummarySnapshot[] }>();
   for (const connection of input.connections) byProvider.set(connection.provider, { day: [], history: [] });
-  // Live readings only, and the finished months that replaced one: see the header (#727, #732).
   // An account with a daily amount on the summarized day was first synced after it, so the
-  // finished months it has there sit beside its daily amounts, not in place of a live reading.
+  // finished months it has there sit beside its daily amounts, not in place of a live reading:
+  // they are left out of the day and its projections (see the header, #732).
   const firstSyncedAfter = new Set(
     input.snapshots.flatMap((row) => (row.snapshot_date === input.date && isDailyAmount(row) ? [row.external_account_id] : [])),
   );
-  const live = input.snapshots.filter(
-    (row) =>
-      !isDailyAmount(row) && !(row.snapshot_date === input.date && isFinishedMonth(row) && firstSyncedAfter.has(row.external_account_id)),
+  const kept = input.snapshots.filter(
+    (row) => !(row.snapshot_date === input.date && isFinishedMonth(row) && firstSyncedAfter.has(row.external_account_id)),
   );
-  for (const row of live) {
+  for (const row of kept) {
     const provider = providerOf.get(row.connection_id);
     if (provider === undefined || row.snapshot_date > input.date) continue;
     byProvider.get(provider)?.history.push(row);
   }
+  // The day's lines read live readings only (#727); the projections leave daily amounts out of the
+  // history themselves (`projectSpend`, `projectAllowances`).
   for (const row of countedSnapshots(
-    live.filter((candidate) => candidate.snapshot_date === input.date),
+    kept.filter((candidate) => candidate.snapshot_date === input.date && !isDailyAmount(candidate)),
     input.projectedSpend,
   )) {
     const provider = providerOf.get(row.connection_id);

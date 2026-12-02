@@ -265,8 +265,12 @@ export function isCurrentPeriod(row: SnapshotInput, now: Date): boolean {
  * Whether a row is a daily amount (#706): a running total's past day, stated on an account's first
  * sync (`AdapterMetric.forDate`), holding what the total gained on its snapshot date. A money or
  * usage row whose period is exactly its snapshot date's UTC day and that was read on a later UTC
- * day, which no live reading is: a live row's snapshot date is the day it was read. Never the
- * latest row of its key, so no current value reads it; the history readers add it as that day's
+ * day, which no live reading is: a live row's snapshot date is the day it was read. The live
+ * reading its sync stored is a later row of its key, so a reader of the latest rows never takes
+ * one for a current value while that reading is in view. Two readers leave daily amounts out
+ * instead: the daily summary, whose day can end before that reading (#727, `buildDailySummary`),
+ * and the projections, where the daily amount of a month's first day shares the live readings'
+ * period (#743, `projectSpend`, `projectAllowances`). The history readers add it as that day's
  * amount (the headline strip, the trends, and anomaly detection).
  */
 export function isDailyAmount(

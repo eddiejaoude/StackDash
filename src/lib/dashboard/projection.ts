@@ -9,6 +9,15 @@
  * - What is projected is what the dashboard counts (`countedSnapshots`): a breakdown or a day
  *   inside a longer billing window is not projected as an amount of its own, and a provider's
  *   declared projection (`isDeclaredProjection`) is not spend so far, so it is never projected.
+ * - Daily amounts are never projected (#743): `projectSpend` and `projectAllowances` leave out every
+ *   daily amount (`isDailyAmount`: what a running total gained on one past day, stated on an
+ *   account's first sync, #706) before the rows are counted, for every caller, because in the
+ *   daily summary of a day the account was first synced after, a daily amount is the latest row of
+ *   its key and would be counted as a part with no history (#727). A daily amount is never its
+ *   total's month to date, yet the daily amount of a month's first day starts with the month, as
+ *   the live month to date does, so it would be read as a point of that series and, after a first
+ *   sync later than the 1st, set the rate from one day's gain. Every other row is projected,
+ *   including a finished month the daily summary reads in place of a day's last live reading (#732).
  * - Linear on the recent daily rate: the change between the first and the last of the latest
  *   PROJECTION_WINDOW_POINTS daily points of the current period, divided by the time between
  *   their readings, continued from the last reading to the end of the period.
@@ -46,6 +55,7 @@ import {
   allowanceGroups,
   allowanceUsage,
   countedSnapshots,
+  isDailyAmount,
   isEstimated,
   latestSnapshots,
   spendToCount,
@@ -213,8 +223,9 @@ function periodLengthMs(latest: SnapshotInput, rows: readonly SnapshotInput[], p
 }
 
 /**
- * Projects one metric from its stored rows (one external account, one metric key). `valueOf`
- * reads the number to project, or null to skip a row.
+ * Projects one metric from its stored rows, daily amounts already left out by `projectSpend` and
+ * `projectAllowances` (one external account, one metric key; see
+ * the rules above). `valueOf` reads the number to project, or null to skip a row.
  */
 export function projectMetric(
   rows: readonly SnapshotInput[],
@@ -294,14 +305,16 @@ function historyByMetric(rows: readonly SnapshotInput[]): Map<string, SnapshotIn
 
 /**
  * Spend projected to the end of the billing period, per currency, from rows already narrowed to
- * what should be counted (a connection, a provider, a budget's scope, or the whole dashboard).
- * `projectedSpend` is the adapters' declared projections, left out as the dashboard leaves them.
- * Sorted by currency code.
+ * what should be counted (a connection, a provider, a budget's scope, or the whole dashboard);
+ * daily amounts among them are left out here. `projectedSpend` is the adapters' declared
+ * projections, left out as the dashboard leaves them. Sorted by currency code.
  */
 export function projectSpend(rows: readonly SnapshotInput[], projectedSpend: readonly string[], now: Date): SpendProjection[] {
-  const history = historyByMetric(rows);
+  // Daily amounts are left out: see the rules above.
+  const withoutDailyAmounts = rows.filter((row) => !isDailyAmount(row));
+  const history = historyByMetric(withoutDailyAmounts);
   const byCurrency = new Map<string, { parts: Projection[]; includesEstimates: boolean }>();
-  for (const row of spendToCount(countedSnapshots(rows, projectedSpend), now)) {
+  for (const row of spendToCount(countedSnapshots(withoutDailyAmounts, projectedSpend), now)) {
     const { currency } = row;
     if (currency === null) continue;
     const projection = projectMetric(
@@ -325,17 +338,20 @@ const QUOTA_REASONS_LEFT_OUT: readonly UnavailableReason[] = ["period_too_short"
 /**
  * Run-out projections per allowance, keyed like the dashboard's allowances
  * (`<external account id>:<key prefix>`), paired the dashboard's way (`allowanceGroups`, with the
- * used amount from `allowanceUsage`). Allowances with no usage metric, an allowance that is not
- * above zero, or one whose period is too short to project or not known yet are left out.
+ * used amount from `allowanceUsage`), with daily amounts left out, as for spend. Allowances with no
+ * usage metric, an allowance that is not above zero, or one whose period is too short to project
+ * or not known yet are left out.
  */
 export function projectAllowances(
   rows: readonly SnapshotInput[],
   projectedSpend: readonly string[],
   now: Date,
 ): Map<string, AllowanceProjection> {
-  const history = historyByMetric(rows);
+  // Daily amounts are left out: see the rules above.
+  const withoutDailyAmounts = rows.filter((row) => !isDailyAmount(row));
+  const history = historyByMetric(withoutDailyAmounts);
   const result = new Map<string, AllowanceProjection>();
-  for (const group of allowanceGroups(countedSnapshots(rows, projectedSpend))) {
+  for (const group of allowanceGroups(countedSnapshots(withoutDailyAmounts, projectedSpend))) {
     const { included } = group;
     if (included === undefined || included.unit === null || included.value === null || !(included.value > 0)) continue;
     const unit = included.unit;

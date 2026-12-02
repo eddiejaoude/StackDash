@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { declaredProjectedSpend } from "@/lib/adapters/registry";
 
-import type { SnapshotInput } from "./aggregate";
+import type { DashboardInput, SnapshotInput } from "./aggregate";
 import {
   periodEndOf,
   projectAllowances,
@@ -492,6 +492,73 @@ describe("projectDashboard", () => {
     // c2: 3000 on 2026-11-03 06:00 plus 1000 a day for 27.75 days.
     expect(minor(result.byConnection.get("c2"))).toBe(30750);
     expect(minor(result.totals)).toBe(33825);
+  });
+});
+
+describe("a first sync's daily amounts (#743)", () => {
+  /**
+   * One account first read at 06:00 on day `firstDay` of November, then at 06:00 each day to
+   * `lastDay`: spend and requests this month to date, $1.00 and 1,000 requests a day from November
+   * 1, of a 40,000 request allowance that resets on December 1. With `withPast`, what its first
+   * sync also stated: what each total gained on each earlier day of the month, read with it.
+   */
+  function firstSync(firstDay: number, lastDay: number, withPast: boolean): SnapshotInput[] {
+    const usage = { kind: "usage", unit: "requests", currency: null } as const;
+    const resets = { resets_at: MONTH_END.at };
+    const rows: SnapshotInput[] = [];
+    if (withPast) {
+      for (let day = 1; day < firstDay; day += 1) {
+        const pastDay = { period_start: `${november(day)}T00:00:00.000Z`, period_end: `${november(day + 1)}T00:00:00.000Z`, retrieved_at: `${november(firstDay)}T06:00:00.000Z` };
+        rows.push(
+          row(november(day), { ...pastDay, metric_key: "fake.spend.month", amount_minor: 100 }),
+          row(november(day), { ...pastDay, ...usage, metric_key: "fake.requests.month", value: 1000 }),
+        );
+      }
+    }
+    for (let day = firstDay; day <= lastDay; day += 1) {
+      rows.push(
+        row(november(day), { metric_key: "fake.spend.month", amount_minor: day * 100 }),
+        row(november(day), { ...usage, ...resets, metric_key: "fake.requests.month", value: day * 1000 }),
+        row(november(day), { ...usage, ...resets, metric_key: "fake.requests.included", kind: "included_allowance", label: "Requests included in the plan", value: 40_000 }),
+      );
+    }
+    return rows;
+  }
+
+  it.each([
+    { name: "on the 6th, read to the 8th (the issue's example)", firstDay: 6, lastDay: 8 },
+    { name: "on the 2nd, read to the 4th (boundary: the 1st's daily amount only)", firstDay: 2, lastDay: 4 },
+  ])("projects an account first synced $name from its live readings only", ({ firstDay, lastDay }) => {
+    // As of the end of the last day read, as the daily summary projects.
+    const now = new Date(`${november(lastDay)}T23:59:59.999Z`);
+    const live = firstSync(firstDay, lastDay, false);
+    const withPast = firstSync(firstDay, lastDay, true);
+
+    const spend = projectSpend(live, declaredProjectedSpend, now);
+    // $1.00 a day from the last reading at 06:00 to December 1: $30.75 either way.
+    expect(projectedMinor(projected(spend[0]?.projection ?? none("too_few_days")))).toBe(3075);
+    expect(projectSpend(withPast, declaredProjectedSpend, now)).toEqual(spend);
+
+    const quotas = projectAllowances(live, declaredProjectedSpend, now);
+    // 1,000 requests a day reach 30,750 by the reset, so the 40,000 allowance lasts.
+    expect(quotas.get("a1:fake.requests")?.quota).toMatchObject({ status: "within", projection: { projected: expect.closeTo(30_750, 6) } });
+    expect(projectAllowances(withPast, declaredProjectedSpend, now)).toEqual(quotas);
+  });
+
+  it("leaves them out of the dashboard's projections, per connection and in total", () => {
+    const input = (snapshots: readonly SnapshotInput[]): DashboardInput => ({
+      snapshots,
+      connections: [
+        { id: "c1", provider: "fake", display_name: "One", status: "active", last_synced_at: null, last_sync_requested_at: null, poll_interval_seconds: 3600, granted_scopes: [] },
+      ],
+      accounts: [{ id: "a1", connection_id: "c1", display_name: "A1", project_id: null }],
+      projects: [],
+      projectedSpend: declaredProjectedSpend,
+      now: new Date("2026-11-08T23:59:59.999Z"),
+    });
+    const live = projectDashboard(input(firstSync(6, 8, false)));
+    expect(projectedMinor(projected(live.totals[0]?.projection ?? none("too_few_days")))).toBe(3075);
+    expect(projectDashboard(input(firstSync(6, 8, true)))).toEqual(live);
   });
 });
 
