@@ -74,6 +74,17 @@ const CLAIMED_JOB_COLUMNS = "id, workspace_id, connection_id, kind, attempts, ma
 export type SnapshotRow = TablesInsert<"usage_snapshots">;
 export type EventRow = TablesInsert<"activity_events">;
 
+// Most snapshot rows one upsert request sends (`upsertSnapshots`). An account's first sync can state
+// about 6,400 at once: GitHub's star counts of 100 repositories for 62 past days (#711), a 4.3 MB
+// JSON body as one request. Measured on the local stack in a rolled-back transaction on 2026-12-01,
+// the 6,426 rows of that sync took 123 to 154 ms in Postgres as one statement, and each request of
+// 1,000 about 20 ms and 671 kB, so the requests take the same time and none passes about 700 kB.
+// Each request commits on its own: one failing part way leaves the rows before it stored, the sync
+// fails, and its retry upserts the same keys again. Requests go in the order of `rows`, which
+// ingestSyncResult sorts newest `snapshot_date` first, so the rows a failure leaves are the live
+// rows and the newest past days.
+const SNAPSHOT_UPSERT_CHUNK_ROWS = 1000;
+
 export type ManualSyncResult = "queued" | "already_queued" | "cooldown" | "not_found";
 
 export type JobFailure = Readonly<{ errorCode: string; errorReference: string | null }>;
@@ -648,11 +659,14 @@ export function createSupabaseJobStore(): JobStore {
     },
 
     async upsertSnapshots(rows) {
-      if (rows.length === 0) return;
-      const { error } = await db
-        .from("usage_snapshots")
-        .upsert([...rows], { onConflict: "external_account_id,metric_key,snapshot_date" });
-      if (error) throw failure("snapshot upsert", error);
+      // One request after another, so a sync holds one of the Data API's database connections at a
+      // time and stops at the first failure.
+      for (let start = 0; start < rows.length; start += SNAPSHOT_UPSERT_CHUNK_ROWS) {
+        const { error } = await db
+          .from("usage_snapshots")
+          .upsert(rows.slice(start, start + SNAPSHOT_UPSERT_CHUNK_ROWS), { onConflict: "external_account_id,metric_key,snapshot_date" });
+        if (error) throw failure("snapshot upsert", error);
+      }
     },
 
     async insertEvents(rows) {

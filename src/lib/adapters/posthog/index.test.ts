@@ -1,6 +1,7 @@
 import { generateKeyPairSync, verify, type KeyObject } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { evaluateAchievements } from "@/lib/achievements/evaluate";
+import { metricReadingOf } from "@/lib/achievements/store";
 import type { ConnectionInput } from "@/lib/dashboard/aggregate";
 import { buildHeadline, headlineEventTypes, headlineWindows, type HeadlineWindowKind } from "@/lib/dashboard/headline";
 import { toSnapshotRow } from "@/lib/jobs/ingest";
@@ -740,14 +741,7 @@ describe("sync on an account's first sync (backfillFrom)", () => {
       achievements: postHogAdapter.achievements ?? [],
       earnedIds: new Set(),
       events: [],
-      readings: rowsOf(result.metrics).map((row) => ({
-        accountId: row.external_account_id,
-        metricKey: row.metric_key,
-        snapshotDate: row.snapshot_date,
-        value: row.value ?? 0,
-        observedAt: new Date(row.retrieved_at),
-        periodStart: row.period_start === null ? null : new Date(row.period_start),
-      })),
+      readings: rowsOf(result.metrics).flatMap((row) => metricReadingOf(row) ?? []),
     });
     // 2 signups on 2026-09-04, 6 by 2026-09-20, and the 10th on 2026-10-02; 44 in all.
     expect(earned.map((achievement) => [achievement.achievementId, achievement.earnedAt.toISOString(), achievement.earnedPrecision])).toEqual([

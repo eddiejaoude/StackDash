@@ -4,6 +4,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { isSimulatedConnection } from "@/lib/adapters/simulated/marker";
 import { afterCursorFilter } from "@/lib/data/cursor";
+import { utcDate } from "@/lib/jobs/ingest";
 import { log } from "@/lib/log/logger";
 import type { Database, Tables } from "@/lib/supabase/database.types";
 import { MAX_ROWS_PER_REQUEST, readAllByIdChunks, readAllPages, type PagedRows } from "@/lib/supabase/paging";
@@ -209,6 +210,31 @@ export async function loadEvents(
   return rows.map((row) => ({ typeId: row.type_id, occurredAt: new Date(row.occurred_at) }));
 }
 
+/** The columns of a `usage_snapshots` row a metric reading is made from. */
+type ReadingRow = Pick<
+  Tables<"usage_snapshots">,
+  "external_account_id" | "metric_key" | "snapshot_date" | "value" | "retrieved_at" | "point_at" | "period_start"
+>;
+
+/**
+ * A stored row as achievements read it, or null for a row without a value (money). A point in time
+ * reading held at `point_at`, any other at the moment it was read. A row stored on a UTC day before
+ * the one it was read on is a first sync's past day (`forDate`), which `metricThreshold` dates to
+ * its day and never counts as the reading before a crossing.
+ */
+export function metricReadingOf(row: ReadingRow): MetricReading | null {
+  if (row.value === null) return null;
+  return {
+    accountId: row.external_account_id,
+    metricKey: row.metric_key,
+    snapshotDate: row.snapshot_date,
+    value: row.value,
+    observedAt: new Date(row.point_at ?? row.retrieved_at),
+    pastDay: row.snapshot_date < utcDate(new Date(row.retrieved_at)),
+    periodStart: row.period_start === null ? null : new Date(row.period_start),
+  };
+}
+
 /**
  * Every retained reading of `metricKeys` from the accounts, oldest day first (snapshot_date, then
  * id), so a read cut at the bound drops the newest days of every account rather than whole accounts.
@@ -223,12 +249,9 @@ export async function loadReadings(
   db: Db,
   input: Readonly<{ workspaceId: string; accountIds: readonly string[]; metricKeys: readonly string[] }>,
 ): Promise<MetricReading[]> {
-  type ReadingRow = Pick<
-    Tables<"usage_snapshots">,
-    "id" | "external_account_id" | "metric_key" | "snapshot_date" | "value" | "retrieved_at" | "point_at" | "period_start"
-  >;
+  type StoredReadingRow = ReadingRow & Pick<Tables<"usage_snapshots">, "id">;
   const readOf = (accountIds: readonly string[]) =>
-    readAllAfter<ReadingRow>(async (after, limit) => {
+    readAllAfter<StoredReadingRow>(async (after, limit) => {
       let query = db
         .from("usage_snapshots")
         .select("id, external_account_id, metric_key, snapshot_date, value, retrieved_at, point_at, period_start")
@@ -241,24 +264,10 @@ export async function loadReadings(
       if (error) throw new Error("Failed to load metric readings for achievements", { cause: error });
       return data;
     }, READINGS_MAX_ROWS);
-  const oldestDayFirst = keysetOrder<ReadingRow>((row) => row.snapshot_date);
+  const oldestDayFirst = keysetOrder<StoredReadingRow>((row) => row.snapshot_date);
   const { rows, complete } = await readAllByIdChunks(input.accountIds, readOf, oldestDayFirst, READINGS_MAX_ROWS);
   if (!complete) log.warn("achievements.readings_truncated", { workspaceId: input.workspaceId, rows: rows.length });
-  return rows.flatMap((row) =>
-    row.value === null
-      ? []
-      : [
-          {
-            accountId: row.external_account_id,
-            metricKey: row.metric_key,
-            snapshotDate: row.snapshot_date,
-            value: row.value,
-            // A point in time reading held at point_at; any other at the moment it was read.
-            observedAt: new Date(row.point_at ?? row.retrieved_at),
-            periodStart: row.period_start === null ? null : new Date(row.period_start),
-          },
-        ],
-  );
+  return rows.flatMap((row) => metricReadingOf(row) ?? []);
 }
 
 /**
