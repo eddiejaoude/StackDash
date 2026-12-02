@@ -497,6 +497,10 @@ async function optional<T>(
  * month, stated on the month's last day (docs/adapters.md, "Past days on the first sync"). It
  * never shares a key and a day with this month's readings, of which storage would keep one, and
  * it replaces the row of that day the month's last sync stored, so late usage reaches the month.
+ * Whether a reading is live or final is decided by when it was read, not by when the sync began:
+ * a sync that begins on a month's last day and reads its summary after 00:00 UTC has no month to
+ * date of it, so it reads that month as finished and the new month as this month, as a sync begun
+ * after 00:00 does (#751).
  */
 export async function collectBilling(ctx: OAuthContext, target: BillingTarget, backfillFrom?: string): Promise<BillingResult> {
   const endpoints = endpointsFor(target);
@@ -514,24 +518,33 @@ export async function collectBilling(ctx: OAuthContext, target: BillingTarget, b
 
   const now = ctx.now();
   const synced = monthsToSync(now);
-  const months = backfillFrom === undefined ? synced : monthsFrom(backfillFrom, now);
+  const months = backfillFrom === undefined ? [...synced] : monthsFrom(backfillFrom, now);
   const usageMonths: UsageMonth[] = [];
   let monthToDate: MonthToDate | undefined;
   // The previous month's summary (a month's first 3 days): its product totals are stated once a
   // first sync's daily amounts are known, below.
   let previousMonth: Readonly<{ month: Month; items: readonly AggregatedUsageItem[]; reading: Reading }> | undefined;
+  // A month appended below is read by this same loop, after the months before it.
   for (const month of months) {
     const isSynced = synced.some((other) => other.year === month.year && other.month === month.month);
-    const isCurrent = month.year === now.getUTCFullYear() && month.month === now.getUTCMonth() + 1;
-    // A reading of the previous month is a finished month, stated on the month's last day.
-    const readingAt = (retrievedAt: Date): Reading => (isCurrent ? { retrievedAt } : { retrievedAt, forDate: lastDayOf(month) });
+    const end = new Date(Date.UTC(month.year, month.month, 1));
+    // A reading taken once its month has ended is a finished month, stated on the month's last day:
+    // the previous month's, and the month the sync began in when it reads it after its end.
+    const readingAt = (retrievedAt: Date): Reading => (retrievedAt < end ? { retrievedAt } : { retrievedAt, forDate: lastDayOf(month) });
     if (isSynced) {
       const summary = await read(endpoints.summary, AggregatedUsageSchema, month);
+      const reading = readingAt(ctx.now());
+      if (reading.forDate !== undefined && month.year === now.getUTCFullYear() && month.month === now.getUTCMonth() + 1) {
+        // The month the sync began in ended before its summary was read, so this month is the next
+        // one: its month to date holds the days before it, as on a sync begun after 00:00 UTC.
+        const next = { year: end.getUTCFullYear(), month: end.getUTCMonth() + 1 };
+        synced.push(next);
+        months.push(next);
+      }
       if (summary.ok) {
-        const reading = readingAt(ctx.now());
         const { usageItems } = summary.value;
         collectBreakdowns(collector, usageItems, endpoints.summary, month, reading);
-        if (isCurrent) {
+        if (reading.forDate === undefined) {
           const stated = collectProductTotals(collector, usageItems, endpoints.summary, month, reading, () => true);
           monthToDate = { month, items: usageItems, retrievedAt: reading.retrievedAt, stated };
         } else {
