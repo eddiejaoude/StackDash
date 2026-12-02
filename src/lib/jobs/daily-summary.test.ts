@@ -542,8 +542,8 @@ describe("daily summary (#64)", () => {
         if (metric !== undefined) metrics.push(metric);
       }
       if (parts.skuMinor !== undefined) {
-        const totals = new Map(parts.skuMinor.map((minor, index) => [`1-DO-DROP-010${index}`, cents(minor)] as const));
-        metrics.push(...skuSpendMetrics(totals, new Date(retrievedAt.getTime() - 86_400_000), account, retrievedAt));
+        const points = parts.skuMinor.map((minor, index) => ({ sku: `1-DO-DROP-010${index}`, total_amount: cents(minor) }));
+        metrics.push(...skuSpendMetrics(points, new Date(retrievedAt.getTime() - 86_400_000), account, retrievedAt));
       }
       return metrics.map((metric) => ({
         id: crypto.randomUUID(),

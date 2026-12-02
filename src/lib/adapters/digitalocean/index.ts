@@ -88,13 +88,18 @@ const INSIGHTS_LOOKBACK_DAYS = 3;
 // within 31 days of start_date" (DigitalOcean OpenAPI, billing/parameters.yml, `end_date`).
 const INSIGHTS_MAX_RANGE_DAYS = 31;
 const NAME_MAX = 100;
-const SKU_LABEL_MAX = 90;
+// A SKU's label (`skuSpendLabel`) fits the 120 characters every metric label may hold
+// (`baseShape.label` in ../metrics): the SKU id is cut at SKU_ID_MAX and the name to the room left.
+const LABEL_MAX = 120;
+const SKU_ID_MAX = 40;
 const INVOICE_PRODUCTS_SHOWN = 5;
 
 export const MONTH_TO_DATE_METRIC_KEY = "digitalocean.spend.month_to_date";
 export const CREDIT_BALANCE_METRIC_KEY = "digitalocean.credit.balance";
 export const LATEST_INVOICE_METRIC_KEY = "digitalocean.invoice.latest";
 const SKU_METRIC_PREFIX = "digitalocean.daily_spend.sku_";
+// Ends a SKU's name in its label, before the SKU id; `skuLabelParts` splits a label at the last one.
+const SKU_ID_SEPARATOR = ", SKU ";
 
 export const INSIGHTS_PRICING_SOURCE =
   "DigitalOcean Billing Insights estimates from nightly invoice items (https://docs.digitalocean.com/platform/billing/insights/, checked 2026-11-05)";
@@ -600,37 +605,91 @@ function skuMetricKey(sku: string): string | undefined {
   return `${SKU_METRIC_PREFIX}${normalized}`.slice(0, 100).replace(/_+$/, "");
 }
 
+/** What `skuSpendMetrics` reads from a Billing Insights data point. */
+export type SkuPoint = Pick<InsightsDataPoint, "sku" | "total_amount" | "description" | "group_description">;
+
+/**
+ * The resource a data point bills, as its invoice item names it: the item's group (a Kubernetes
+ * cluster), when it has one, before its description, each with runs of whitespace read as one
+ * space. Undefined when both are blank.
+ */
+function resourceName(point: SkuPoint): string | undefined {
+  const parts = new Set(
+    [point.group_description, point.description].map((text) => (text ?? "").replace(/\s+/g, " ").trim()).filter((text) => text !== ""),
+  );
+  return parts.size === 0 ? undefined : [...parts].join(": ");
+}
+
+/**
+ * A SKU's label: "Daily spend on web-1 (s-1vcpu-1gb) and 2 more, SKU 1-DO-DROP-0109". `resources`
+ * holds what each resource the SKU billed cost on the day, by name: the label names the costliest
+ * (ties by name), counts the rest, and ends with the SKU id, where `skuLabelParts` finds it. A SKU
+ * with no names keeps the label every SKU had before they were named, "Daily spend on SKU <id>".
+ */
+function skuSpendLabel(sku: string, resources: ReadonlyMap<string, readonly Decimal[]>, endpoint: string): string {
+  const start = "Daily spend on ";
+  const id = clip(sku, SKU_ID_MAX);
+  const [costliest] = [...resources]
+    .map(([name, amounts]) => ({ name, amountMinor: minorUnits(addDecimals(amounts), endpoint) }))
+    .sort((a, b) => b.amountMinor - a.amountMinor || a.name.localeCompare(b.name));
+  if (costliest === undefined) return `${start}SKU ${id}`;
+  const end = `${resources.size > 1 ? ` and ${resources.size - 1} more` : ""}${SKU_ID_SEPARATOR}${id}`;
+  // `clip` keeps up to its limit and adds one character, the ellipsis.
+  return `${start}${clip(costliest.name, LABEL_MAX - start.length - end.length - 1)}${end}`;
+}
+
+/**
+ * A SKU label's two parts, which the trend chart shows apart: the name, as its title, and the SKU
+ * id, as secondary text. Null for any other metric, and for a SKU label with no name ("Daily spend
+ * on SKU 1-DO-DROP-0109", also what a stored day says until a sync stores it again), whose title
+ * already shows the id. Only `skuSpendLabel` writes these labels, and it puts the separator and
+ * the SKU id after the name, so the last separator is its own even when a description holds one.
+ */
+export function skuLabelParts(metricKey: string, label: string): Readonly<{ name: string; sku: string }> | null {
+  if (!metricKey.startsWith(SKU_METRIC_PREFIX)) return null;
+  const at = label.lastIndexOf(SKU_ID_SEPARATOR);
+  if (at <= 0) return null;
+  const sku = label.slice(at + SKU_ID_SEPARATOR.length);
+  return sku === "" ? null : { name: label.slice(0, at), sku };
+}
+
 /**
  * One estimated spend metric per SKU for one UTC day of Billing Insights, largest first and capped
  * at MAX_SKU_METRICS. Estimated, because DigitalOcean says these figures are estimates until the
  * invoice is final (decided on #116). A SKU whose day nets below zero (a credit) has no metric.
- * `totals` holds the exact sum per SKU for that day.
+ * `points` are the day's data points, one per resource a SKU billed: a SKU's amount is their exact
+ * sum, and its label names the resources (`skuSpendLabel`).
  */
 export function skuSpendMetrics(
-  totals: ReadonlyMap<string, Decimal>,
+  points: readonly SkuPoint[],
   day: Date,
   externalAccountId: string,
   retrievedAt: Date,
 ): AdapterMetric[] {
   const endpoint = ENDPOINTS.insights;
-  const byKey = new Map<string, { sku: string; amounts: Decimal[] }>();
-  for (const [sku, amount] of totals) {
-    const key = skuMetricKey(sku);
+  const byKey = new Map<string, { sku: string; amounts: Decimal[]; resources: Map<string, Decimal[]> }>();
+  for (const point of points) {
+    const key = skuMetricKey(point.sku);
     if (key === undefined) continue;
-    const entry = byKey.get(key) ?? { sku, amounts: [] };
-    entry.amounts.push(amount);
+    const entry = byKey.get(key) ?? { sku: point.sku, amounts: [], resources: new Map<string, Decimal[]>() };
     byKey.set(key, entry);
+    entry.amounts.push(point.total_amount);
+    const name = resourceName(point);
+    if (name === undefined) continue;
+    const spent = entry.resources.get(name);
+    if (spent === undefined) entry.resources.set(name, [point.total_amount]);
+    else spent.push(point.total_amount);
   }
   const start = new Date(startOfUtcDay(day.getTime()));
   return [...byKey.entries()]
-    .map(([metricKey, { sku, amounts }]) => ({ metricKey, sku, amountMinor: minorUnits(addDecimals(amounts), endpoint) }))
+    .map(([metricKey, { sku, amounts, resources }]) => ({ metricKey, sku, resources, amountMinor: minorUnits(addDecimals(amounts), endpoint) }))
     .filter(({ amountMinor }) => amountMinor >= 0)
     .sort((a, b) => b.amountMinor - a.amountMinor || a.metricKey.localeCompare(b.metricKey))
     .slice(0, MAX_SKU_METRICS)
-    .map(({ metricKey, sku, amountMinor }) => ({
+    .map(({ metricKey, sku, resources, amountMinor }) => ({
       kind: "estimated_spend",
       metricKey,
-      label: `Daily spend on SKU ${clip(sku, SKU_LABEL_MAX)}`,
+      label: skuSpendLabel(sku, resources, endpoint),
       amountMinor,
       currency: CURRENCY,
       timeframe: { type: "period", start, end: new Date(start.getTime() + DAY_MS) },
@@ -640,20 +699,16 @@ export function skuSpendMetrics(
     }));
 }
 
-/** Each UTC day present in the data points, keyed by its start, with that day's exact total per SKU. */
-function totalsByDay(points: readonly InsightsDataPoint[]): Map<number, Map<string, Decimal>> {
-  const amounts = new Map<number, Map<string, Decimal[]>>();
+/** The data points of each UTC day present, keyed by the day's start. */
+function pointsByDay(points: readonly InsightsDataPoint[]): Map<number, InsightsDataPoint[]> {
+  const days = new Map<number, InsightsDataPoint[]>();
   for (const point of points) {
     const day = Date.parse(`${point.start_date}T00:00:00Z`);
-    const skus = amounts.get(day) ?? new Map<string, Decimal[]>();
-    amounts.set(day, skus);
-    const list = skus.get(point.sku);
-    if (list === undefined) skus.set(point.sku, [point.total_amount]);
-    else list.push(point.total_amount);
+    const list = days.get(day);
+    if (list === undefined) days.set(day, [point]);
+    else list.push(point);
   }
-  return new Map(
-    [...amounts].map(([day, skus]) => [day, new Map([...skus].map(([sku, list]) => [sku, addDecimals(list)] as const))] as const),
-  );
+  return days;
 }
 
 function isoDay(ms: number): string {
@@ -773,25 +828,26 @@ async function syncInsights(
     past?.newestComplete === true
       ? past.points.filter((point) => Date.parse(`${point.start_date}T00:00:00Z`) >= liveStart)
       : (await readInsights(ctx, credential, urn, liveStart, end)).points;
-  const latest = [...totalsByDay(live)].reduce<readonly [number, Map<string, Decimal>] | undefined>(
+  const latest = [...pointsByDay(live)].reduce<readonly [number, InsightsDataPoint[]] | undefined>(
     (found, entry) => (found === undefined || entry[0] > found[0] ? entry : found),
     undefined,
   );
   const metrics: AdapterMetric[] = [];
   if (latest !== undefined) {
-    const [day, totals] = latest;
-    metrics.push(...skuSpendMetrics(totals, new Date(day), externalAccountId, now));
-    if (metrics.length < totals.size) {
-      ctx.logger.warn("digitalocean.insights.skus_skipped", { skus: totals.size, kept: metrics.length, maxSkus: MAX_SKU_METRICS });
+    const [day, points] = latest;
+    metrics.push(...skuSpendMetrics(points, new Date(day), externalAccountId, now));
+    const skus = new Set(points.map((point) => point.sku)).size;
+    if (metrics.length < skus) {
+      ctx.logger.warn("digitalocean.insights.skus_skipped", { skus, kept: metrics.length, maxSkus: MAX_SKU_METRICS });
     }
   }
   if (past === undefined) return metrics;
 
   let cappedDays = 0;
-  for (const [day, totals] of totalsByDay(past.points)) {
+  for (const [day, points] of pointsByDay(past.points)) {
     if (latest !== undefined && day >= latest[0]) continue;
-    const daily = skuSpendMetrics(totals, new Date(day), externalAccountId, now);
-    if (daily.length < totals.size) cappedDays += 1;
+    const daily = skuSpendMetrics(points, new Date(day), externalAccountId, now);
+    if (daily.length < new Set(points.map((point) => point.sku)).size) cappedDays += 1;
     for (const metric of daily) metrics.push({ ...metric, forDate: isoDay(day + DAY_MS) });
   }
   if (cappedDays > 0) ctx.logger.warn("digitalocean.insights.backfill_skus_skipped", { days: cappedDays, maxSkus: MAX_SKU_METRICS });

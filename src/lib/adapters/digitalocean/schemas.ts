@@ -101,7 +101,13 @@ export const InvoiceItemsSchema = z.object({
   links: LinksSchema,
 });
 
-/** `GET /v2/billing/{account_urn}/insights/{start_date}/{end_date}`. */
+/**
+ * `GET /v2/billing/{account_urn}/insights/{start_date}/{end_date}`. `description` is the billed
+ * resource "as shown on an invoice item" (`droplet name (c-2-4GiB)`), and `group_description` the
+ * invoice item group it belongs to (a Kubernetes cluster's name), blank outside a group (OpenAPI,
+ * billing/models/billing_data_point.yml). Both only name the SKU, so a missing one reads as blank
+ * instead of failing the read.
+ */
 export const InsightsSchema = z.object({
   data_points: z.array(
     z.object({
@@ -109,6 +115,8 @@ export const InsightsSchema = z.object({
       start_date: z.iso.date(),
       total_amount: DecimalStringSchema,
       sku: z.string().min(1),
+      description: z.string().nullish(),
+      group_description: z.string().nullish(),
     }),
   ),
   total_pages: z.int().nonnegative(),
