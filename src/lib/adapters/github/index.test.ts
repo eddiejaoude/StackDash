@@ -41,7 +41,7 @@ import starHistory from "./fixtures/stargazers-history.json";
 // with synthetic ids and people.
 import repositoryEvents from "./fixtures/repository-events.json";
 import userInstallations from "./fixtures/user-installations.json";
-import userMemberships from "./fixtures/user-memberships-orgs.json";
+import orgMembership from "./fixtures/user-org-membership.json";
 import userToken from "./fixtures/user-token.json";
 import authenticatedUser from "./fixtures/user.json";
 // Webhook bodies: GitHub's documented example payloads (docs.github.com, "Webhook events and
@@ -109,7 +109,7 @@ function orgRoutes(): Routes {
     "POST github.com/login/oauth/access_token": json(userToken),
     [`GET ${api("/user/installations")}`]: json(userInstallations),
     // The authorizing user is example-user (the personal account below) and an active owner of example-org.
-    [`GET ${api("/user/memberships/orgs")}`]: json(userMemberships),
+    [`GET ${api("/user/memberships/orgs/example-org")}`]: json(orgMembership),
     [`GET ${api("/user")}`]: json(authenticatedUser),
     [`DELETE ${api(`/applications/${CLIENT_ID}/token`)}`]: () => new Response(null, { status: 204 }),
   };
@@ -227,6 +227,7 @@ describe("githubAdapter descriptor", () => {
     expect(githubAdapter.permissions.map((permission) => [permission.scope, permission.access])).toEqual([
       ["metadata:read", "read"],
       ["organization_administration:read", "read"],
+      ["members:read", "read"],
       ["plan:read", "read"],
       ["pull_requests:read", "read"],
       ["issues:read", "read"],
@@ -235,7 +236,8 @@ describe("githubAdapter descriptor", () => {
     expect(descriptionOf("metadata:read")).toMatch(/published releases from each repository's event feed/);
     expect(descriptionOf("pull_requests:read")).toMatch(/keeps only the number/);
     expect(descriptionOf("issues:read")).toMatch(/keeps only the number/);
-    // The activity permissions are optional: a grant without them is not missing anything at connect.
+    // The activity permissions are optional, and Members read serves only the owner check while
+    // connecting: a grant without them is not missing anything.
     expect(githubAdapter.detectMissingPermissions({ scopes: ["metadata:read", "organization_administration:read"] })).toEqual([]);
   });
 });
@@ -329,6 +331,9 @@ describe("exchangeCode", () => {
     expect(callsTo("GET", api("/user/installations"))[0]?.headers.get("authorization")).toBe(
       `Bearer ${userToken.access_token}`,
     );
+    expect(callsTo("GET", api("/user/memberships/orgs/example-org"))[0]?.headers.get("authorization")).toBe(
+      `Bearer ${userToken.access_token}`,
+    );
 
     const [revokeCall] = callsTo("DELETE", api(`/applications/${CLIENT_ID}/token`));
     expect(revokeCall?.headers.get("authorization")).toBe(
@@ -417,45 +422,50 @@ describe("exchangeCode", () => {
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(AuthRevokedError);
   });
 
-  // Shaped like GitHub's "List organization memberships for the authenticated user" example: one of
-  // the authorizing user's own memberships, in the organization with `organizationId`.
-  function membershipIn(organizationId: number, state: string, role: string) {
-    const [membership] = userMemberships;
-    if (membership === undefined) throw new Error("The memberships fixture holds no membership.");
-    return { ...membership, state, role, organization: { ...membership.organization, id: organizationId } };
-  }
-  const ORGANIZATION_ID = Number(ACCOUNT_ID);
-  const otherOrganizations = (count: number) =>
-    Array.from({ length: count }, (_, index) => membershipIn(8000000 + index, "active", "admin"));
+  // Shaped like GitHub's "Get an organization membership for the authenticated user" example: its
+  // answer for example-org, naming the organization by `organizationId`.
+  const membership = (state: string, role: string, organizationId = Number(ACCOUNT_ID)) => ({
+    ...orgMembership,
+    state,
+    role,
+    organization: { ...orgMembership.organization, id: organizationId },
+  });
+  const membershipAnswer = (answer: Handler): Routes => ({ [`GET ${api("/user/memberships/orgs/example-org")}`]: answer });
 
-  it.each<{ name: string; memberships: unknown[] }>([
-    { name: "a member", memberships: [membershipIn(ORGANIZATION_ID, "active", "member")] },
-    { name: "a billing manager", memberships: [membershipIn(ORGANIZATION_ID, "active", "billing_manager")] },
-    { name: "a pending owner invitation", memberships: [membershipIn(ORGANIZATION_ID, "pending", "admin")] },
-    // An outside collaborator reaches the installation through a repository and has no membership.
-    { name: "an outside collaborator who owns another organization", memberships: otherOrganizations(1) },
-    { name: "an outside collaborator in no organization", memberships: [] },
-    { name: "a role GitHub adds later", memberships: [membershipIn(ORGANIZATION_ID, "active", "moderator")] },
-  ])("refuses an organization installation to $name (boundary: not an active owner)", async ({ memberships }) => {
-    const { ctx } = harness({ [`GET ${api("/user/memberships/orgs")}`]: json(memberships) });
+  it.each<{ name: string; answer: Handler }>([
+    { name: "a member", answer: json(membership("active", "member")) },
+    { name: "a billing manager", answer: json(membership("active", "billing_manager")) },
+    { name: "a pending owner invitation", answer: json(membership("pending", "admin")) },
+    { name: "a role GitHub adds later", answer: json(membership("active", "moderator")) },
+    // GitHub answers 404 to a user "not affiliated with the organization": an outside collaborator
+    // reaches the installation through a repository and has no membership.
+    { name: "an outside collaborator", answer: json({ message: "Not Found" }, { status: 404 }) },
+    // The login is asked and the id decides: an owner's answer about another organization does not count.
+    { name: "the owner of an organization with another id", answer: json(membership("active", "admin", 8000000)) },
+  ])("refuses an organization installation to $name (boundary: not an active owner)", async ({ answer }) => {
+    const { ctx } = harness(membershipAnswer(answer));
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
   });
 
-  it("finds the owner's membership on a later page (boundary: pagination)", async () => {
-    const { ctx, callsTo } = harness({
-      [`GET ${api("/user/memberships/orgs")}`]: ({ url }) =>
-        Response.json(url.searchParams.get("page") === "1" ? otherOrganizations(100) : userMemberships),
-    });
-    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).resolves.toMatchObject({
-      metadata: { accountId: ACCOUNT_ID },
-    });
-    expect(callsTo("GET", api("/user/memberships/orgs"))).toHaveLength(2);
+  it("refuses an organization installation when GitHub forbids the membership read, and logs it (boundary: 403)", async () => {
+    // An organization that blocks the app answers 403, and so does an installation without Members read.
+    const { ctx, warnings } = harness(
+      membershipAnswer(json({ message: "Resource not accessible by integration" }, { status: 403 })),
+    );
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
+    expect(warnings).toEqual(["github.owner_check_forbidden"]);
   });
 
-  it("refuses after 10 pages of other memberships (boundary: pagination cap)", async () => {
-    const { ctx, callsTo } = harness({ [`GET ${api("/user/memberships/orgs")}`]: json(otherOrganizations(100)) });
-    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
-    expect(callsTo("GET", api("/user/memberships/orgs"))).toHaveLength(10);
+  it.each<{ name: string; answer: Handler; error: typeof RateLimitedError | typeof ProviderUnavailableError }>([
+    {
+      name: "a rate limited 403",
+      answer: json({ message: "API rate limit exceeded" }, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+      error: RateLimitedError,
+    },
+    { name: "an outage", answer: json({ message: "Server Error" }, { status: 502 }), error: ProviderUnavailableError },
+  ])("does not read $name on the membership read as a refusal", async ({ answer, error }) => {
+    const { ctx } = harness(membershipAnswer(answer));
+    await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(error);
   });
 
   it("refuses a personal installation to a GitHub user other than its account (boundary: personal mismatch)", async () => {
@@ -473,7 +483,7 @@ describe("exchangeCode", () => {
         total_count: 1,
         installations: [{ ...installation, suspended_at: "2026-10-01T00:00:00Z" }],
       }),
-      [`GET ${api("/user/memberships/orgs")}`]: json([membershipIn(ORGANIZATION_ID, "active", "member")]),
+      ...membershipAnswer(json(membership("active", "member"))),
     });
     await expect(githubAdapter.exchangeCode(exchangeInput, ctx)).rejects.toBeInstanceOf(InstallationOwnerRequiredError);
   });

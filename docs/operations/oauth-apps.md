@@ -20,7 +20,7 @@ All variables below are server only: never give them a `NEXT_PUBLIC_` prefix. Se
 | App | Register at | Callback | Permissions (all read-only except where noted) | Variables |
 |---|---|---|---|---|
 | GitHub OAuth app (sign-in) | GitHub, Settings, Developer settings, OAuth Apps | `https://<project-ref>.supabase.co/auth/v1/callback` | `read:user user:email` (requested by the sign-in page) | Entered in Supabase Auth, not in the app |
-| GitHub App | GitHub, Settings, Developer settings, GitHub Apps | `<SITE_URL>/api/connections/github/callback` (callback and setup URL); webhook `<SITE_URL>/api/webhooks/github` | Metadata read, Issues read, Pull requests read, Organization Administration read, Account Plan read | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET` |
+| GitHub App | GitHub, Settings, Developer settings, GitHub Apps | `<SITE_URL>/api/connections/github/callback` (callback and setup URL); webhook `<SITE_URL>/api/webhooks/github` | Metadata read, Issues read, Pull requests read, Organization Administration read, Organization Members read, Account Plan read | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET` |
 | Vercel Integration | Vercel, Integrations Console | `<SITE_URL>/api/connections/vercel/callback` | `billing`, `deployment`, `team` at Read | `VERCEL_CLIENT_ID`, `VERCEL_CLIENT_SECRET`, `VERCEL_INTEGRATION_SLUG` |
 | Stripe App | Stripe CLI (`stripe apps`) and Dashboard | `<SITE_URL>/api/connections/stripe/callback` | `event_read`, `charge_read`, `customer_read`, `subscription_read`, `balance_read` | `STRIPE_APP_CLIENT_ID`, `STRIPE_APP_SECRET_KEY`, `STRIPE_APP_TEST_SECRET_KEY` (optional), `STRIPE_WEBHOOK_SECRET` (optional), `STRIPE_WEBHOOK_TEST_SECRET` (optional) |
 | Supabase OAuth app | Supabase, organization settings, OAuth Apps | `<SITE_URL>/api/connections/supabase/callback` | `organizations:read`, `projects:read`, `analytics:read` | `SUPABASE_OAUTH_CLIENT_ID`, `SUPABASE_OAUTH_CLIENT_SECRET` |
@@ -57,13 +57,15 @@ Settings that must match the code:
 - **Request user authorization (OAuth) during installation**: unchecked (it disables the setup URL; StackDash runs the user authorization itself, with PKCE).
 - **Expire user authorization tokens**: checked. **Enable Device Flow**: unchecked.
 - **Webhook**: **Active** checked. **Webhook URL**: `<SITE_URL>/api/webhooks/github`. **Webhook secret**: a long random value, also set as `GITHUB_APP_WEBHOOK_SECRET`. An instance GitHub cannot reach (local development) leaves it unchecked: the hourly sync still brings pull requests, issues, and releases, but single star events never arrive, and an uninstall or suspension is noticed on the next failed sync.
-- **Permissions**: Repository, Metadata: Read-only. Repository, Issues: Read-only. Repository, Pull requests: Read-only. Organization, Administration: Read-only. Account, Plan: Read-only. Everything else: No access. That includes Contents (it also reads code; releases come from the events feed instead) and Organization, Members (the check that only an account's owner connects it reads the user's own memberships, which needs no permission).
+- **Permissions**: Repository, Metadata: Read-only. Repository, Issues: Read-only. Repository, Pull requests: Read-only. Organization, Administration: Read-only. Organization, Members: Read-only (only for the check, when someone connects an organization, that they are one of its owners). Account, Plan: Read-only. Everything else: No access, Contents included (it also reads code; releases come from the events feed instead).
 - **Subscribe to events**: Issues, Pull request, Star. Leave Release unchecked: it needs Contents read. Installation and authorization events reach every GitHub App without a box.
 - **Where can this GitHub App be installed?**: **Any account** for hosted StackDash or a shared install; **Only on this account** for a single-user self-host.
 
 Variables: `GITHUB_APP_ID` (App ID), `GITHUB_APP_SLUG` (from `https://github.com/apps/<slug>`), `GITHUB_APP_CLIENT_ID` (Client ID, not the App ID), `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY` (the downloaded PEM; `\n` escapes are accepted when the host stores single-line values), and `GITHUB_APP_WEBHOOK_SECRET` (the webhook secret above). Delete the downloaded PEM file once it is stored.
 
 An app registered before webhooks: add the webhook, the two repository permissions, and the three events, then save. Each installation's owner is asked to accept the new permissions; until then its connection lists them as missing and keeps syncing billing, stars, forks, and releases.
+
+An app registered before StackDash asked for Members read: set Organization, Members to Read-only and save. Each organization installation's owner is asked to accept it; until one does, connecting or reconnecting that organization is refused as if the user were not an owner. Its existing connections keep syncing, because syncs never use it.
 
 ## Vercel Integration
 

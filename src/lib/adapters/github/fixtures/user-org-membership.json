@@ -1,0 +1,20 @@
+{
+  "url": "https://api.github.com/orgs/example-org/memberships/example-user",
+  "state": "active",
+  "role": "admin",
+  "organization_url": "https://api.github.com/orgs/example-org",
+  "direct_membership": true,
+  "enterprise_teams_providing_indirect_membership": [],
+  "organization": {
+    "login": "example-org",
+    "id": 9000001,
+    "url": "https://api.github.com/orgs/example-org",
+    "description": null
+  },
+  "user": {
+    "login": "example-user",
+    "id": 9000002,
+    "type": "User",
+    "site_admin": false
+  }
+}

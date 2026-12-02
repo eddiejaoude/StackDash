@@ -28,7 +28,7 @@ import { collectBilling, CURRENCY } from "./billing";
 import { collectRepositories, CursorSchema, eventTypes, POLL_INTERVAL_SECONDS, starMetricNames, type Cursor } from "./repositories";
 import {
   AuthenticatedUserSchema,
-  OrgMembershipsSchema,
+  OrgMembershipSchema,
   TokenResponseSchema,
   UserInstallationsPageSchema,
   type Installation,
@@ -59,10 +59,9 @@ import { githubWebhooks } from "./webhooks";
 
 const OAUTH_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 const OAUTH_TOKEN_URL = "https://github.com/login/oauth/access_token";
-const VERIFICATION_PAGE_SIZE = 100;
-// Bounded verification: at most 1,000 installations, and then at most 1,000 organization
-// memberships, are searched for the callback's installation and its account.
-const MAX_VERIFICATION_PAGES = 10;
+const INSTALLATIONS_PAGE_SIZE = 100;
+// Bounded verification: at most 1,000 installations are searched for the callback's id.
+const MAX_INSTALLATION_PAGES = 10;
 
 // GitHub App permissions configured on the app registration, as `<permission>:<level>`. GitHub
 // Apps have no OAuth scopes, so nothing is sent on the authorize URL; the grant's `scopes` hold the
@@ -70,6 +69,7 @@ const MAX_VERIFICATION_PAGES = 10;
 const appPermissions = {
   metadata: "metadata:read",
   organizationAdministration: "organization_administration:read",
+  organizationMembers: "members:read",
   plan: "plan:read",
   pullRequests: "pull_requests:read",
   issues: "issues:read",
@@ -149,39 +149,41 @@ async function findUserInstallation(
   installationId: string,
 ): Promise<Installation | undefined> {
   let seen = 0;
-  for (let page = 1; page <= MAX_VERIFICATION_PAGES; page += 1) {
+  for (let page = 1; page <= MAX_INSTALLATION_PAGES; page += 1) {
     const response = await getJson(ctx, "/user/installations", userToken, UserInstallationsPageSchema, {
-      per_page: String(VERIFICATION_PAGE_SIZE),
+      per_page: String(INSTALLATIONS_PAGE_SIZE),
       page: String(page),
     });
     const match = response.installations.find((installation) => String(installation.id) === installationId);
     if (match !== undefined) return match;
     seen += response.installations.length;
-    if (response.installations.length < VERIFICATION_PAGE_SIZE || seen >= response.total_count) return undefined;
+    if (response.installations.length < INSTALLATIONS_PAGE_SIZE || seen >= response.total_count) return undefined;
   }
   return undefined;
 }
 
 /**
- * `GET /user/memberships/orgs`, paginated and bounded: the authorizing user's own membership in one
- * organization, matched by id because a login can be renamed. The list needs no app permission;
- * `GET /user/memberships/orgs/{org}` needs Members read, which the app does not request.
+ * `GET /user/memberships/orgs/{org}` with the user token: the authorizing user's own membership in
+ * one organization. It needs Organization Members read. GitHub answers `404` when the user "is not
+ * affiliated with the organization" and `403` when the organization blocks the app; neither is a
+ * membership, so both return undefined and the owner check fails closed. A `403` is logged, because
+ * it can also mean the installation has not accepted Members read, which refuses its owners too.
  */
 async function findOrganizationMembership(
   ctx: OAuthContext,
   userToken: Secret,
-  organizationId: number,
+  organizationLogin: string,
 ): Promise<OrgMembership | undefined> {
-  for (let page = 1; page <= MAX_VERIFICATION_PAGES; page += 1) {
-    const memberships = await getJson(ctx, "/user/memberships/orgs", userToken, OrgMembershipsSchema, {
-      per_page: String(VERIFICATION_PAGE_SIZE),
-      page: String(page),
-    });
-    const match = memberships.find((membership) => membership.organization.id === organizationId);
-    if (match !== undefined) return match;
-    if (memberships.length < VERIFICATION_PAGE_SIZE) return undefined;
+  try {
+    return await getJson(ctx, `/user/memberships/orgs/${encodeURIComponent(organizationLogin)}`, userToken, OrgMembershipSchema);
+  } catch (error) {
+    if (error instanceof InvalidResponseError && error.status === 404) return undefined;
+    if (error instanceof PermissionMissingError && error.status === 403) {
+      ctx.logger.warn("github.owner_check_forbidden", { status: error.status });
+      return undefined;
+    }
+    throw error;
   }
-  return undefined;
 }
 
 /**
@@ -194,8 +196,9 @@ async function findOrganizationMembership(
 async function assertOwnsAccount(ctx: OAuthContext, userToken: Secret, installation: Installation): Promise<void> {
   const { account } = installation;
   if (account.type === "Organization") {
-    const membership = await findOrganizationMembership(ctx, userToken, account.id);
-    if (membership?.state === "active" && membership.role === "admin") return;
+    const membership = await findOrganizationMembership(ctx, userToken, account.login);
+    // Asked by login, matched by id: the answer must be about this organization, whatever the login names now.
+    if (membership?.organization.id === account.id && membership.state === "active" && membership.role === "admin") return;
   } else {
     const user = await getJson(ctx, "/user", userToken, AuthenticatedUserSchema);
     if (user.id === account.id) return;
@@ -375,6 +378,12 @@ export const githubAdapter: ProviderAdapter = {
       access: "read",
       description:
         "Organization administration: billing usage for Actions, Copilot, and other metered products. It can also read organization settings, runners, and Copilot seat assignments; StackDash reads only billing. Needs an organization owner to install.",
+    },
+    {
+      scope: appPermissions.organizationMembers,
+      access: "read",
+      description:
+        "Organization members: whether you are an owner of the organization you connect, checked once while you connect it. It can also read the organization's members, teams, and outside collaborators; StackDash reads only your own membership, and its syncs never use this permission.",
     },
     {
       scope: appPermissions.plan,
