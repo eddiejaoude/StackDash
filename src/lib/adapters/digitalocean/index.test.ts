@@ -3,7 +3,7 @@ import { findAnomalies } from "@/lib/alerts/anomaly";
 import { toSnapshotRow } from "@/lib/jobs/ingest";
 import { parseDecimal } from "@/lib/money";
 import { backfillFrom } from "../backfill";
-import { AuthRevokedError, InvalidResponseError, PermissionMissingError } from "../errors";
+import { AccountNotCoveredError, AuthRevokedError, InvalidResponseError, PermissionMissingError } from "../errors";
 import { validateAdapterEvents, type ActivityEvent } from "../events";
 import { checkSyncResult, dashboardSpendAfterSync } from "../harness";
 import { validateAdapterMetrics, type AdapterMetric } from "../metrics";
@@ -683,11 +683,17 @@ describe("sync", () => {
     await expect(digitaloceanAdapter.sync(syncInput, makeCtx(api.fetch).ctx)).rejects.toBeInstanceOf(AuthRevokedError);
   });
 
-  it("refuses an external account the grant does not cover, before any request", async () => {
+  it.each([
+    { name: "another team than the grant's", externalAccountId: "22222222-0000-4000-8000-000000000000" },
+    { name: "the grant's team in another letter case", externalAccountId: TEAM.toUpperCase() },
+    { name: "an empty account id", externalAccountId: "" },
+  ])("refuses $name as not covered, before any request (#820, boundary: another account)", async ({ externalAccountId }) => {
     const api = fakeDigitalOcean();
-    await expect(
-      digitaloceanAdapter.sync({ credential, externalAccountId: "22222222-0000-4000-8000-000000000000" }, makeCtx(api.fetch).ctx),
-    ).rejects.toThrow(/does not cover/);
+
+    const error = await digitaloceanAdapter.sync({ credential, externalAccountId }, makeCtx(api.fetch).ctx).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AccountNotCoveredError);
+    expect(error).toMatchObject({ code: "account_not_covered" });
     expect(api.calls).toHaveLength(0);
   });
 
