@@ -22,7 +22,8 @@ import {
 
 // No currency field is returned; USD is the page's inference from GitHub's billing docs.
 export const CURRENCY = "USD";
-// Late usage for the previous month is still picked up during the first days of a new month.
+// Late usage for the previous month is still picked up during the first days of a new month, and
+// stated on that month's last day (`collectBilling`).
 const PREVIOUS_MONTH_GRACE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_SLUG_LENGTH = 40;
@@ -84,6 +85,11 @@ function monthTimeframe({ year, month }: Month): Timeframe {
     start: new Date(Date.UTC(year, month - 1, 1)),
     end: new Date(Date.UTC(year, month, 1)),
   };
+}
+
+/** The UTC date (`YYYY-MM-DD`) of `month`'s last day. */
+function lastDayOf({ year, month }: Month): string {
+  return new Date(Date.UTC(year, month, 1) - DAY_MS).toISOString().slice(0, 10);
 }
 
 /** Lowercase key segment: `Actions Linux` and `actions_linux` both become `actions_linux`. */
@@ -180,7 +186,7 @@ class MetricCollector {
    * Rounds each group's exact sum once. Credits and adjustments are netted into the total. Returns
    * the keys it stated: a group whose net is a credit is logged and left out.
    */
-  spend(groups: Map<string, Group>, endpoint: Endpoint, timeframe: Timeframe, reading: Reading = { retrievedAt: this.ctx.now() }): string[] {
+  spend(groups: Map<string, Group>, endpoint: Endpoint, timeframe: Timeframe, reading: Reading): string[] {
     const stated: string[] = [];
     for (const [metricKey, group] of groups) {
       const amountMinor = toMinorUnits(addDecimals(group.values), CURRENCY);
@@ -206,7 +212,7 @@ class MetricCollector {
     return stated;
   }
 
-  usage(groups: Map<string, Group & { unit: string }>, endpoint: Endpoint, timeframe: Timeframe, reading: Reading = { retrievedAt: this.ctx.now() }): void {
+  usage(groups: Map<string, Group & { unit: string }>, endpoint: Endpoint, timeframe: Timeframe, reading: Reading): void {
     for (const [metricKey, group] of groups) {
       const total = addDecimals(group.values);
       const value = Number(`${total.coefficient}e-${total.scale}`);
@@ -244,7 +250,7 @@ function isCopilot(product: string): boolean {
 }
 
 /**
- * The month to date per product, read at `retrievedAt`, for each product key `include` accepts.
+ * The month's total per product, read as `reading` says, for each product key `include` accepts.
  * Returns the keys it stated.
  */
 function collectProductTotals(
@@ -252,7 +258,7 @@ function collectProductTotals(
   items: readonly AggregatedUsageItem[],
   endpoint: Endpoint,
   month: Month,
-  retrievedAt: Date,
+  reading: Reading,
   include: (metricKey: string) => boolean,
 ): ReadonlySet<string> {
   const spend = new Map<string, Group>();
@@ -261,11 +267,11 @@ function collectProductTotals(
     const name = billingMetricNames.spend(item.product);
     if (include(name.metricKey)) addTo(spend, name.metricKey, name.label, item.netAmount);
   }
-  return new Set(collector.spend(spend, endpoint, monthTimeframe(month), { retrievedAt }));
+  return new Set(collector.spend(spend, endpoint, monthTimeframe(month), reading));
 }
 
-/** The month's spend per SKU and its usage per product and unit, all read at `retrievedAt`. */
-function collectBreakdowns(collector: MetricCollector, items: readonly AggregatedUsageItem[], endpoint: Endpoint, month: Month, retrievedAt: Date): void {
+/** The month's spend per SKU and its usage per product and unit, all read as `reading` says. */
+function collectBreakdowns(collector: MetricCollector, items: readonly AggregatedUsageItem[], endpoint: Endpoint, month: Month, reading: Reading): void {
   const spend = new Map<string, Group>();
   const usage = new Map<string, Group & { unit: string }>();
   for (const item of items) {
@@ -275,8 +281,8 @@ function collectBreakdowns(collector: MetricCollector, items: readonly Aggregate
     addTo(spend, skuName.metricKey, skuName.label, item.netAmount);
     addUsageTo(usage, usageName.metricKey, usageName.label, usageName.unit, item.grossQuantity);
   }
-  collector.spend(spend, endpoint, monthTimeframe(month), { retrievedAt });
-  collector.usage(usage, endpoint, monthTimeframe(month), { retrievedAt });
+  collector.spend(spend, endpoint, monthTimeframe(month), reading);
+  collector.usage(usage, endpoint, monthTimeframe(month), reading);
 }
 
 /**
@@ -368,10 +374,8 @@ function pastDayName(product: string): MetricName {
  * this month can leave it out. A day before this month that Copilot billed would be stored with
  * every product but Copilot, and a comparison with it would move by Copilot's spend alone. So when
  * a Copilot `/usage` line item with a net amount falls from `backfillFrom` to the end of last
- * month, no past day is stated, and the account compares once its own syncs reach back far
+ * month, no daily amount is stated, and the account compares once its own syncs reach back far
  * enough, as before past days.
- *
- * Returns the product keys that got at least one daily amount.
  */
 function collectPastDays(
   collector: MetricCollector,
@@ -381,14 +385,14 @@ function collectPastDays(
   summaryEndpoint: Endpoint,
   backfillFrom: string,
   monthToDate: MonthToDate,
-): ReadonlySet<string> {
+): void {
   const monthStart = `${monthPrefix(monthToDate.month)}-01`;
   const billedCopilotBefore = usageMonths.some(({ items }) =>
     items.some((item) => isCopilot(item.product) && item.date >= backfillFrom && item.date < monthStart && item.netAmount.coefficient !== 0n),
   );
   if (billedCopilotBefore) {
     logger.warn("github.billing.past_days_skipped_for_copilot", { backfillFrom });
-    return new Set();
+    return;
   }
   const { retrievedAt } = monthToDate;
   const readOn = retrievedAt.toISOString().slice(0, 10);
@@ -425,7 +429,6 @@ function collectPastDays(
   for (const metricKey of withoutTotal) logger.warn("github.billing.past_days_without_month_to_date", { metricKey });
 
   const answered = new Set(usageMonths.map(({ month }) => monthPrefix(month)));
-  const withDays = new Set<string>();
   const endMs = Date.parse(`${readOn}T00:00:00Z`);
   for (let startMs = Date.parse(`${backfillFrom}T00:00:00Z`); startMs < endMs; startMs += DAY_MS) {
     const date = new Date(startMs).toISOString().slice(0, 10);
@@ -434,13 +437,12 @@ function collectPastDays(
     const groups = new Map<string, Group>();
     for (const [metricKey, label] of dayLabels) groups.set(metricKey, billed?.get(metricKey) ?? { label, values: [] });
     const timeframe: Timeframe = { type: "period", start: new Date(startMs), end: new Date(startMs + DAY_MS) };
-    for (const key of collector.spend(groups, usageEndpoint, timeframe, { retrievedAt, forDate: date })) withDays.add(key);
+    collector.spend(groups, usageEndpoint, timeframe, { retrievedAt, forDate: date });
   }
   collector.spend(zero, summaryEndpoint, monthTimeframe(monthToDate.month), { retrievedAt });
-  return withDays;
 }
 
-function collectCopilot(collector: MetricCollector, items: readonly AggregatedUsageItem[], endpoint: Endpoint, month: Month): void {
+function collectCopilot(collector: MetricCollector, items: readonly AggregatedUsageItem[], endpoint: Endpoint, month: Month, reading: Reading): void {
   const spend = new Map<string, Group>();
   const usage = new Map<string, Group & { unit: string }>();
   for (const item of items) {
@@ -449,8 +451,8 @@ function collectCopilot(collector: MetricCollector, items: readonly AggregatedUs
     addTo(spend, spendName.metricKey, spendName.label, item.netAmount);
     addUsageTo(usage, usageName.metricKey, usageName.label, usageName.unit, item.grossQuantity);
   }
-  collector.spend(spend, endpoint, monthTimeframe(month));
-  collector.usage(usage, endpoint, monthTimeframe(month));
+  collector.spend(spend, endpoint, monthTimeframe(month), reading);
+  collector.usage(usage, endpoint, monthTimeframe(month), reading);
 }
 
 /**
@@ -489,6 +491,12 @@ async function optional<T>(
  * (`SyncInput.backfillFrom`): `/usage` is then also read for every month back to the one it falls
  * in, each month once, and `collectPastDays` states the days before today from it. The summary,
  * AI credit, and premium request reads cover the months `monthsToSync` gives either way.
+ *
+ * The previous month, read again in a month's first 3 days for late usage, has ended, so what a
+ * sync reads for it is its final reading: each of its summary and Copilot metrics is a finished
+ * month, stated on the month's last day (docs/adapters.md, "Past days on the first sync"). It
+ * never shares a key and a day with this month's readings, of which storage would keep one, and
+ * it replaces the row of that day the month's last sync stored, so late usage reaches the month.
  */
 export async function collectBilling(ctx: OAuthContext, target: BillingTarget, backfillFrom?: string): Promise<BillingResult> {
   const endpoints = endpointsFor(target);
@@ -509,23 +517,25 @@ export async function collectBilling(ctx: OAuthContext, target: BillingTarget, b
   const months = backfillFrom === undefined ? synced : monthsFrom(backfillFrom, now);
   const usageMonths: UsageMonth[] = [];
   let monthToDate: MonthToDate | undefined;
-  // A first sync's previous month (its first 3 days): its product totals wait for `collectPastDays`,
-  // and `at` is where in the metrics a usual sync states them.
-  let previousMonth: (Summary & Readonly<{ at: number }>) | undefined;
+  // The previous month's summary (a month's first 3 days): its product totals are stated once a
+  // first sync's daily amounts are known, below.
+  let previousMonth: Readonly<{ month: Month; items: readonly AggregatedUsageItem[]; reading: Reading }> | undefined;
   for (const month of months) {
     const isSynced = synced.some((other) => other.year === month.year && other.month === month.month);
+    const isCurrent = month.year === now.getUTCFullYear() && month.month === now.getUTCMonth() + 1;
+    // A reading of the previous month is a finished month, stated on the month's last day.
+    const readingAt = (retrievedAt: Date): Reading => (isCurrent ? { retrievedAt } : { retrievedAt, forDate: lastDayOf(month) });
     if (isSynced) {
-      const isCurrent = month.year === now.getUTCFullYear() && month.month === now.getUTCMonth() + 1;
       const summary = await read(endpoints.summary, AggregatedUsageSchema, month);
       if (summary.ok) {
-        const retrievedAt = ctx.now();
+        const reading = readingAt(ctx.now());
         const { usageItems } = summary.value;
-        collectBreakdowns(collector, usageItems, endpoints.summary, month, retrievedAt);
-        if (isCurrent || backfillFrom === undefined) {
-          const stated = collectProductTotals(collector, usageItems, endpoints.summary, month, retrievedAt, () => true);
-          if (isCurrent) monthToDate = { month, items: usageItems, retrievedAt, stated };
+        collectBreakdowns(collector, usageItems, endpoints.summary, month, reading);
+        if (isCurrent) {
+          const stated = collectProductTotals(collector, usageItems, endpoints.summary, month, reading, () => true);
+          monthToDate = { month, items: usageItems, retrievedAt: reading.retrievedAt, stated };
         } else {
-          previousMonth = { month, items: usageItems, retrievedAt, at: collector.metrics.length };
+          previousMonth = { month, items: usageItems, reading };
         }
       } else {
         partialErrors.set(endpoints.summary.template, summary.error);
@@ -554,12 +564,12 @@ export async function collectBilling(ctx: OAuthContext, target: BillingTarget, b
     // for earlier months and for accounts that still have premium request rows.
     const aiCredit = await read(endpoints.aiCredit, AggregatedUsageSchema, month);
     if (aiCredit.ok && aiCredit.value.usageItems.length > 0) {
-      collectCopilot(collector, aiCredit.value.usageItems, endpoints.aiCredit, month);
+      collectCopilot(collector, aiCredit.value.usageItems, endpoints.aiCredit, month, readingAt(ctx.now()));
       continue;
     }
     const premium = await read(endpoints.premiumRequest, AggregatedUsageSchema, month);
     if (premium.ok) {
-      collectCopilot(collector, premium.value.usageItems, endpoints.premiumRequest, month);
+      collectCopilot(collector, premium.value.usageItems, endpoints.premiumRequest, month, readingAt(ctx.now()));
       if (premium.value.usageItems.length > 0) continue;
     } else {
       partialErrors.set(endpoints.premiumRequest.template, premium.error);
@@ -568,19 +578,18 @@ export async function collectBilling(ctx: OAuthContext, target: BillingTarget, b
   }
 
   // Without this month's summary there is no running total for the days to belong to.
-  const withDays =
-    backfillFrom !== undefined && monthToDate !== undefined
-      ? collectPastDays(collector, ctx.logger, usageMonths, endpoints.usage, endpoints.summary, backfillFrom, monthToDate)
-      : new Set<string>();
-  // The previous month's product totals share a key and a day with this month's, which storage
-  // keeps one of. A product's days stand in for its total, so only a product with none states it,
-  // where a usual sync does: before this month's, so this month's stays the row stored, as the
-  // last row of a key and day is (`lastPerConflictKey`, src/lib/jobs/ingest.ts).
+  if (backfillFrom !== undefined && monthToDate !== undefined) {
+    collectPastDays(collector, ctx.logger, usageMonths, endpoints.usage, endpoints.summary, backfillFrom, monthToDate);
+  }
+  // A batch holds one row per key and day. On a first sync, a product's daily amount of the
+  // previous month's last day already holds that day, so its final total is left out there. A
+  // later sync in the month's first 3 days states it, and it replaces that daily amount: the
+  // readers net the month's final reading against the daily amounts before it.
   if (previousMonth !== undefined) {
-    const { items, month, retrievedAt, at } = previousMonth;
-    const totals = new MetricCollector(ctx, target);
-    collectProductTotals(totals, items, endpoints.summary, month, retrievedAt, (metricKey) => !withDays.has(metricKey));
-    collector.metrics.splice(at, 0, ...totals.metrics);
+    const { items, month, reading } = previousMonth;
+    const lastDay = lastDayOf(month);
+    const held = new Set(collector.metrics.flatMap((metric) => (metric.forDate === lastDay ? [metric.metricKey] : [])));
+    collectProductTotals(collector, items, endpoints.summary, month, reading, (metricKey) => !held.has(metricKey));
   }
 
   return { metrics: collector.metrics, partialErrors: [...partialErrors.values()] };
