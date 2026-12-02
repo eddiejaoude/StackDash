@@ -188,7 +188,7 @@ Fields StackDash keeps (required in schema unless noted):
 | `uid` | Deployment id, `dpl_…` |
 | `name` | Project name used in the deployment URL |
 | `readyState` | `BLOCKED`, `BUILDING`, `CANCELED`, `DELETED`, `ERROR`, `INITIALIZING`, `QUEUED`, `READY` |
-| `target` (optional, nullable) | `production`, `staging`, or null (preview) |
+| `target` (optional, nullable) | `production`, `staging`, or null (preview). Sets the event's environment and target (see [Interesting timeline events](#interesting-timeline-events)) |
 | `created` | Creation time, Unix milliseconds |
 | `ready` (optional) | Ready time, Unix milliseconds |
 | `errorCode` (optional) | Failure code |
@@ -303,6 +303,15 @@ From polling and webhooks, the adapter records two event types:
 - `vercel.deployment.failed` (**Deployment failed**): a deployment reached `ERROR`. Severity is critical for production and warning otherwise, and the body carries `errorCode` when Vercel gives one.
 
 A polled event is dated to the deployment's `ready` time, or `created` when `ready` is missing; a webhook event to the delivery's `createdAt`. Both are keyed `<deployment id>:<state>`, so each is stored once.
+
+Both event types carry two attributes that figures count by, built by the same function on both paths, so a delivery and a poll of one deployment agree:
+
+| Attribute | Value |
+|---|---|
+| `environment` | `production` when `target` is `production`, otherwise `preview`: a preview, a staging deployment, or no target at all |
+| `target` | Vercel's own `target` when it is `production` or `staging`. Left out for a preview, which has none, and for any other value |
+
+Deployment events stored before StackDash recorded these have neither, and so do events an older build stores while it still serves after the upgrade or after a rollback: an event is stored once and never gains attributes later. A figure that counts production deployments counts from when the release that added them began serving.
 
 The adapter records nothing else: canceled deployments, promotion (`readySubstate`), slow builds, and new projects are not timeline events. Webhook-only and not received (see [Webhooks](#webhooks)): instant rollback (`deployment.rollback`), promotion (`deployment.promoted`), domain events.
 

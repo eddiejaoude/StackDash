@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { PROVIDER_NAMES } from "@/lib/providers";
 import type { Achievement } from "../achievements";
+import { backfillFrom } from "../backfill";
 import { InvalidResponseError, PermissionMissingError, fetchJson } from "../errors";
 import type { ActivityEvent, EventType } from "../events";
 import type { AdapterMetric } from "../metrics";
@@ -96,10 +97,14 @@ where source = 'auth_audit_logs'
   and log_attributes['auth_audit_event.action'] in ('login', 'token_refreshed')
 limit 1`;
 
+// Where every auth count comes from, for the provenance of the metrics built from them.
+const LOGS_ENDPOINT = "GET /v1/projects/{ref}/analytics/endpoints/logs";
+
 // Exported, like the allowance vocabulary and event types below, for the local simulator (#131).
 export const PRICING_SOURCE = "https://supabase.com/pricing (checked 2026-10-31)";
 
 export const DAILY_ACTIVE_USERS_METRIC_KEY = "supabase.auth.daily_active_users";
+export const LOGINS_METRIC_KEY = "supabase.auth.logins";
 
 type AllowanceSpec = Readonly<{ metricKey: string; label: string; value: number; unit: string }>;
 
@@ -601,6 +606,32 @@ function addCounts(tally: DayTally, rows: readonly z.infer<typeof ActionCountRow
   return next;
 }
 
+/**
+ * The day's logins as a reading of that whole UTC day (#155), on every plan: the count is the sum of
+ * the windows the 15 minute poll already read, so Free's hour of retention is enough. Only a
+ * complete day has one, because a partial day's count is short and would read as fewer logins
+ * rather than as missing. It is stored on the day after the day, as the sync on that day stores it;
+ * a day finished later, after a gap, says so with `forDate`, back as far as validation lets a
+ * finished day be stated (`backfillFrom`), and an older day has no reading.
+ */
+function loginsMetric(tally: DayTally, day: Window, ref: string, now: Date): AdapterMetric | undefined {
+  if (!tally.complete) return undefined;
+  const storedOn = utcDate(day.end);
+  if (storedOn < backfillFrom(now)) return undefined;
+  return {
+    kind: "usage",
+    metricKey: LOGINS_METRIC_KEY,
+    label: "Daily logins",
+    value: tally.logins,
+    unit: "logins",
+    timeframe: { type: "period", start: new Date(day.start), end: new Date(day.end) },
+    externalAccountId: ref,
+    retrievedAt: now,
+    provenance: { source: "provider_api", endpoint: LOGS_ENDPOINT },
+    ...(storedOn === utcDate(now.getTime()) ? {} : { forDate: storedOn }),
+  };
+}
+
 async function finishDay(
   tally: DayTally,
   plan: PlanFacts,
@@ -608,13 +639,13 @@ async function finishDay(
   credential: OAuthCredential,
   ref: string,
   now: Date,
-): Promise<{ event: ActivityEvent; metric?: AdapterMetric }> {
+): Promise<{ event: ActivityEvent; metrics: AdapterMetric[] }> {
   const dayStart = Date.parse(`${tally.date}T00:00:00Z`);
   const day: Window = { start: dayStart, end: dayStart + DAY_MS };
   const withinRetention = day.start >= now.getTime() - plan.auditRetentionMs;
 
   let activeUsers: number | undefined;
-  let metric: AdapterMetric | undefined;
+  const metrics: AdapterMetric[] = [];
   let unavailableReason: string | undefined;
   if (!plan.dailyActiveUsersAllowed) {
     // Distinct users do not add up across windows, and keeping ids to deduplicate them breaks the
@@ -629,7 +660,7 @@ async function finishDay(
   } else {
     const rows = await queryLogs(http, credential, ref, day, ACTIVE_USERS_SQL, ActiveUsersRowSchema);
     activeUsers = rows[0]?.active_users ?? 0;
-    metric = {
+    metrics.push({
       kind: "usage",
       metricKey: DAILY_ACTIVE_USERS_METRIC_KEY,
       label: "Daily active users",
@@ -638,9 +669,11 @@ async function finishDay(
       timeframe: { type: "period", start: new Date(day.start), end: new Date(day.end) },
       externalAccountId: ref,
       retrievedAt: now,
-      provenance: { source: "provider_api", endpoint: "GET /v1/projects/{ref}/analytics/endpoints/logs" },
-    };
+      provenance: { source: "provider_api", endpoint: LOGS_ENDPOINT },
+    });
   }
+  const logins = loginsMetric(tally, day, ref, now);
+  if (logins !== undefined) metrics.push(logins);
 
   const title =
     activeUsers === undefined
@@ -662,7 +695,7 @@ async function finishDay(
     dedupeKey: `supabase.auth.daily_summary:${ref}:${tally.date}`,
     url: projectUrl(ref),
   };
-  return metric === undefined ? { event } : { event, metric };
+  return { event, metrics };
 }
 
 function readCursor(raw: string | undefined, ctx: OAuthContext, ref: string): Cursor | undefined {
@@ -897,7 +930,7 @@ export const supabaseAdapter: ProviderAdapter = {
         // Only a gap moves past a day before its last window ran, so that day is partial.
         const finished = await finishDay({ ...tally, complete: false }, plan, http, credential, ref, now);
         events.push(finished.event);
-        if (finished.metric !== undefined) metrics.push(finished.metric);
+        metrics.push(...finished.metrics);
         tally = undefined;
       }
       if (tally === undefined) {
@@ -917,7 +950,7 @@ export const supabaseAdapter: ProviderAdapter = {
       if (window.end === dayEnd) {
         const finished = await finishDay(tally, plan, http, credential, ref, now);
         events.push(finished.event);
-        if (finished.metric !== undefined) metrics.push(finished.metric);
+        metrics.push(...finished.metrics);
         tally = undefined;
       }
     }

@@ -1023,16 +1023,18 @@ describe("simulated numbers", () => {
     expect(before).toEqual([]);
   });
 
-  it("reports Supabase plan limits and yesterday's daily active users", async () => {
+  it("reports Supabase plan limits and yesterday's daily active users and logins", async () => {
     const [metrics] = await metricsAt(simulatedAdapters.supabase, [new Date("2026-11-20T15:00:00Z")]);
     if (metrics === undefined) throw new Error("expected metrics");
     expect(metric(metrics, "supabase.plan.monthly_active_users").kind).toBe("included_allowance");
     expect(metric(metrics, "supabase.plan.audit_log_retention").kind).toBe("included_allowance");
-    expect(metric(metrics, "supabase.auth.daily_active_users").timeframe).toEqual({
-      type: "period",
-      start: new Date("2026-11-19T00:00:00Z"),
-      end: new Date("2026-11-20T00:00:00Z"),
-    });
+    for (const key of ["supabase.auth.daily_active_users", "supabase.auth.logins"]) {
+      expect(metric(metrics, key).timeframe).toEqual({
+        type: "period",
+        start: new Date("2026-11-19T00:00:00Z"),
+        end: new Date("2026-11-20T00:00:00Z"),
+      });
+    }
   });
 
   it("reports Sentry errors by outcome over the last 24 hours for each of three projects", async () => {

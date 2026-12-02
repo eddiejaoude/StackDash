@@ -50,8 +50,9 @@ import tokenTeam from "./fixtures/token-team.json";
 // - team.json: GET /v2/teams/{teamId}.
 import team from "./fixtures/team.json";
 // - deployments-page-1.json / deployments-page-2.json: GET /v7/deployments, two pages. Page 1
-//   carries creator and Git meta fields so the tests prove they are dropped; page 2 uses the
-//   documentation's string-typed timestamps.
+//   carries creator and Git meta fields so the tests prove they are dropped, and production
+//   deployments; page 2 uses the documentation's string-typed timestamps and is a preview (`target`
+//   null).
 import deploymentsPage1 from "./fixtures/deployments-page-1.json";
 import deploymentsPage2 from "./fixtures/deployments-page-2.json";
 
@@ -446,6 +447,12 @@ describe("vercelAdapter.sync", () => {
       ["vercel.deployment.failed", "dpl_3fErC2xYdDMDG1jTrHFnNZ2eUVc:ERROR"],
       ["vercel.deployment.succeeded", "dpl_5gOlD2xYdDMDG1jTrHFnNZ2eUVd:READY"],
     ]);
+    // What the boards count by (#155): the production deployments of page 1 and the preview of page 2.
+    expect(result.events.map((event) => [event.dedupeKey, event.attributes])).toEqual([
+      ["dpl_2euZBFqxYdDMDG1jTrHFnNZ2eUVa:READY", { environment: "production", target: "production" }],
+      ["dpl_3fErC2xYdDMDG1jTrHFnNZ2eUVc:ERROR", { environment: "production", target: "production" }],
+      ["dpl_5gOlD2xYdDMDG1jTrHFnNZ2eUVd:READY", { environment: "preview" }],
+    ]);
     expect(result.events[0]).toMatchObject({
       title: "Production deployment of docs succeeded",
       severity: "success",
@@ -460,6 +467,7 @@ describe("vercelAdapter.sync", () => {
       body: "Error code: BUILD_FAILED",
       externalAccountId: TEAM_ID,
       dedupeKey: "dpl_3fErC2xYdDMDG1jTrHFnNZ2eUVc:ERROR",
+      attributes: { environment: "production", target: "production" },
     });
     const serialized = JSON.stringify(result.events);
     for (const personal of ["dev@example.com", "example-dev", "usr_example", "example commit"]) {
@@ -1711,6 +1719,7 @@ describe("vercelAdapter webhooks", () => {
           externalAccountId: TEAM_ID,
           dedupeKey: polled?.dedupeKey,
           url: "https://vercel.com/acme/web/M4kAQ33tmXhrBisHHi0gqGwsVlYt",
+          attributes: { environment: "production", target: "production" },
         },
       ],
     });
@@ -1747,12 +1756,18 @@ describe("vercelAdapter webhooks", () => {
   });
 
   it.each([
-    ["a preview (null target)", { target: null }, "Preview deployment of web failed"],
-    ["a staging target", { target: "staging" }, "Staging deployment of web failed"],
-    ["no target at all", { target: undefined }, "Preview deployment of web failed"],
-  ])("maps a failure on %s to a warning (boundary)", (_case, payload, title) => {
+    ["a preview (null target)", { target: null }, "Preview deployment of web failed", { environment: "preview" }],
+    ["a staging target", { target: "staging" }, "Staging deployment of web failed", { environment: "preview", target: "staging" }],
+    ["no target at all", { target: undefined }, "Preview deployment of web failed", { environment: "preview" }],
+    // Not a name Vercel documents: the event keeps its environment and leaves the target out, rather
+    // than failing validation and with it the delivery, or storing a name nobody enumerated.
+    ["a target outside the attribute's rule", { target: "QA env" }, "Preview deployment of web failed", { environment: "preview" }],
+    ["a well-formed target Vercel does not document", { target: "qa" }, "Preview deployment of web failed", { environment: "preview" }],
+  ])("maps a failure on %s to a warning, recorded as a preview (boundary)", (_case, payload, title, attributes) => {
     const outcome = parsed(withPayload(payload, webhookDeploymentError));
     expect(outcome).toMatchObject({ kind: "events", events: [{ title, severity: "warning" }] });
+    if (outcome.kind === "events") expect(outcome.events[0]?.attributes).toEqual(attributes);
+    expect(checkWebhookOutcome(vercelAdapter, outcome)).toEqual([]);
   });
 
   it.each([

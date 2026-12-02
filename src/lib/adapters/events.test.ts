@@ -45,6 +45,15 @@ describe("validateAdapterEvents", () => {
         dedupeKey: "dpl_124:ready",
       },
     },
+    {
+      name: "an event with both attributes",
+      event: { ...failedDeployment, attributes: { environment: "production", target: "production" } },
+    },
+    { name: "an environment without a target", event: { ...failedDeployment, attributes: { environment: "preview" } } },
+    {
+      name: "a target of 32 characters (boundary)",
+      event: { ...failedDeployment, attributes: { environment: "preview", target: `staging-${"x".repeat(24)}` } },
+    },
   ])("accepts $name", ({ event }) => {
     expect(validateAdapterEvents(eventTypes, [event])).toEqual({ ok: true, items: [event] });
   });
@@ -64,6 +73,22 @@ describe("validateAdapterEvents", () => {
     { name: "empty dedupeKey", event: { ...failedDeployment, dedupeKey: "" }, path: "dedupeKey" },
     { name: "invalid occurredAt", event: { ...failedDeployment, occurredAt: new Date("nope") }, path: "occurredAt" },
     { name: "personal data field", event: { ...failedDeployment, authorEmail: "someone@example.com" }, path: "" },
+    {
+      name: "an attribute the model does not name",
+      event: { ...failedDeployment, attributes: { environment: "production", author: "someone@example.com" } },
+      path: "attributes",
+    },
+    { name: "attributes that are not an object", event: { ...failedDeployment, attributes: "production" }, path: "attributes" },
+    { name: "an environment of neither value", event: { ...failedDeployment, attributes: { environment: "staging" } }, path: "attributes.environment" },
+    { name: "an environment in another case", event: { ...failedDeployment, attributes: { environment: "Production" } }, path: "attributes.environment" },
+    { name: "an empty target", event: { ...failedDeployment, attributes: { target: "" } }, path: "attributes.target" },
+    { name: "a target with an uppercase letter", event: { ...failedDeployment, attributes: { target: "Staging" } }, path: "attributes.target" },
+    { name: "a target with a space", event: { ...failedDeployment, attributes: { target: "my staging" } }, path: "attributes.target" },
+    {
+      name: "a target of 33 characters (boundary)",
+      event: { ...failedDeployment, attributes: { target: `staging-${"x".repeat(25)}` } },
+      path: "attributes.target",
+    },
   ])("rejects $name", ({ event, path }) => {
     const result = validateAdapterEvents(eventTypes, [event]);
     expect(result.ok).toBe(false);

@@ -737,8 +737,8 @@ function environmentLabel(target: string | null | undefined): string {
 
 /**
  * A finished deployment as both read paths describe it: the deployments list (`deploymentEvent`)
- * and a webhook delivery (`parseWebhook`). One builder, so a deployment pushed by
- * webhook and then polled shares its type, title, severity, and dedupe key and is stored once.
+ * and a webhook delivery (`parseWebhook`). One builder, so a deployment pushed by webhook and then
+ * polled shares its type, title, severity, attributes, and dedupe key and is stored once.
  */
 type FinishedDeployment = Readonly<{
   uid: string;
@@ -753,15 +753,22 @@ type FinishedDeployment = Readonly<{
 function finishedDeploymentEvent(deployment: FinishedDeployment, externalAccountId: string): ActivityEvent {
   const { readyState } = deployment;
   const succeeded = readyState === "READY";
-  const environment = environmentLabel(deployment.target);
+  const production = deployment.target === "production";
+  // Vercel names `production`, `staging`, or no target for a preview (docs/providers/vercel.md,
+  // "Deployments"). Only those names are stored as the target, so a name Vercel adds later or a team
+  // chooses never travels as free text; any other value is left out rather than failing the batch.
+  const target = deployment.target === "production" || deployment.target === "staging" ? deployment.target : undefined;
   const event: ActivityEvent = {
     typeId: succeeded ? "vercel.deployment.succeeded" : "vercel.deployment.failed",
     occurredAt: deployment.occurredAt,
-    severity: succeeded ? "success" : deployment.target === "production" ? "critical" : "warning",
-    title: `${environment} deployment of ${deployment.name} ${succeeded ? "succeeded" : "failed"}`,
+    severity: succeeded ? "success" : production ? "critical" : "warning",
+    title: `${environmentLabel(deployment.target)} deployment of ${deployment.name} ${succeeded ? "succeeded" : "failed"}`,
     externalAccountId,
     // Stable across re-polls and webhook deliveries: one event per deployment and final state.
     dedupeKey: `${deployment.uid}:${readyState}`,
+    // What the boards count by (#155): every target but production is a preview, staging included,
+    // and the target itself keeps staging apart.
+    attributes: { environment: production ? "production" : "preview", ...(target === undefined ? {} : { target }) },
   };
   const errorCode = deployment.errorCode?.trim();
   if (!succeeded && errorCode !== undefined && errorCode.length > 0) {

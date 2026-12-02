@@ -108,6 +108,7 @@ export function toEventRow(
     url: event.url ?? null,
     occurred_at: event.occurredAt.toISOString(),
     dedupe_key: adapterEventDedupeKey(provider, event.dedupeKey),
+    attributes: event.attributes ?? null,
   };
 }
 

@@ -83,6 +83,8 @@ The schema lives in `supabase/migrations/`, forward-only:
 | `20261202100000_workspace_handle_addresses.sql` | `workspace_handle_history`, one row per handle a workspace released; `set_workspace_handle` and `remove_workspace_handle` record the handle they release and drop one the workspace claims again; `resolve_workspace_address` (security invoker) finds which of the caller's own workspaces a `/w/` address names, and its current address |
 | `20261202120000_events_covered_from.sql` | `external_accounts.events_covered_from`, the first UTC day from which every event the account's adapter polls is stored: the sync job writes it once, in the same update as the sync cursor, when the adapter reports that its event read reached its start without stopping at a page cap, and it stays null until then and for an account first synced before it; `external_accounts.events_history_legacy`, set by this migration for every account already first synced when it runs and false for every other and every later one, so such an account's public event counts keep their old history start (the earlier of its connection's creation and its oldest stored event); members read both and nobody writes either through the Data API; `headline_first_readings` also returns `events_from`, the day a connection's deploys and signups count from: once every account passed in is covered on or before the day asked about, the latest of their coverage days, or its first live reading when that is earlier, and otherwise its first live reading, so a connection covered from before a window has a row even before its first live reading (with a null `snapshot_date`) |
 | `20261202130000_usage_snapshot_monthly_latest_rows.sql` | `usage_snapshot_monthly_latest_rows` (security invoker): the newest rows of `usage_snapshot_monthly_latest` up to a limit of 1 to 10,000, by day and then id, as one array of whole rows in a single row with `complete`, false only when a row was left out, so the dashboard's monthly trend groups its rows once per read instead of once per page |
+| `20261202140000_activity_event_attributes.sql` | `activity_events.attributes`, facts about an event that figures count by: a JSON object with at most `environment` (`production` or `preview`) and `target` (the provider's own name for where a deployment went, a lowercase name of 1 to 32 characters), null for an event without them; `activity_events_attributes_allowed` mirrors that allow-list (`EventAttributesSchema` in `src/lib/adapters/events.ts`), added `not valid`; `insert_activity_events` writes the attributes with a new event and never changes them on a later write. No index: no query reads attributes yet |
+| `20261202140100_activity_event_attributes_validate.sql` | Validates `activity_events_attributes_allowed` in a transaction of its own, under a lock that blocks neither reads nor writes |
 
 `supabase/seed.sql` loads synthetic local data: two invited users, each with a personal workspace, sharing the workspace Acme (one owner, one viewer) with one project, one `fake` connection, three days of snapshots, and a few events. Its header lists the fixed UUIDs tests can use.
 
@@ -179,6 +181,7 @@ erDiagram
     text type_id
     timestamptz occurred_at
     text dedupe_key "unique per workspace"
+    jsonb attributes "allow-listed, nullable"
   }
   access_invites {
     text email PK
