@@ -368,7 +368,11 @@ The procedure:
 4. Once every running instance has the new configuration, run `npm run keys:rotate` with that environment's variables. It prints counts only and is safe to re-run; repeat until "remaining" is 0 for every table.
 5. After pending OAuth states sealed with the old key have expired, remove the old entry from `STACKDASH_ENCRYPTION_KEYS_PREVIOUS` and deploy again. The unsubscribe links in alert emails are signed with a key derived from the encryption key, so links in emails sent before the rotation stop working at this step; every newer email works.
 
-Rows that cannot be decrypted are counted as unreadable and left untouched (exit code 1). Those connections need reconnecting, those alert channels need removing and adding again with their URL (alert settings marks them as needing attention after their next message), and those connections' webhooks need setting up again, because every delivery to them is refused with `404` until then. For a webhook added by hand, choose **Make a new secret** on the connection's webhook panel and paste the new secret into the provider.
+Rows that cannot be decrypted are counted as unreadable and left untouched (exit code 1). Those connections need reconnecting, and those alert channels need removing and adding again with their URL (alert settings marks them as needing attention after their next message). Those connections' webhooks need their secret again, because every delivery to them is refused with `404` until then:
+
+- Set up by hand, GitLab: choose **Make a new secret** on the connection's webhook panel and replace the secret in GitLab.
+- Set up by hand, Polar or Resend: copy the webhook's signing secret from the provider, paste it into **Signing secret from Polar** (or **Signing secret from Resend**) on the connection's webhook panel, and choose **Save signing secret**.
+- Set up automatically: the panel has no control that replaces an automatic webhook's secret, and a reconnect alone leaves the webhook as it is. If the connection's credential was unreadable too, reconnect it first, so StackDash can delete its webhooks in the provider. Then disconnect it, which deletes them, reconnect it, and set up the webhook again.
 
 To rotate `CRON_SECRET`, set the new value in Vercel, deploy, then update the cron job as described in [Jobs](jobs.md#register-the-pg_cron-job). Ticks fail with `401` between the two steps, and the next tick after the update catches up.
 
