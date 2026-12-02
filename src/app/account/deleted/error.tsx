@@ -15,7 +15,7 @@ export default function AccountDeletedError({ error, retry }: Pick<ErrorInfo, "e
       error={error}
       retry={retry}
       title="This page could not be loaded"
-      description="Your account is deleted and you are signed out. The list of providers to revoke by hand could not be shown. Try again, or go to the home page."
+      description="Your account is deleted and you are signed out. If any providers still need StackDash's access removed by hand, they could not be listed here. Try again, or go to the home page."
       alternative={{ href: "/", label: "Go to the home page" }}
     />
   );
