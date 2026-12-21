@@ -51,7 +51,7 @@ StackDash refreshes through `refreshIfExpiring` in `src/lib/connections/credenti
 ### Disconnect
 
 - From StackDash: there is no revocation endpoint, so StackDash deletes the stored tokens and tells the user to remove its access in Railway.
-- From Railway: the user opens **Account Settings**, then **Apps**, selects StackDash, and chooses **Revoke Access**, which invalidates every token the app holds at once ([Authorized Apps](https://docs.railway.com/integrations/oauth/authorized-apps)). The disconnect screen still gives the generic step: remove StackDash's access in your Railway account settings.
+- From Railway: the user opens **Account Settings**, then **Apps**, selects StackDash, and chooses **Revoke Access**, which invalidates every token the app holds at once ([Authorized Apps](https://docs.railway.com/integrations/oauth/authorized-apps)). The disconnect message and the account deletion pages give these steps.
 - An app deleted or a grant removed in Railway makes the next token refresh or API call fail, and the connection asks for a reconnect.
 
 ### API calls
