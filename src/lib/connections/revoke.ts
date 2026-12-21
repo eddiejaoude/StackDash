@@ -36,6 +36,7 @@ const MANUAL_REVOKE_STEPS: Partial<Record<ProviderId, string>> = {
   gitlab:
     "In GitLab, select your avatar, then Edit profile, then Access, then Applications, and under Authorized applications choose Revoke next to StackDash.",
   resend: "In your Resend team settings, revoke StackDash's access.",
+  railway: "In Railway, open Account Settings, then Apps, choose StackDash, and choose Revoke Access.",
   sentry: "In Sentry, open Settings, then Integrations, choose StackDash, and choose Uninstall.",
 };
 
